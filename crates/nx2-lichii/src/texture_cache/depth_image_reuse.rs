@@ -7,6 +7,13 @@
 
 use std::collections::VecDeque;
 
+/// Game-agnostic counterpart of Lichii's `AllowDepthImageReuse` (`depth_image_reuse.h:14`):
+/// enabled on RADV when Vulkan memory budget reporting is available.
+#[must_use]
+pub const fn allow_depth_image_reuse(radv: bool, reports_budget: bool) -> bool {
+    radv && reports_budget
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DepthImageReuseKey {
     pub width: u32,

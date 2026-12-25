@@ -229,6 +229,7 @@ pub struct BufferCacheChannelInfo {
     pub dirty_uniform_buffers: [u32; STAGES],
     pub fast_bound_uniform_buffers: [u32; STAGES],
     pub uniform_buffer_binding_sizes: [[u32; GRAPHICS_UNIFORMS]; STAGES],
+    pub uniform_reuse: Box<UniformStreamReuse>,
 }
 
 impl BufferCacheChannelInfo {
@@ -280,6 +281,7 @@ impl Default for BufferCacheChannelInfo {
             dirty_uniform_buffers: [0; STAGES],
             fast_bound_uniform_buffers: [0; STAGES],
             uniform_buffer_binding_sizes: [[0; GRAPHICS_UNIFORMS]; STAGES],
+            uniform_reuse: Box::default(),
         }
     }
 }
@@ -703,7 +705,6 @@ pub struct BufferCache {
     /// guest memory changed.
     pub(super) ubo_keep_verify: bool,
     pub(super) uniform_keep: UniformKeep,
-    pub(super) channel_uniform_reuse: HashMap<usize, Box<UniformStreamReuse>>,
 
     pub(super) upload_copies: Vec<BufferCopy>,
 
@@ -1645,7 +1646,6 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         ubo_keep_verify: std::env::var("EDEN_NX2_UBO_KEEP_VERIFY")
             .is_ok_and(|value| value.starts_with('1')),
         uniform_keep: UniformKeep::default(),
-        channel_uniform_reuse: HashMap::new(),
         upload_copies: Vec::new(),
         memory_tracker: MemoryTrackerBase::new(tracker),
         uncommitted_gpu_modified_ranges: RangeSet::default(),

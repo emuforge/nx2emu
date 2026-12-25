@@ -92,8 +92,8 @@ pub fn non_overlapping_query_copies(copies: &[vk::BufferCopy]) -> Vec<vk::Buffer
 /// What the streamers and the runtime reach through stored references in C++.
 pub struct QueryContext<'a> {
     pub device_memory: &'a MaxwellDeviceMemoryManager,
-    pub buffer_cache: &'a mut BufferCache,
-    pub buffer_cache_runtime: &'a mut BufferCacheRuntime,
+    pub buffer_cache: Option<&'a mut BufferCache>,
+    pub buffer_cache_runtime: Option<&'a mut BufferCacheRuntime>,
     pub device: &'a Arc<Device>,
     pub memory_allocator: &'a MemoryAllocator,
     pub state_tracker: &'a mut StateTracker,
@@ -110,6 +110,11 @@ pub struct QueryContext<'a> {
 }
 
 impl QueryContext<'_> {
+    #[inline]
+    fn buffer_cache(&mut self) -> &mut BufferCache {
+        self.buffer_cache.as_deref_mut().expect("QueryContext requires buffer_cache")
+    }
+
     /// `RasterizerVulkan::FinishRead`
     pub fn finish_read(&mut self, addr: DAddr, size: u64) {
         let (buffer_cache, mut runtime) = self.buffers();
@@ -119,16 +124,19 @@ impl QueryContext<'_> {
     /// The buffer cache, and its runtime with what that reaches.
     fn buffers(&mut self) -> (&mut BufferCache, vk_buffer_cache::Runtime<'_>) {
         (
-            self.buffer_cache,
+            self.buffer_cache.as_deref_mut().expect("QueryContext requires buffer_cache"),
             vk_buffer_cache::Runtime {
-                this: self.buffer_cache_runtime,
+                this: self
+                    .buffer_cache_runtime
+                    .as_deref_mut()
+                    .expect("QueryContext requires buffer_cache_runtime"),
                 memory_allocator: self.memory_allocator,
-                scheduler: self.scheduler,
-                state_tracker: self.state_tracker,
+                scheduler: Some(self.scheduler),
+                state_tracker: Some(self.state_tracker),
                 staging_pool: self.staging_pool,
                 guest_descriptor_queue: self.guest_descriptor_queue,
-                compute_pass_descriptor_queue: self.compute_pass_descriptor_queue,
-                descriptor_pool: self.descriptor_pool,
+                compute_pass_descriptor_queue: Some(self.compute_pass_descriptor_queue),
+                descriptor_pool: Some(self.descriptor_pool),
             },
         )
     }
@@ -2139,8 +2147,8 @@ impl QueryCacheRuntime {
         let mut is_in_bc = [false; 2];
         let mut is_in_ac = [false; 2];
         for i in 0..2 {
-            is_in_bc[i] =
-                !is_in_qc[i] && context.buffer_cache.is_region_gpu_modified(objects[i].address, 8);
+            is_in_bc[i] = !is_in_qc[i]
+                && context.buffer_cache().is_region_gpu_modified(objects[i].address, 8);
             is_in_ac[i] = is_in_qc[i] || is_in_bc[i];
         }
 
@@ -2344,7 +2352,7 @@ impl ValueSync {
             // The copies below are GPU writes the buffer cache doesn't record: reads taken before
             // them must not keep the bytes they downloaded as the newest.
             for value in values {
-                context.buffer_cache.outdate_read_downloads(value.address(), value.size());
+                context.buffer_cache().outdate_read_downloads(value.address(), value.size());
             }
         }
 

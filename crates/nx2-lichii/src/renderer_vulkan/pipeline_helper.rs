@@ -59,11 +59,15 @@ use crate::vulkan_common::vulkan_wrapper::{CommandBuffer, VkResult};
 const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// What the classes of the pipelines store references to, in the order in which the rasterizer gives it.
+/// During `GPURender` (`configure_render`), `buffer_cache` and `buffer_cache_runtime` are `None`
+/// and `null_buffer_address` carries the pre-initialized null buffer BDA, so `GPURender` holds
+/// zero mutable references to `GPUBack`-owned buffer cache state.
 pub struct ConfigureContext<'a, 'c> {
     pub scheduler: &'a mut Scheduler,
     pub state_tracker: &'a mut StateTracker,
-    pub buffer_cache: &'a mut BufferCache,
-    pub buffer_cache_runtime: &'a mut BufferCacheRuntime,
+    pub buffer_cache: Option<&'a mut BufferCache>,
+    pub buffer_cache_runtime: Option<&'a mut BufferCacheRuntime>,
+    pub null_buffer_address: vk::DeviceAddress,
     pub texture_cache: &'a mut TextureCache,
     pub texture_cache_runtime: &'a mut TextureCacheRuntime,
     pub memory_allocator: &'a MemoryAllocator,
@@ -83,6 +87,18 @@ impl<'c> ConfigureContext<'_, 'c> {
     #[must_use]
     pub fn gpu_memory(&self) -> &'c MemoryManager {
         self.channel.gpu_memory
+    }
+
+    #[must_use]
+    pub fn buffer_cache(&mut self) -> &mut BufferCache {
+        self.buffer_cache.as_deref_mut().expect("buffer_cache required outside ConfigureRender")
+    }
+
+    #[must_use]
+    pub fn buffer_cache_runtime(&mut self) -> &mut BufferCacheRuntime {
+        self.buffer_cache_runtime
+            .as_deref_mut()
+            .expect("buffer_cache_runtime required outside ConfigureRender")
     }
 }
 
@@ -117,22 +133,65 @@ impl DescriptorData {
 macro_rules! buffer_runtime {
     ($context:expr) => {
         $crate::renderer_vulkan::vk_buffer_cache::Runtime {
-            this: &mut *$context.buffer_cache_runtime,
+            this: $context
+                .buffer_cache_runtime
+                .as_deref_mut()
+                .expect("buffer_cache_runtime required outside ConfigureRender"),
             memory_allocator: $context.memory_allocator,
-            scheduler: &mut *$context.scheduler,
-            state_tracker: &mut *$context.state_tracker,
+            scheduler: Some(&mut *$context.scheduler),
+            state_tracker: Some(&mut *$context.state_tracker),
             staging_pool: &mut *$context.staging_pool,
             guest_descriptor_queue: &mut *$context.guest_descriptor_queue,
-            compute_pass_descriptor_queue: &mut *$context.compute_pass_descriptor_queue,
-            descriptor_pool: &mut *$context.descriptor_pool,
+            compute_pass_descriptor_queue: Some(&mut *$context.compute_pass_descriptor_queue),
+            descriptor_pool: Some(&mut *$context.descriptor_pool),
         }
     };
 }
 
-/// The texture cache's runtime with what it reaches
-macro_rules! texture_runtime {
-    ($context:expr) => {
-        $crate::renderer_vulkan::vk_texture_cache::Runtime {
+/// A function of the buffer cache that reaches its runtime
+macro_rules! buffers {
+    ($context:expr, $function:ident($($argument:expr),* $(,)?)) => {{
+        let (buffer_cache, mut runtime) = (
+            $context
+                .buffer_cache
+                .as_deref_mut()
+                .expect("buffer_cache required outside ConfigureRender"),
+            $crate::renderer_vulkan::vk_buffer_cache::Runtime {
+                this: $context
+                    .buffer_cache_runtime
+                    .as_deref_mut()
+                    .expect("buffer_cache_runtime required outside ConfigureRender"),
+                memory_allocator: $context.memory_allocator,
+                scheduler: Some(&mut *$context.scheduler),
+                state_tracker: Some(&mut *$context.state_tracker),
+                staging_pool: &mut *$context.staging_pool,
+                guest_descriptor_queue: &mut *$context.guest_descriptor_queue,
+                compute_pass_descriptor_queue: Some(&mut *$context.compute_pass_descriptor_queue),
+                descriptor_pool: Some(&mut *$context.descriptor_pool),
+            },
+        );
+        buffer_cache.$function(&mut runtime, $($argument),*)
+    }};
+}
+
+/// A function of the texture cache that reaches its runtime
+macro_rules! textures {
+    ($context:expr, $function:ident($($argument:expr),* $(,)?)) => {{
+        let mut caches_flush = match (
+            $context.buffer_cache.as_deref_mut(),
+            $context.buffer_cache_runtime.as_deref_mut(),
+        ) {
+            (Some(buffer_cache), Some(buffer_cache_runtime)) => {
+                Some($crate::renderer_vulkan::vk_rasterizer::CachesFlush {
+                    buffer_cache,
+                    buffer_cache_runtime,
+                    guest_descriptor_queue: &mut *$context.guest_descriptor_queue,
+                    queries: $context.channel.queries.as_mut(),
+                })
+            }
+            _ => None,
+        };
+        let mut runtime = $crate::renderer_vulkan::vk_texture_cache::Runtime {
             this: &mut *$context.texture_cache_runtime,
             scheduler: &mut *$context.scheduler,
             state_tracker: &mut *$context.state_tracker,
@@ -142,37 +201,15 @@ macro_rules! texture_runtime {
             render_pass_cache: &mut *$context.render_pass_cache,
             descriptor_pool: &mut *$context.descriptor_pool,
             compute_pass_descriptor_queue: &mut *$context.compute_pass_descriptor_queue,
-            flush: Some(&mut $crate::renderer_vulkan::vk_rasterizer::CachesFlush {
-                buffer_cache: &mut *$context.buffer_cache,
-                buffer_cache_runtime: &mut *$context.buffer_cache_runtime,
-                guest_descriptor_queue: &mut *$context.guest_descriptor_queue,
-                queries: $context.channel.queries.as_mut(),
-            }),
-        }
-    };
+            flush: caches_flush
+                .as_mut()
+                .map(|c| c as &mut dyn $crate::texture_cache::texture_cache_base::RasterizerFlush),
+        };
+        $context.texture_cache.$function(&mut runtime, $($argument),*)
+    }};
 }
 
-/// A function of the buffer cache that reaches its runtime
-macro_rules! buffers {
-    ($context:expr, $function:ident($($argument:expr),* $(,)?)) => {
-        $context.buffer_cache.$function(
-            &mut $crate::renderer_vulkan::pipeline_helper::buffer_runtime!($context),
-            $($argument),*
-        )
-    };
-}
-
-/// A function of the texture cache that reaches its runtime
-macro_rules! textures {
-    ($context:expr, $function:ident($($argument:expr),* $(,)?)) => {
-        $context.texture_cache.$function(
-            &mut $crate::renderer_vulkan::pipeline_helper::texture_runtime!($context),
-            $($argument),*
-        )
-    };
-}
-
-pub(crate) use {buffer_runtime, buffers, texture_runtime, textures};
+pub(crate) use {buffer_runtime, buffers, textures};
 
 #[must_use]
 pub fn pixel_format_from_image_format(format: ImageFormat) -> Option<PixelFormat> {
@@ -864,8 +901,54 @@ struct KeptArrays {
     memo: Option<Box<SampledDescriptorMemo>>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct BindlessSampledEntry {
+    row: [u32; 4],
+    view: vk::ImageView,
+    rescaled: bool,
+}
+
+struct BindlessSampledMemo {
+    stamps: Vec<u32>,
+    keys: Vec<u64>,
+    entries: Vec<BindlessSampledEntry>,
+    stamp: u32,
+}
+
+impl Default for BindlessSampledMemo {
+    fn default() -> Self {
+        Self {
+            stamps: vec![0; SampledDescriptorMemo::SIZE],
+            keys: vec![0; SampledDescriptorMemo::SIZE],
+            entries: vec![BindlessSampledEntry::default(); SampledDescriptorMemo::SIZE],
+            stamp: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct KeptBindlessArray {
+    pairs: Vec<u64>,
+    entries: Vec<DescriptorUpdateEntry>,
+    kind: u64,
+    removal_serial: u64,
+    scale_epoch: u64,
+    sampler_changes: u64,
+    sampler_table: Option<u64>,
+    rescaled: bool,
+    valid: bool,
+}
+
+#[derive(Default)]
+struct KeptBindlessArrays {
+    pairs: Vec<u64>,
+    kept_arrays: HashMap<u64, KeptBindlessArray>,
+    memo: Option<Box<BindlessSampledMemo>>,
+}
+
 thread_local! {
     static KEPT: RefCell<KeptArrays> = RefCell::default();
+    static KEPT_BINDLESS: RefCell<KeptBindlessArrays> = RefCell::default();
 }
 
 /// The `resolve` of `PushImageDescriptors`
@@ -904,6 +987,116 @@ const fn image_info(view: vk::ImageView, sampler: vk::Sampler) -> DescriptorUpda
     }
 }
 
+#[expect(clippy::too_many_arguments)]
+fn push_array_bindless(
+    kept_state: &mut KeptBindlessArrays,
+    texture_cache: &mut TextureCache,
+    scheduler: &mut Scheduler,
+    guest_descriptor_queue: &mut GuestDescriptorQueue,
+    desc: &TextureDescriptor,
+    rescaling_active: bool,
+    samplers: &[SamplerId],
+    views: &[ImageViewInOut],
+) -> bool {
+    let KeptBindlessArrays { pairs, kept_arrays, memo } = kept_state;
+    let kind = u64::from(desc.type_ as u32) << 2
+        | u64::from(desc.is_depth)
+        | if desc.handle_program != !0 { 2 } else { 0 };
+    let removal_serial = texture_cache.image_view_removal_serial();
+    let scale_epoch = texture_cache.scale_epoch();
+    let sampler_table = texture_cache.graphics_sampler_table_key() as u64;
+    let sampler_changes = texture_cache.graphics_sampler_table_changes();
+    pairs.clear();
+    pairs.extend(
+        views
+            .iter()
+            .zip(samplers)
+            .map(|(view, sampler)| u64::from(view.id.index) << 32 | u64::from(sampler.index)),
+    );
+    let bytes: Vec<u8> = pairs.iter().flat_map(|pair| pair.to_le_bytes()).collect();
+    let mut array_key = city_hash64(&bytes) ^ kind.wrapping_mul(GOLDEN);
+    while kept_arrays.get(&array_key).is_some_and(|kept| kept.kind != kind || kept.pairs != *pairs)
+    {
+        array_key = array_key.wrapping_add(1);
+    }
+    if kept_arrays.len() >= 64 && !kept_arrays.contains_key(&array_key) {
+        kept_arrays.clear();
+    }
+    let kept = kept_arrays.entry(array_key).or_default();
+    let fresh = kept.valid
+        && kept.kind == kind
+        && kept.removal_serial == removal_serial
+        && kept.scale_epoch == scale_epoch
+        && kept.sampler_table == Some(sampler_table)
+        && kept.sampler_changes == sampler_changes
+        && kept.pairs == *pairs;
+    if !fresh {
+        let memo = memo.get_or_insert_default();
+        memo.stamp = memo.stamp.wrapping_add(1);
+        if memo.stamp == 0 {
+            memo.stamps.fill(0);
+            memo.stamp = 1;
+        }
+        let mut is_rescaled = false;
+        kept.entries.clear();
+        kept.entries.reserve(pairs.len());
+        for (index, &key) in pairs.iter().enumerate() {
+            let mut slot = (key.wrapping_mul(GOLDEN) >> 51) as usize;
+            while memo.stamps[slot] == memo.stamp && memo.keys[slot] != key {
+                slot = (slot + 1) & (SampledDescriptorMemo::SIZE - 1);
+            }
+            if memo.stamps[slot] != memo.stamp {
+                memo.stamps[slot] = memo.stamp;
+                memo.keys[slot] = key;
+                let view = &views[index];
+                let sampler = samplers[index];
+                let mut image_view = &texture_cache.slot_image_views[view.id];
+                if desc.is_depth
+                    && view.id != NULL_IMAGE_VIEW_ID
+                    && is_uncomparable(image_view, desc.handle_program != !0)
+                {
+                    image_view = &texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID];
+                }
+                let (mut img_slot, mut vk_view) =
+                    image_view.bindless_sampled_slot(desc.type_, scheduler);
+                if vk_view == vk::ImageView::null() {
+                    (img_slot, vk_view) = texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID]
+                        .bindless_sampled_slot(desc.type_, scheduler);
+                }
+                let samp_slot = texture_cache.slot_samplers[sampler].bindless_slot_for(
+                    image_view,
+                    desc.is_depth,
+                    scheduler,
+                );
+                let rescaled = rescaling_active && texture_cache.is_rescaling_view(image_view);
+                memo.entries[slot] = BindlessSampledEntry {
+                    row: [img_slot, samp_slot, 0, 0],
+                    view: vk_view,
+                    rescaled,
+                };
+            }
+            let entry = memo.entries[slot];
+            kept.entries.push(DescriptorUpdateEntry {
+                bindless: crate::renderer_vulkan::vk_update_descriptor::BindlessEntry {
+                    row: entry.row,
+                    view: entry.view,
+                },
+            });
+            is_rescaled |= entry.rescaled;
+        }
+        kept.pairs.clone_from(pairs);
+        kept.kind = kind;
+        kept.rescaled = is_rescaled;
+        kept.removal_serial = texture_cache.image_view_removal_serial();
+        kept.scale_epoch = texture_cache.scale_epoch();
+        kept.sampler_table = Some(texture_cache.graphics_sampler_table_key() as u64);
+        kept.sampler_changes = texture_cache.graphics_sampler_table_changes();
+        kept.valid = true;
+    }
+    guest_descriptor_queue.add_entries(&kept.entries);
+    kept.rescaled
+}
+
 /// Bindless-BDA counterpart of [`push_image_descriptors`]: pushes `[img_slot, samp_slot, 0, 0]`
 /// for sampled textures and `[storage_slot, 0, 0, 0]` for storage images into
 /// `guest_descriptor_queue`, caching bindless slots directly on `ImageView` and `Sampler`.
@@ -911,7 +1104,7 @@ const fn image_info(view: vk::ImageView, sampler: vk::Sampler) -> DescriptorUpda
 pub fn push_image_descriptors_bindless(
     texture_cache: &mut TextureCache,
     scheduler: &mut Scheduler,
-    registry: &BindlessRegistry,
+    _registry: &BindlessRegistry,
     guest_descriptor_queue: &mut GuestDescriptorQueue,
     info: &Info,
     rescaling: &mut RescalingPushConstant,
@@ -928,6 +1121,22 @@ pub fn push_image_descriptors_bindless(
         let (desc_samplers, rest_samplers) = samplers.split_at(count);
         *views = rest_views;
         *samplers = rest_samplers;
+        if shader_info::is_separate_texture_array(desc) {
+            let rescaled = KEPT_BINDLESS.with_borrow_mut(|kept| {
+                push_array_bindless(
+                    kept,
+                    texture_cache,
+                    scheduler,
+                    guest_descriptor_queue,
+                    desc,
+                    rescaling_active,
+                    desc_samplers,
+                    desc_views,
+                )
+            });
+            rescaling.push_texture(rescaled);
+            continue;
+        }
         let mut is_rescaled = false;
         for (view, sampler) in desc_views.iter().zip(desc_samplers) {
             let mut image_view = &texture_cache.slot_image_views[view.id];
@@ -943,8 +1152,11 @@ pub fn push_image_descriptors_bindless(
                 (img_slot, vk_view) = texture_cache.slot_image_views[NULL_IMAGE_VIEW_ID]
                     .bindless_sampled_slot(desc.type_, scheduler);
             }
-            let samp_slot = texture_cache.slot_samplers[*sampler]
-                .bindless_slot_for(image_view, desc.is_depth, scheduler);
+            let samp_slot = texture_cache.slot_samplers[*sampler].bindless_slot_for(
+                image_view,
+                desc.is_depth,
+                scheduler,
+            );
             if rescaling_active {
                 is_rescaled |= texture_cache.is_rescaling_view(image_view);
             }
@@ -957,24 +1169,22 @@ pub fn push_image_descriptors_bindless(
         for _ in 0..desc.count {
             let image_view_id = views[0].id;
             *views = &views[1..];
-            let mut vk_image_view = texture_cache.get_image_view_mut(image_view_id).storage_view(
-                desc.type_,
-                desc.format,
-                desc.is_byte_addressed,
-                desc.read_format,
-            );
-            if vk_image_view == vk::ImageView::null() {
-                vk_image_view = texture_cache.get_image_view_mut(NULL_IMAGE_VIEW_ID).storage_view(
+            let (mut storage_slot, mut vk_image_view) =
+                texture_cache.get_image_view_mut(image_view_id).bindless_storage_slot(
                     desc.type_,
                     desc.format,
-                    false,
-                    None,
+                    desc.is_byte_addressed,
+                    desc.read_format,
+                    scheduler,
                 );
+            if vk_image_view == vk::ImageView::null() {
+                (storage_slot, vk_image_view) = texture_cache
+                    .get_image_view_mut(NULL_IMAGE_VIEW_ID)
+                    .bindless_storage_slot(desc.type_, desc.format, false, None, scheduler);
             }
             if desc.is_written {
                 texture_cache.mark_storage_write(image_view_id);
             }
-            let storage_slot = registry.get_or_register_storage_image(scheduler, vk_image_view);
             guest_descriptor_queue.add_bindless_row([storage_slot, 0, 0, 0], vk_image_view);
             if rescaling_active {
                 is_rescaled |=

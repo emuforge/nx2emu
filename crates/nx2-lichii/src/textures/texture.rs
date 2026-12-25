@@ -167,10 +167,16 @@ pub const fn texture_pair(raw: u32, via_header_index: bool) -> (u32, u32) {
     }
 }
 
-/// `TextureHeaderIndex` without `byte_offsets`: C++ reads the index of one title, by its program ID, as a byte offset
-/// (UsesHeaderByteOffsetHandles and TextureHeaderIndex, texture.h:178-193). That is left out.
-pub const fn texture_header_index(index: u32, _limit: u32) -> u32 {
-    index
+/// `TextureHeaderIndex` (texture.h:178-193): some Switch 2 bindless handles hold the texture
+/// header's 32-byte offset in the TIC pool (`index * 32`) instead of its index. Treat it as a byte
+/// offset only when the plain index falls past the pool limit, is 32-byte aligned, and `index / 32`
+/// lands inside the pool, leaving all in-bounds handles untouched.
+pub const fn texture_header_index(index: u32, limit: u32) -> u32 {
+    if index > limit && index.is_multiple_of(32) && index / 32 <= limit {
+        index / 32
+    } else {
+        index
+    }
 }
 
 macro_rules! bit_fields {

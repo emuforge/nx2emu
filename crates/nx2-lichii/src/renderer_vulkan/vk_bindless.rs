@@ -189,6 +189,10 @@ impl SlotAllocator {
         }
     }
 
+    fn oldest_retired_tick(&self) -> Option<u64> {
+        self.retired.front().map(|&(tick, _)| tick)
+    }
+
     fn allocate(&mut self, master: &MasterSemaphore) -> u32 {
         if let Some(slot) = self.free.pop() {
             return slot;
@@ -225,7 +229,6 @@ struct SlotTables {
     /// that do not carry an inline cached slot.
     transient_sampled: HashMap<vk::ImageView, u32>,
     transient_storage: HashMap<vk::ImageView, u32>,
-    transient_samplers: HashMap<vk::Sampler, u32>,
     null_sampler_written: bool,
     null_sampled_written: bool,
     null_storage_written: bool,
@@ -291,13 +294,43 @@ impl BindlessRegistry {
         scheduler.record(move |_cmdbuf| shared.write_storage_image(0, view));
     }
 
+    fn allocate_from<F>(&self, scheduler: &Scheduler, pick: F) -> u32
+    where
+        F: Fn(&mut SlotTables) -> &mut SlotAllocator,
+    {
+        loop {
+            let mut tables = lock(&self.tables);
+            let alloc = pick(&mut tables);
+            let slot = alloc.allocate(&self.master_semaphore);
+            if slot != 0 {
+                return slot;
+            }
+            let Some(oldest_tick) = alloc.oldest_retired_tick() else {
+                drop(tables);
+                crate::vulkan_common::vulkan_wrapper::log_error!(
+                    "Bindless descriptor heap exhausted with no retired slots to reclaim"
+                );
+                return 0;
+            };
+            drop(tables);
+            if oldest_tick >= self.master_semaphore.current_tick() {
+                crate::vulkan_common::vulkan_wrapper::log_warning!(
+                    "Bindless descriptor heap exhausted within current unsubmitted tick {oldest_tick}"
+                );
+                return 0;
+            }
+            let _ = scheduler.wait_for_submission(oldest_tick);
+            self.master_semaphore.wait(oldest_tick);
+        }
+    }
+
     /// Allocates a dedicated sampler slot and schedules its 1-shot descriptor write on
     /// `VulkanWorker`. Callers cache the returned slot so subsequent draws pay 0 overhead.
     pub fn allocate_sampler(&self, scheduler: &mut Scheduler, sampler: vk::Sampler) -> u32 {
         if sampler == vk::Sampler::null() {
             return 0;
         }
-        let slot = lock(&self.tables).samplers.allocate(&self.master_semaphore);
+        let slot = self.allocate_from(scheduler, |t| &mut t.samplers);
         if slot != 0 {
             let shared = Arc::clone(&self.shared);
             scheduler.record(move |_cmdbuf| shared.write_sampler(slot, sampler));
@@ -311,7 +344,7 @@ impl BindlessRegistry {
         if view == vk::ImageView::null() {
             return 0;
         }
-        let slot = lock(&self.tables).sampled_images.allocate(&self.master_semaphore);
+        let slot = self.allocate_from(scheduler, |t| &mut t.sampled_images);
         if slot != 0 {
             let shared = Arc::clone(&self.shared);
             scheduler.record(move |_cmdbuf| shared.write_sampled_image(slot, view));
@@ -325,7 +358,7 @@ impl BindlessRegistry {
         if view == vk::ImageView::null() {
             return 0;
         }
-        let slot = lock(&self.tables).storage_images.allocate(&self.master_semaphore);
+        let slot = self.allocate_from(scheduler, |t| &mut t.storage_images);
         if slot != 0 {
             let shared = Arc::clone(&self.shared);
             scheduler.record(move |_cmdbuf| shared.write_storage_image(slot, view));
@@ -343,12 +376,19 @@ impl BindlessRegistry {
         if view == vk::ImageView::null() {
             return 0;
         }
-        let mut tables = lock(&self.tables);
-        if let Some(&slot) = tables.transient_sampled.get(&view) {
-            return slot;
+        {
+            let tables = lock(&self.tables);
+            if let Some(&slot) = tables.transient_sampled.get(&view) {
+                return slot;
+            }
         }
-        let slot = tables.sampled_images.allocate(&self.master_semaphore);
+        let slot = self.allocate_from(scheduler, |t| &mut t.sampled_images);
         if slot != 0 {
+            let mut tables = lock(&self.tables);
+            if let Some(&existing) = tables.transient_sampled.get(&view) {
+                tables.sampled_images.free.push(slot);
+                return existing;
+            }
             tables.transient_sampled.insert(view, slot);
             drop(tables);
             let shared = Arc::clone(&self.shared);
@@ -367,35 +407,23 @@ impl BindlessRegistry {
         if view == vk::ImageView::null() {
             return 0;
         }
-        let mut tables = lock(&self.tables);
-        if let Some(&slot) = tables.transient_storage.get(&view) {
-            return slot;
+        {
+            let tables = lock(&self.tables);
+            if let Some(&slot) = tables.transient_storage.get(&view) {
+                return slot;
+            }
         }
-        let slot = tables.storage_images.allocate(&self.master_semaphore);
+        let slot = self.allocate_from(scheduler, |t| &mut t.storage_images);
         if slot != 0 {
+            let mut tables = lock(&self.tables);
+            if let Some(&existing) = tables.transient_storage.get(&view) {
+                tables.storage_images.free.push(slot);
+                return existing;
+            }
             tables.transient_storage.insert(view, slot);
             drop(tables);
             let shared = Arc::clone(&self.shared);
             scheduler.record(move |_cmdbuf| shared.write_storage_image(slot, view));
-        }
-        slot
-    }
-
-    /// Lookup or allocate a sampler slot for a `vk::Sampler` handle.
-    pub fn get_or_register_sampler(&self, scheduler: &mut Scheduler, sampler: vk::Sampler) -> u32 {
-        if sampler == vk::Sampler::null() {
-            return 0;
-        }
-        let mut tables = lock(&self.tables);
-        if let Some(&slot) = tables.transient_samplers.get(&sampler) {
-            return slot;
-        }
-        let slot = tables.samplers.allocate(&self.master_semaphore);
-        if slot != 0 {
-            tables.transient_samplers.insert(sampler, slot);
-            drop(tables);
-            let shared = Arc::clone(&self.shared);
-            scheduler.record(move |_cmdbuf| shared.write_sampler(slot, sampler));
         }
         slot
     }
@@ -442,31 +470,21 @@ impl BindlessRegistry {
             tables.storage_images.retire(slot, tick);
         }
     }
+}
 
-    /// Removes a destroyed `vk::Sampler` from the transient map and retires its slot.
-    pub fn retire_transient_sampler(&self, sampler: vk::Sampler) {
-        if sampler == vk::Sampler::null() {
-            return;
-        }
-        let tick = self.master_semaphore.current_tick();
-        let mut tables = lock(&self.tables);
-        if let Some(slot) = tables.transient_samplers.remove(&sampler) {
-            tables.samplers.retire(slot, tick);
-        }
-    }
+struct DrawArgsChunk {
+    _buffer: Buffer,
+    address: vk::DeviceAddress,
+    host: *mut u8,
+    capacity: vk::DeviceSize,
 }
 
 /// Persistently mapped 8-frame ring buffer holding 16-byte `[u32; 4]` draw-table rows read by
 /// shaders via `PhysicalStorageBuffer` BDA.
 pub struct BindlessDrawArgsRing {
     device: Arc<Device>,
-    chunks: Vec<Buffer>,
-    chunk_addresses: Vec<vk::DeviceAddress>,
-    chunk_hosts: Vec<*mut u8>,
+    frame_chunks: [Vec<DrawArgsChunk>; FRAMES_IN_FLIGHT],
     chunk_size: vk::DeviceSize,
-    chunk_capacity: vk::DeviceSize,
-    max_chunks_per_frame: usize,
-    frame_chunk_counts: [usize; FRAMES_IN_FLIGHT],
     frame_index: usize,
     chunk_cursor: usize,
     cursor: vk::DeviceSize,
@@ -476,8 +494,8 @@ pub struct BindlessDrawArgsRing {
     valid: bool,
 }
 
-// SAFETY: `chunk_hosts` point into mapped memory owned by `chunks`, written only by the recording
-// thread and read by the GPU after submission.
+// SAFETY: `DrawArgsChunk::host` points into mapped memory owned by `_buffer`, written only by the
+// recording thread and read by the GPU after submission.
 unsafe impl Send for BindlessDrawArgsRing {}
 
 impl BindlessDrawArgsRing {
@@ -485,13 +503,8 @@ impl BindlessDrawArgsRing {
     pub fn new(device: &Arc<Device>, memory_allocator: &MemoryAllocator) -> Self {
         let mut this = Self {
             device: Arc::clone(device),
-            chunks: Vec::new(),
-            chunk_addresses: Vec::new(),
-            chunk_hosts: Vec::new(),
+            frame_chunks: std::array::from_fn(|_| Vec::new()),
             chunk_size: DRAW_ARGS_FRAME_SIZE,
-            chunk_capacity: DRAW_ARGS_FRAME_SIZE - DRAW_ARGS_ALIGNMENT,
-            max_chunks_per_frame: MAX_FRAME_GROWTH,
-            frame_chunk_counts: [0; FRAMES_IN_FLIGHT],
             frame_index: 0,
             chunk_cursor: 0,
             cursor: 0,
@@ -503,17 +516,14 @@ impl BindlessDrawArgsRing {
         if !device.is_bindless_bda_supported() {
             return this;
         }
-        let total_chunks = this.max_chunks_per_frame * FRAMES_IN_FLIGHT;
-        this.chunks.resize_with(total_chunks, Buffer::default);
-        this.chunk_addresses.resize(total_chunks, 0);
-        this.chunk_hosts.resize(total_chunks, std::ptr::null_mut());
         for frame in 0..FRAMES_IN_FLIGHT {
-            if !this.create_chunk(memory_allocator, frame * this.max_chunks_per_frame) {
-                this.chunks.clear();
+            if !this.push_chunk(memory_allocator, frame, this.chunk_size) {
+                for chunks in &mut this.frame_chunks {
+                    chunks.clear();
+                }
                 return this;
             }
         }
-        this.frame_chunk_counts.fill(1);
         this.valid = true;
         this
     }
@@ -528,12 +538,16 @@ impl BindlessDrawArgsRing {
         self.generation
     }
 
-    fn create_chunk(&mut self, memory_allocator: &MemoryAllocator, index: usize) -> bool {
+    fn push_chunk(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        frame: usize,
+        size: vk::DeviceSize,
+    ) -> bool {
         let buffer_ci = vk::BufferCreateInfo::default()
-            .size(self.chunk_size)
+            .size(size)
             .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER
-                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let Ok(buffer) = memory_allocator.create_buffer(&buffer_ci, MemoryUsage::Stream) else {
@@ -547,13 +561,71 @@ impl BindlessDrawArgsRing {
         }
         let raw_address = self.device.get_logical().get_buffer_device_address(*buffer);
         let address = raw_address.next_multiple_of(DRAW_ARGS_ALIGNMENT);
-        self.chunk_addresses[index] = address;
-        // SAFETY: `chunk_size` is `chunk_capacity + DRAW_ARGS_ALIGNMENT`, so advancing by
-        // `address - raw_address < DRAW_ARGS_ALIGNMENT` leaves at least `chunk_capacity` bytes.
-        self.chunk_hosts[index] =
-            unsafe { buffer.mapped_ptr().add((address - raw_address) as usize) };
-        self.chunks[index] = buffer;
+        let align_pad = address - raw_address;
+        // SAFETY: `align_pad < DRAW_ARGS_ALIGNMENT <= size`.
+        let host = unsafe { buffer.mapped_ptr().add(align_pad as usize) };
+        let capacity = size - align_pad;
+        self.frame_chunks[frame].push(DrawArgsChunk { _buffer: buffer, address, host, capacity });
         true
+    }
+
+    fn reserve(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+        needed: vk::DeviceSize,
+    ) -> Option<(vk::DeviceAddress, *mut u8, u64)> {
+        if self.frame_reused {
+            self.frame_reused = false;
+            scheduler.wait(state_tracker, self.frame_ticks[self.frame_index]);
+        }
+        let current_cap = self.frame_chunks[self.frame_index][self.chunk_cursor].capacity;
+        if self.cursor + needed > current_cap {
+            // Try reusing an existing subsequent chunk in this frame that fits `needed`.
+            let mut found_chunk = None;
+            for idx in (self.chunk_cursor + 1)..self.frame_chunks[self.frame_index].len() {
+                if self.frame_chunks[self.frame_index][idx].capacity >= needed {
+                    found_chunk = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found_chunk {
+                self.chunk_cursor = idx;
+                self.cursor = 0;
+            } else {
+                // Once we hit the soft per-frame chunk cap, advance to the next frame slot if its
+                // tick has already been submitted; otherwise grow the current frame dynamically so
+                // draws/dispatches are never silently dropped before a flush.
+                let next = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
+                let next_tick = self.frame_ticks[next];
+                let can_advance = self.frame_chunks[self.frame_index].len() >= MAX_FRAME_GROWTH
+                    && next_tick < scheduler.current_tick()
+                    && self.frame_chunks[next][0].capacity >= needed;
+                if can_advance {
+                    scheduler.wait(state_tracker, next_tick);
+                    self.frame_index = next;
+                    self.chunk_cursor = 0;
+                    self.cursor = 0;
+                    self.generation += 1;
+                    self.frame_reused = false;
+                } else {
+                    let alloc_size = self.chunk_size.max(needed + DRAW_ARGS_ALIGNMENT);
+                    if !self.push_chunk(memory_allocator, self.frame_index, alloc_size) {
+                        return None;
+                    }
+                    self.chunk_cursor = self.frame_chunks[self.frame_index].len() - 1;
+                    self.cursor = 0;
+                }
+            }
+        }
+        let chunk = &self.frame_chunks[self.frame_index][self.chunk_cursor];
+        let offset = self.cursor;
+        self.cursor += needed;
+        self.frame_ticks[self.frame_index] = scheduler.current_tick();
+        // SAFETY: `offset + needed <= chunk.capacity`.
+        let host = unsafe { chunk.host.add(offset as usize) };
+        Some((chunk.address + offset, host, self.generation))
     }
 
     pub const fn tick_frame(&mut self) {
@@ -592,55 +664,20 @@ impl BindlessDrawArgsRing {
             return Some((0, self.generation));
         }
         let needed = (entries.len() * size_of::<[u32; 4]>()) as vk::DeviceSize;
-        if needed > self.chunk_capacity {
-            return None;
-        }
-        if self.frame_reused {
-            self.frame_reused = false;
-            scheduler.wait(state_tracker, self.frame_ticks[self.frame_index]);
-        }
-        if self.cursor + needed > self.chunk_capacity {
-            let next_chunk = self.chunk_cursor + 1;
-            let base = self.frame_index * self.max_chunks_per_frame;
-            if next_chunk < self.frame_chunk_counts[self.frame_index] {
-                self.chunk_cursor = next_chunk;
-                self.cursor = 0;
-            } else if next_chunk < self.max_chunks_per_frame
-                && self.create_chunk(memory_allocator, base + next_chunk)
-            {
-                self.frame_chunk_counts[self.frame_index] = next_chunk + 1;
-                self.chunk_cursor = next_chunk;
-                self.cursor = 0;
-            } else {
-                let next = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
-                let tick = self.frame_ticks[next];
-                if tick >= scheduler.current_tick() {
-                    return None;
-                }
-                scheduler.wait(state_tracker, tick);
-                self.frame_index = next;
-                self.chunk_cursor = 0;
-                self.cursor = 0;
-                self.generation += 1;
-                self.frame_reused = false;
-            }
-        }
-        let slot_idx = self.frame_index * self.max_chunks_per_frame + self.chunk_cursor;
-        let offset = self.cursor;
-        self.cursor += needed;
-        self.frame_ticks[self.frame_index] = scheduler.current_tick();
+        let (address, host, generation) =
+            self.reserve(memory_allocator, scheduler, state_tracker, needed)?;
         let null_row = [null_bda as u32, (null_bda >> 32) as u32, 0, 0];
-        // SAFETY: `offset + needed <= chunk_capacity`, 16-byte aligned, and every entry is a
+        // SAFETY: `host` is 16-byte aligned with `needed` writable bytes, and every entry is a
         // `BindlessEntry` in bindless mode.
         unsafe {
-            let mut dst = self.chunk_hosts[slot_idx].add(offset as usize).cast::<[u32; 4]>();
+            let mut dst = host.cast::<[u32; 4]>();
             for entry in entries {
                 let row = entry.bindless.row;
                 dst.write(if row[3] != 0 { null_row } else { row });
                 dst = dst.add(1);
             }
         }
-        Some((self.chunk_addresses[slot_idx] + offset, self.generation))
+        Some((address, generation))
     }
 
     /// Allocates `rows.len() * 16` bytes, copies `rows` into host-coherent GPU memory, and returns
@@ -656,52 +693,13 @@ impl BindlessDrawArgsRing {
             return Some((0, self.generation));
         }
         let needed = (rows.len() * size_of::<[u32; 4]>()) as vk::DeviceSize;
-        if needed > self.chunk_capacity {
-            return None;
-        }
-        if self.frame_reused {
-            self.frame_reused = false;
-            scheduler.wait(state_tracker, self.frame_ticks[self.frame_index]);
-        }
-        if self.cursor + needed > self.chunk_capacity {
-            let next_chunk = self.chunk_cursor + 1;
-            let base = self.frame_index * self.max_chunks_per_frame;
-            if next_chunk < self.frame_chunk_counts[self.frame_index] {
-                self.chunk_cursor = next_chunk;
-                self.cursor = 0;
-            } else if next_chunk < self.max_chunks_per_frame
-                && self.create_chunk(memory_allocator, base + next_chunk)
-            {
-                self.frame_chunk_counts[self.frame_index] = next_chunk + 1;
-                self.chunk_cursor = next_chunk;
-                self.cursor = 0;
-            } else {
-                // Move on to the next frame's chunks early only if its tick was already submitted
-                // (flushing mid-draw would break earlier bindings in the open command buffer).
-                let next = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
-                let tick = self.frame_ticks[next];
-                if tick >= scheduler.current_tick() {
-                    return None;
-                }
-                scheduler.wait(state_tracker, tick);
-                self.frame_index = next;
-                self.chunk_cursor = 0;
-                self.cursor = 0;
-                self.generation += 1;
-                self.frame_reused = false;
-            }
-        }
-        let slot_idx = self.frame_index * self.max_chunks_per_frame + self.chunk_cursor;
-        let offset = self.cursor;
-        self.cursor += needed;
-        self.frame_ticks[self.frame_index] = scheduler.current_tick();
-        // SAFETY: `offset + needed <= chunk_capacity` and the mapped pointer has at least
-        // `chunk_capacity` writable host-coherent bytes.
+        let (address, host, generation) =
+            self.reserve(memory_allocator, scheduler, state_tracker, needed)?;
+        // SAFETY: `host` has `needed` writable host-coherent bytes.
         unsafe {
-            let dst = self.chunk_hosts[slot_idx].add(offset as usize);
-            std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<u8>(), dst, needed as usize);
+            std::ptr::copy_nonoverlapping(rows.as_ptr().cast::<u8>(), host, needed as usize);
         }
-        Some((self.chunk_addresses[slot_idx] + offset, self.generation))
+        Some((address, generation))
     }
 }
 
@@ -758,12 +756,10 @@ impl BindlessHeap {
                 .descriptor_count(max_storage_images)
                 .stage_flags(stage_flags),
         ];
-        let binding_flags = [
-            vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
-                | vk::DescriptorBindingFlags::PARTIALLY_BOUND
-                | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
-            3
-        ];
+        let binding_flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
+            | vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_UNUSED_WHILE_PENDING;
+            3];
         let mut binding_flags_ci =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let set_layout_ci = vk::DescriptorSetLayoutCreateInfo::default()
@@ -790,9 +786,8 @@ impl BindlessHeap {
             .pool_sizes(&pool_sizes);
         let pool = logical.create_descriptor_pool(&pool_ci).ok()?;
         let layouts = [*set_layout];
-        let alloc_ci = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(*pool)
-            .set_layouts(&layouts);
+        let alloc_ci =
+            vk::DescriptorSetAllocateInfo::default().descriptor_pool(*pool).set_layouts(&layouts);
         let sets = pool.allocate(&alloc_ci).ok()??;
         let descriptor_set = *sets.first()?;
 
@@ -881,7 +876,6 @@ impl BindlessHeap {
                 storage_images: SlotAllocator::new(max_storage_images),
                 transient_sampled: HashMap::new(),
                 transient_storage: HashMap::new(),
-                transient_samplers: HashMap::new(),
                 null_sampler_written: false,
                 null_sampled_written: false,
                 null_storage_written: false,

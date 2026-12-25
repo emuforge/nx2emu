@@ -10,20 +10,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ash::vk;
 use nx2_gpu::engines::draw_manager;
-use nx2_gpu::engines::kepler_compute::KeplerCompute;
+use nx2_gpu::engines::kepler_compute::{DescriptorTable, KeplerCompute, LaunchParams};
 use nx2_gpu::engines::maxwell_3d::regs::{self as maxwell, Regs};
 use nx2_gpu::engines::maxwell_3d::{
     MAX_CONST_BUFFERS, MAX_SHADER_STAGE, Maxwell3D, NUM_REGS, NUM_RENDER_TARGETS,
     NUM_VERTEX_ARRAYS, NUM_VERTEX_ATTRIBUTES, NUM_VIEWPORTS,
 };
 use nx2_gpu::memory_manager::CachedWrites;
+use nx2_gpu::nx2_render_follower::{self, Entry, Kind, Sender, WakeSignal};
+use nx2_gpu::nx2_render_view;
 use nx2_gpu::{EngineState, SparseRegions};
 
 use crate::buffer_cache::buffer_cache_base::Binding;
@@ -54,17 +57,19 @@ use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation, OperationList, RasterizerDownloadArea,
 };
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
-use crate::renderer_vulkan::vk_bindless::BindlessHeap;
 use crate::renderer_vulkan::fixed_pipeline_state::FixedPipelineState;
 use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
+use crate::renderer_vulkan::vk_bindless::BindlessHeap;
 use crate::renderer_vulkan::vk_buffer_cache::BufferCacheRuntime;
-use crate::renderer_vulkan::vk_compute_pipeline::{BindCommand, ComputePipeline, ConfigureResult};
+use crate::renderer_vulkan::vk_compute_pipeline::{
+    BindCommand, ComputeBackHalf, ComputePipeline, ConfigureResult,
+};
 use crate::renderer_vulkan::vk_depth_stencil_download::is_d24s8_dma_layout;
 use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
 use crate::renderer_vulkan::vk_fence_manager::FenceManager;
 use crate::renderer_vulkan::vk_frame_dump::{BufferData, FrameDump, Picture};
 use crate::renderer_vulkan::vk_graphics_pipeline::{
-    DeltaBlocker, GraphicsPipeline, MeshEmulationChunk, MeshEmulationChunks,
+    DeltaBlocker, GraphicsBackHalf, GraphicsPipeline, MeshEmulationChunk, MeshEmulationChunks,
 };
 use crate::renderer_vulkan::vk_pipeline_cache::PipelineCache;
 use crate::renderer_vulkan::vk_query_cache::{QueryCache, QueryCacheRuntime, QueryContext};
@@ -100,8 +105,8 @@ pub struct ChannelInfo<'a> {
     pub maxwell3d: &'a mut Maxwell3D,
     pub kepler_compute: &'a mut KeplerCompute,
     pub gpu_memory: &'a MemoryManager,
-    /// The front end's side of the memory manager, for what `FlushCaching` takes out of it.
-    pub front: &'a mut dyn EngineState,
+    /// The front end's side of the memory manager, for what `FlushCaching` takes out of it (`None` on `GPURender`).
+    pub front: Option<&'a mut dyn EngineState>,
     /// The query cache, while a pipeline has the channel: what its texture runtime flushes with ([`CachesFlush`]).
     pub queries: Option<QueryFlush<'a>>,
 }
@@ -148,12 +153,12 @@ impl CachesFlush<'_, '_> {
             &mut vk_buffer_cache::Runtime {
                 this: &mut *self.buffer_cache_runtime,
                 memory_allocator: runtime.memory_allocator,
-                scheduler: &mut *runtime.scheduler,
-                state_tracker: &mut *runtime.state_tracker,
+                scheduler: Some(&mut *runtime.scheduler),
+                state_tracker: Some(&mut *runtime.state_tracker),
                 staging_pool: &mut *runtime.staging_pool,
                 guest_descriptor_queue: &mut *self.guest_descriptor_queue,
-                compute_pass_descriptor_queue: &mut *runtime.compute_pass_descriptor_queue,
-                descriptor_pool: &mut *runtime.descriptor_pool,
+                compute_pass_descriptor_queue: Some(&mut *runtime.compute_pass_descriptor_queue),
+                descriptor_pool: Some(&mut *runtime.descriptor_pool),
             },
             addr,
             size as u64,
@@ -193,12 +198,14 @@ impl CachesFlush<'_, '_> {
                 &mut vk_buffer_cache::Runtime {
                     this: &mut *self.buffer_cache_runtime,
                     memory_allocator: runtime.memory_allocator,
-                    scheduler: &mut *runtime.scheduler,
-                    state_tracker: &mut *runtime.state_tracker,
+                    scheduler: Some(&mut *runtime.scheduler),
+                    state_tracker: Some(&mut *runtime.state_tracker),
                     staging_pool: &mut *runtime.staging_pool,
                     guest_descriptor_queue: &mut *self.guest_descriptor_queue,
-                    compute_pass_descriptor_queue: &mut *runtime.compute_pass_descriptor_queue,
-                    descriptor_pool: &mut *runtime.descriptor_pool,
+                    compute_pass_descriptor_queue: Some(
+                        &mut *runtime.compute_pass_descriptor_queue,
+                    ),
+                    descriptor_pool: Some(&mut *runtime.descriptor_pool),
                 },
                 address,
                 4,
@@ -222,8 +229,8 @@ impl CachesFlush<'_, '_> {
         let Some(queries) = &mut self.queries else { return };
         let mut context = QueryContext {
             device_memory: queries.device_memory,
-            buffer_cache: &mut *self.buffer_cache,
-            buffer_cache_runtime: &mut *self.buffer_cache_runtime,
+            buffer_cache: Some(&mut *self.buffer_cache),
+            buffer_cache_runtime: Some(&mut *self.buffer_cache_runtime),
             device: queries.device,
             memory_allocator: runtime.memory_allocator,
             state_tracker: &mut *runtime.state_tracker,
@@ -380,12 +387,12 @@ macro_rules! buffer_runtime {
         vk_buffer_cache::Runtime {
             this: &mut $self.buffer_cache_runtime,
             memory_allocator: &$self.memory_allocator,
-            scheduler: &mut $self.scheduler,
-            state_tracker: &mut $self.state_tracker,
+            scheduler: Some(&mut $self.scheduler),
+            state_tracker: Some(&mut $self.state_tracker),
             staging_pool: &mut $self.staging_pool,
             guest_descriptor_queue: &mut $self.guest_descriptor_queue,
-            compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
-            descriptor_pool: &mut $self.descriptor_pool,
+            compute_pass_descriptor_queue: Some(&mut $self.compute_pass_descriptor_queue),
+            descriptor_pool: Some(&mut $self.descriptor_pool),
         }
     };
 }
@@ -433,9 +440,32 @@ macro_rules! with_queries {
             maxwell3d: &mut *$channel.maxwell3d,
             kepler_compute: &mut *$channel.kepler_compute,
             gpu_memory: $channel.gpu_memory,
-            front: &mut *$channel.front,
+            front: None,
             queries: Some(query_flush!($self)),
         }
+    };
+}
+
+macro_rules! texture_runtime_render {
+    ($self:expr) => {
+        vk_texture_cache::Runtime {
+            this: &mut $self.texture_cache_runtime,
+            scheduler: &mut $self.scheduler,
+            state_tracker: &mut $self.state_tracker,
+            memory_allocator: &$self.memory_allocator,
+            staging_pool: &mut $self.render_staging_pool,
+            blit_image: &mut $self.blit_image,
+            render_pass_cache: &mut $self.render_pass_cache,
+            descriptor_pool: &mut $self.descriptor_pool,
+            compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
+            flush: None,
+        }
+    };
+}
+
+macro_rules! textures_render {
+    ($self:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        $self.texture_cache.$function(&mut texture_runtime_render!($self) $(, $argument)*)
     };
 }
 
@@ -732,7 +762,7 @@ pub fn split_inline_write(
     true
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct DrawParams {
     base_instance: u32,
     num_instances: u32,
@@ -1413,6 +1443,141 @@ pub struct RasterizerVulkan {
     trace_failure_details: u32,
     /// `PrepareDraw`'s static set of the draws whose skipping was logged.
     skipped_draws_seen: HashSet<(u64, u64, &'static str)>,
+
+    /// 3rd GPU thread (`GPURender`) disjoint resources and SPSC follower host.
+    render_staging_pool: StagingBufferPool,
+    unlend_capture: GuestDescriptorQueue,
+    render_views: HashMap<i32, Box<Maxwell3D>>,
+    render_kepler_dummy: Option<Box<KeplerCompute>>,
+    null_buffer_address: vk::DeviceAddress,
+    render_follower: Option<RenderFollowerHost>,
+    unlend_sequence: u64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RenderPacketKind {
+    #[default]
+    Empty,
+    Draw,
+    Clear,
+    Dispatch,
+}
+
+struct UnlentDraw {
+    channel_id: i32,
+    gpu_memory: Option<Arc<MemoryManager>>,
+    pipeline: *mut GraphicsPipeline,
+    params: DrawParams,
+    is_indexed: bool,
+    view: nx2_render_view::Packet,
+    half: GraphicsBackHalf,
+}
+
+impl Default for UnlentDraw {
+    fn default() -> Self {
+        Self {
+            channel_id: -1,
+            gpu_memory: None,
+            pipeline: std::ptr::null_mut(),
+            params: DrawParams::default(),
+            is_indexed: false,
+            view: nx2_render_view::Packet::default(),
+            half: GraphicsBackHalf::default(),
+        }
+    }
+}
+
+// SAFETY: `pipeline` points to a heap-boxed `GraphicsPipeline` owned by `PipelineCache`, accessed
+// exclusively by `GPURender` while unlent packets are in flight.
+unsafe impl Send for UnlentDraw {}
+
+#[derive(Default)]
+struct UnlentClear {
+    channel_id: i32,
+    gpu_memory: Option<Arc<MemoryManager>>,
+    layer_count: u32,
+    view: nx2_render_view::Packet,
+}
+
+struct UnlentDispatch {
+    channel_id: i32,
+    gpu_memory: Option<Arc<MemoryManager>>,
+    pipeline: *mut ComputePipeline,
+    tic: DescriptorTable,
+    tsc: DescriptorTable,
+    launch_description: LaunchParams,
+    grid: [u32; 3],
+    indirect: bool,
+    indirect_buffer: vk::Buffer,
+    indirect_offset: vk::DeviceSize,
+    written_storage_buffers: ComputeStorageWrites,
+    half: ComputeBackHalf,
+}
+
+impl Default for UnlentDispatch {
+    fn default() -> Self {
+        Self {
+            channel_id: -1,
+            gpu_memory: None,
+            pipeline: std::ptr::null_mut(),
+            tic: DescriptorTable::default(),
+            tsc: DescriptorTable::default(),
+            launch_description: LaunchParams::default(),
+            grid: [0; 3],
+            indirect: false,
+            indirect_buffer: vk::Buffer::null(),
+            indirect_offset: 0,
+            written_storage_buffers: ComputeStorageWrites::new(),
+            half: ComputeBackHalf::default(),
+        }
+    }
+}
+
+// SAFETY: `pipeline` points to a heap-boxed `ComputePipeline` owned by `PipelineCache`, accessed
+// exclusively by `GPURender` while unlent packets are in flight.
+unsafe impl Send for UnlentDispatch {}
+
+#[derive(Default)]
+struct RenderSlot {
+    kind: RenderPacketKind,
+    draw: UnlentDraw,
+    clear: UnlentClear,
+    dispatch: UnlentDispatch,
+}
+
+struct RenderFollowerHost {
+    sender: Sender<RenderSlot, ()>,
+    thread: Option<JoinHandle<()>>,
+    _wake: Arc<WakeSignal>,
+}
+
+/// Raw pointer wrapper passed to the `"GPURender"` thread (lives strictly inside `Box<RasterizerVulkan>`).
+struct SendRasterizerPtr(*mut RasterizerVulkan);
+
+// SAFETY: `RasterizerVulkan` lives in a stable `Box` inside `RendererVulkan`; `GPUBack` and
+// `GPURender` access strictly disjoint fields while packets are in flight, and `GPURender` is
+// joined before `RasterizerVulkan` is dropped.
+unsafe impl Send for SendRasterizerPtr {}
+
+/// Restores `StateTracker`'s dirty-flag pointer on scope exit when `GPURender` finishes a packet.
+struct SwapFlagsGuard {
+    state_tracker: *mut StateTracker,
+    prev: *mut Flags,
+}
+
+impl Drop for SwapFlagsGuard {
+    fn drop(&mut self) {
+        // SAFETY: `state_tracker` outlives the guard and `prev` was saved by `swap_flags`.
+        unsafe {
+            let _ = (*self.state_tracker).swap_flags(self.prev);
+        }
+    }
+}
+
+fn render_follower_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| env_first("EDEN_NX2_RENDER_FOLLOWER") != Some(b'0'));
+    *ENABLED
 }
 
 // SAFETY: the raw pointers name pipelines, which the pipeline cache of the same rasterizer owns, and engines, which are only
@@ -1424,8 +1589,8 @@ macro_rules! query_context {
     ($self:expr, $maxwell3d:expr) => {
         QueryContext {
             device_memory: &$self.device_memory,
-            buffer_cache: &mut $self.buffer_cache,
-            buffer_cache_runtime: &mut $self.buffer_cache_runtime,
+            buffer_cache: Some(&mut $self.buffer_cache),
+            buffer_cache_runtime: Some(&mut $self.buffer_cache_runtime),
             device: &$self.device,
             memory_allocator: &$self.memory_allocator,
             state_tracker: &mut $self.state_tracker,
@@ -1438,6 +1603,37 @@ macro_rules! query_context {
             maxwell3d: $maxwell3d,
             uncommitted_operations: &mut $self.fence_manager.uncommitted_operations,
         }
+    };
+}
+
+macro_rules! query_context_render {
+    ($self:expr, $maxwell3d:expr) => {
+        QueryContext {
+            device_memory: &$self.device_memory,
+            buffer_cache: None,
+            buffer_cache_runtime: None,
+            device: &$self.device,
+            memory_allocator: &$self.memory_allocator,
+            state_tracker: &mut $self.state_tracker,
+            scheduler: &mut $self.scheduler,
+            staging_pool: &mut $self.render_staging_pool,
+            guest_descriptor_queue: &mut $self.guest_descriptor_queue,
+            compute_pass_descriptor_queue: &mut $self.compute_pass_descriptor_queue,
+            descriptor_pool: &mut $self.descriptor_pool,
+            gpu: &$self.gpu,
+            maxwell3d: $maxwell3d,
+            uncommitted_operations: &mut $self.fence_manager.uncommitted_operations,
+        }
+    };
+}
+
+macro_rules! queries_render {
+    ($self:expr, $maxwell3d:expr, $function:ident($($argument:expr),* $(,)?)) => {
+        $self.query_cache.$function(
+            &mut $self.query_cache_runtime,
+            &mut query_context_render!($self, $maxwell3d)
+            $(, $argument)*
+        )
     };
 }
 
@@ -1474,6 +1670,14 @@ impl RasterizerVulkan {
             None,
             if scheduler.buffer_arena_enabled() { 2 } else { 1 },
         );
+        let render_staging_pool = StagingBufferPool::new(
+            &device,
+            &memory_allocator,
+            &scheduler,
+            None,
+            if scheduler.buffer_arena_enabled() { 2 } else { 1 },
+        );
+        let unlend_capture = GuestDescriptorQueue::new_capture(&device);
         let mut descriptor_pool = DescriptorPool::new(&device, &mut scheduler);
         let mut guest_descriptor_queue = GuestDescriptorQueue::new(
             &device,
@@ -1533,19 +1737,19 @@ impl RasterizerVulkan {
             &mut vk_buffer_cache::Runtime {
                 this: &mut buffer_cache_runtime,
                 memory_allocator: &memory_allocator,
-                scheduler: &mut scheduler,
-                state_tracker: &mut state_tracker,
+                scheduler: Some(&mut scheduler),
+                state_tracker: Some(&mut state_tracker),
                 staging_pool: &mut staging_pool,
                 guest_descriptor_queue: &mut guest_descriptor_queue,
-                compute_pass_descriptor_queue: &mut compute_pass_descriptor_queue,
-                descriptor_pool: &mut descriptor_pool,
+                compute_pass_descriptor_queue: Some(&mut compute_pass_descriptor_queue),
+                descriptor_pool: Some(&mut descriptor_pool),
             },
         );
         let mut uncommitted_operations = OperationList::new();
         let mut query_cache_runtime = QueryCacheRuntime::new(&mut QueryContext {
             device_memory: &device_memory,
-            buffer_cache: &mut buffer_cache,
-            buffer_cache_runtime: &mut buffer_cache_runtime,
+            buffer_cache: Some(&mut buffer_cache),
+            buffer_cache_runtime: Some(&mut buffer_cache_runtime),
             device: &device,
             memory_allocator: &memory_allocator,
             state_tracker: &mut state_tracker,
@@ -1714,7 +1918,716 @@ impl RasterizerVulkan {
             trace_draw_hashes: (0, 0),
             trace_failure_details: 0,
             skipped_draws_seen: HashSet::new(),
+            render_staging_pool,
+            unlend_capture,
+            render_views: HashMap::new(),
+            render_kepler_dummy: Some(Box::new(KeplerCompute::default())),
+            null_buffer_address: 0,
+            render_follower: None,
+            unlend_sequence: 0,
         }
+    }
+
+    /// Pre-initializes `null_buffer_address` once while single-threaded so `GPURender` can read
+    /// it without touching `BufferCacheRuntime`.
+    pub fn ensure_null_buffer_address(&mut self) {
+        self.null_buffer_address = buffer_runtime!(self).null_buffer_address();
+    }
+
+    /// Spawns the `"GPURender"` thread when `EDEN_NX2_RENDER_FOLLOWER != "0"` and the buffer arena
+    /// is enabled. Must only be called once `RasterizerVulkan` resides at a stable heap address.
+    pub fn start_render_follower(&mut self) {
+        if self.render_follower.is_some()
+            || !render_follower_enabled()
+            || !self.scheduler.buffer_arena_enabled()
+        {
+            return;
+        }
+        let wake = Arc::new(WakeSignal::new());
+        let (sender, mut receiver) =
+            nx2_render_follower::follower::<RenderSlot, ()>(nx2_render_follower::Config {
+                slots: 256,
+                render_wake: Some(Arc::clone(&wake)),
+                ..nx2_render_follower::Config::default()
+            });
+        let ptr = SendRasterizerPtr(std::ptr::from_mut(self));
+        match std::thread::Builder::new().name("GPURender".into()).spawn(move || {
+            let ptr = ptr;
+            loop {
+                let kind = receiver.play_next(
+                    None,
+                    || {},
+                    |entry| {
+                        if let Entry::Packet(slot) = entry {
+                            // SAFETY: `GPUBack` and `GPURender` touch strictly disjoint fields while
+                            // packets are in flight, and `stop_render_follower` joins before drop.
+                            unsafe { (*ptr.0).play_render_slot(slot) };
+                        }
+                    },
+                );
+                if kind == Kind::Stop {
+                    break;
+                }
+            }
+        }) {
+            Ok(handle) => {
+                self.render_follower =
+                    Some(RenderFollowerHost { sender, thread: Some(handle), _wake: wake });
+            }
+            Err(error) => {
+                log_warning!("Failed to spawn GPURender thread: {error}");
+            }
+        }
+    }
+
+    /// Waits for `"GPURender"` to finish all in-flight unlent packets (fast atomic check when idle).
+    #[inline]
+    pub fn drain_render_follower(&mut self) {
+        if let Some(host) = &self.render_follower
+            && host.sender.pending()
+        {
+            host.sender.wait();
+        }
+    }
+
+    /// Stops and joins the `"GPURender"` thread cleanly before teardown.
+    pub fn stop_render_follower(&mut self) {
+        if let Some(mut host) = self.render_follower.take() {
+            host.sender.stop();
+            if let Some(handle) = host.thread.take() {
+                let _ = handle.join();
+            }
+        }
+        self.render_views.clear();
+    }
+
+    /// Synchronizes `GPURender`'s cached `Maxwell3D` dirty flags back into `GPUBack`'s engine
+    /// after draining `GPURender` so a lent draw/clear/channel-bind sees every submit invalidation.
+    fn sync_render_view_into_engine(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
+        if let Some(view) = self.render_views.remove(&channel_id) {
+            for (dst, src) in maxwell3d.dirty.flags.iter_mut().zip(&view.dirty.flags) {
+                *dst |= *src;
+            }
+            maxwell3d.render_view_writes = None;
+        }
+    }
+
+    /// Non-destructive check for pending guest CPU writes or landed list words.
+    fn has_pending_cpu_writes(&self) -> bool {
+        !self.landed_words.texture_cache.is_empty()
+            || !self.landed_words.pipeline_cache.is_empty()
+            || self.gpu.next_written(&self.device_memory).is_some()
+    }
+
+    /// Checks whether `flush_caching` has no pending writes without draining `GPURender`.
+    /// Returns `false` if writes exist (leaving them buffered in `self.cached_writes` for the
+    /// lent path to apply after draining `GPURender`).
+    fn try_empty_flush_caching(&mut self, channel: &mut ChannelInfo<'_>) -> bool {
+        if !self.accumulated_invalidations.is_empty()
+            || !self.cached_writes.inner.is_empty()
+            || !self.cached_writes.inline_data.is_empty()
+            || !self.cached_writes.constant_buffer_data.is_empty()
+        {
+            return false;
+        }
+        if let Some(front) = channel.front.as_deref_mut() {
+            let mut writes = std::mem::take(&mut self.cached_writes);
+            front.flush_caching(&mut writes);
+            let empty = writes.inner.is_empty()
+                && writes.inline_data.is_empty()
+                && writes.constant_buffer_data.is_empty();
+            self.cached_writes = writes;
+            empty
+        } else {
+            true
+        }
+    }
+
+    /// Dispatches one unlent packet on the `"GPURender"` thread.
+    fn play_render_slot(&mut self, slot: &mut RenderSlot) {
+        match slot.kind {
+            RenderPacketKind::Empty => {}
+            RenderPacketKind::Draw => self.play_unlent_draw(&mut slot.draw),
+            RenderPacketKind::Clear => self.play_unlent_clear(&mut slot.clear),
+            RenderPacketKind::Dispatch => self.play_unlent_dispatch(&mut slot.dispatch),
+        }
+        slot.kind = RenderPacketKind::Empty;
+    }
+
+    /// `RasterizerVulkan::TryUnlendDraw` (`vk_rasterizer.cpp:2139-2435`).
+    fn try_unlend_draw(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: &Arc<MemoryManager>,
+        is_indexed: bool,
+        draw_params: DrawParams,
+    ) -> bool {
+        if self.render_follower.is_none()
+            || self.bound_channel_id < 0
+            || self.frame_dump.is_capturing
+            || self.frame_dump.is_counting
+            || render_trace::enabled()
+            || draw_reuse_probe_enabled()
+            || crate::query_cache::frame_trace::enabled()
+            || channel.maxwell3d.regs.transform_feedback_enabled != 0
+            || channel.maxwell3d.regs.is_mesh_enabled()
+            || self.has_pending_cpu_writes()
+            || !self.try_empty_flush_caching(channel)
+        {
+            return false;
+        }
+        let key_unchanged = channel
+            .maxwell3d
+            .render_view_writes
+            .as_deref()
+            .is_some_and(|w| !w.key_words_written(channel.maxwell3d));
+        let Some((pipeline_ptr, back_spec)) = self.pipeline_cache.try_unlent_graphics_pipeline(
+            channel.maxwell3d,
+            channel.gpu_memory,
+            key_unchanged,
+        ) else {
+            return false;
+        };
+
+        self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
+        let forwarded = nx2_render_view::forwarded();
+        let mut start_flags = [false; 256];
+        for i in 0..256 {
+            start_flags[i] = channel.maxwell3d.dirty.flags[i] && forwarded[i];
+        }
+        channel.maxwell3d.render_view_writes_mut().key_words_seen();
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let channel_id = self.bound_channel_id;
+
+        let Self {
+            render_follower,
+            buffer_cache,
+            buffer_cache_runtime,
+            memory_allocator,
+            staging_pool,
+            unlend_capture,
+            ..
+        } = self;
+        let host = render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::Draw;
+            let draw = &mut slot.draw;
+            draw.channel_id = channel_id;
+            draw.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            draw.pipeline = pipeline_ptr;
+            draw.params = draw_params;
+            draw.is_indexed = is_indexed;
+
+            let arena_storage = std::mem::take(&mut draw.half.commands);
+            buffer_cache_runtime.arena().begin_collect(arena_storage);
+            {
+                let mut back_runtime = vk_buffer_cache::Runtime {
+                    this: buffer_cache_runtime,
+                    memory_allocator,
+                    scheduler: None,
+                    state_tracker: None,
+                    staging_pool,
+                    guest_descriptor_queue: unlend_capture,
+                    compute_pass_descriptor_queue: None,
+                    descriptor_pool: None,
+                };
+                back_spec.configure_back(
+                    channel.maxwell3d,
+                    channel.gpu_memory,
+                    buffer_cache,
+                    &mut back_runtime,
+                    is_indexed,
+                    &mut draw.half,
+                );
+            }
+            let (commands, stamp) = buffer_cache_runtime.arena().close_collect();
+            draw.half.commands = commands;
+            draw.half.stamp = stamp;
+
+            let writes = channel
+                .maxwell3d
+                .render_view_writes
+                .take()
+                .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
+            let mut writes = writes;
+            writes.pack_into(channel.maxwell3d, true, &mut draw.view);
+            channel.maxwell3d.render_view_writes = Some(writes);
+            for i in 0..256 {
+                draw.view.raised[i] |=
+                    start_flags[i] || (channel.maxwell3d.dirty.flags[i] && forwarded[i]);
+                if forwarded[i] {
+                    channel.maxwell3d.dirty.flags[i] = false;
+                }
+            }
+        });
+        true
+    }
+
+    /// `RasterizerVulkan::PlayUnlentDraw` (`vk_rasterizer.cpp:2437-2525`): runs on `"GPURender"`.
+    fn play_unlent_draw(&mut self, draw: &mut UnlentDraw) {
+        let Some(gpu_memory) = draw.gpu_memory.take() else {
+            return;
+        };
+        let mut view = self
+            .render_views
+            .remove(&draw.channel_id)
+            .unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        nx2_render_view::apply(&mut view, &draw.view);
+        // SAFETY: `view` lives until the end of this function, and `guard` restores the previous
+        // `dirty.flags` pointer on every exit path before `view` is put back into `render_views`.
+        let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
+        let _guard = SwapFlagsGuard {
+            state_tracker: std::ptr::from_mut(&mut self.state_tracker),
+            prev: prev_flags,
+        };
+
+        self.flush_work(&view, false);
+
+        let mut kepler_dummy =
+            self.render_kepler_dummy.take().unwrap_or_else(|| Box::new(KeplerCompute::default()));
+        // SAFETY: `draw.pipeline` is exclusively owned by `GPURender` while packets are in flight.
+        let pipeline = unsafe { &mut *draw.pipeline };
+        let configured = {
+            let mut channel = ChannelInfo {
+                maxwell3d: &mut view,
+                kepler_compute: &mut kepler_dummy,
+                gpu_memory: &gpu_memory,
+                front: None,
+                queries: None,
+            };
+            pipeline.configure_render(
+                &mut self.scheduler,
+                &mut self.state_tracker,
+                &mut self.texture_cache,
+                &mut self.texture_cache_runtime,
+                &self.memory_allocator,
+                &mut self.render_staging_pool,
+                &mut self.blit_image,
+                &mut self.descriptor_pool,
+                &mut self.guest_descriptor_queue,
+                &mut self.compute_pass_descriptor_queue,
+                &mut self.descriptor_buffer_ring,
+                self.bindless_heap.as_mut(),
+                &mut self.render_pass_cache,
+                &mut channel,
+                self.null_buffer_address,
+                &draw.half,
+                draw.is_indexed,
+            )
+        };
+        if configured {
+            let mut channel = ChannelInfo {
+                maxwell3d: &mut view,
+                kepler_compute: &mut kepler_dummy,
+                gpu_memory: &gpu_memory,
+                front: None,
+                queries: None,
+            };
+            self.update_dynamic_states_impl(&mut channel, Some(pipeline), true);
+            queries_render!(self, Some(&*channel.maxwell3d), notify_segment(true));
+            let zpass = channel.maxwell3d.regs.zpass_pixel_count_enable != 0;
+            queries_render!(
+                self,
+                Some(&*channel.maxwell3d),
+                counter_enable(QueryType::ZPassPixelCount64, zpass)
+            );
+            let hashes = pipeline.shader_hashes();
+            self.scheduler.trace_graphics_pipeline(hashes);
+            self.trace_draw_hashes = (hashes[1], hashes[5]);
+            record_direct_draw(&mut self.scheduler, draw.params, self.trace_draw_hashes);
+        }
+        self.render_kepler_dummy = Some(kepler_dummy);
+        drop(_guard);
+        self.render_views.insert(draw.channel_id, view);
+    }
+
+    /// `RasterizerVulkan::TryUnlendClear` (`vk_rasterizer.cpp:3241-3335`).
+    fn try_unlend_clear(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: &Arc<MemoryManager>,
+        layer_count: u32,
+    ) -> bool {
+        if self.render_follower.is_none()
+            || self.bound_channel_id < 0
+            || self.frame_dump.is_capturing
+            || self.frame_dump.is_counting
+            || render_trace::enabled()
+            || draw_reuse_probe_enabled()
+            || crate::query_cache::frame_trace::enabled()
+            || self.has_pending_cpu_writes()
+        {
+            return false;
+        }
+        let regs = &*channel.maxwell3d.regs;
+        let surface = regs.clear_surface;
+        let slot = surface.rt() as usize;
+        // Volume color-only clears can take `clear_volume_slices` (which reads staging / guest).
+        if surface.z() == 0 && surface.s() == 0 && slot < regs.rt.len() && regs.rt[slot].depth() > 1
+        {
+            return false;
+        }
+        // Whole-surface zero color clears mirror zeros into overlapping storage buffers and guest
+        // memory via `zero_buffers_under_clear`; lend them so `GPUBack` owns `buffer_cache`.
+        if surface.r() != 0
+            && surface.g() != 0
+            && surface.b() != 0
+            && surface.a() != 0
+            && layer_count == 1
+            && slot < regs.rt.len()
+        {
+            let rt = &regs.rt[slot];
+            if rt.address() != 0
+                && rt.depth() <= 1
+                && clear_covers_target(regs, rt.width, rt.height)
+            {
+                let format = surface::pixel_format_from_render_target_format(rt.format);
+                let is_integer = surface::is_pixel_format_integer(format);
+                let is_signed = surface::is_pixel_format_signed_integer(format);
+                let int_size = surface::pixel_component_size_bits_integer(format) as u64;
+                let zero_bits = (0..4).all(|i| {
+                    let value = regs.clear_color[i];
+                    let bits = if !is_integer {
+                        value.to_bits()
+                    } else if !is_signed {
+                        ((int_size << 1) as f32 * value) as u32
+                    } else {
+                        (((int_size as i64 - 1) << 1) as f32 * (value - 0.5)) as i32 as u32
+                    };
+                    bits == 0
+                });
+                if zero_bits {
+                    let info = crate::texture_cache::image_info::ImageInfo::from_render_target(
+                        rt,
+                        regs.anti_alias_samples_mode,
+                    );
+                    let size = texture_util::calculate_guest_size_in_bytes(&info) as u64;
+                    if texture_util::guest_bytes_are_pixels(&info)
+                        && channel.gpu_memory.max_continuous_range(rt.address(), size as usize)
+                            as u64
+                            == size
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !self.try_empty_flush_caching(channel) {
+            return false;
+        }
+        if surface.r() == 0
+            && surface.g() == 0
+            && surface.b() == 0
+            && surface.a() == 0
+            && surface.z() == 0
+            && surface.s() == 0
+        {
+            return true;
+        }
+
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let channel_id = self.bound_channel_id;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::Clear;
+            let clear = &mut slot.clear;
+            clear.channel_id = channel_id;
+            clear.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            clear.layer_count = layer_count;
+            let mut writes = channel
+                .maxwell3d
+                .render_view_writes
+                .take()
+                .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
+            writes.pack_into(channel.maxwell3d, true, &mut clear.view);
+            channel.maxwell3d.render_view_writes = Some(writes);
+        });
+        let forwarded = nx2_render_view::forwarded();
+        for i in 0..256 {
+            if forwarded[i]
+                && i != common_dirty::Shaders as usize
+                && i != common_dirty::VertexBuffers as usize
+                && i != Dirty::VertexInput as usize
+                && i != Dirty::ViewportSwizzles as usize
+            {
+                channel.maxwell3d.dirty.flags[i] = false;
+            }
+        }
+        true
+    }
+
+    /// `RasterizerVulkan::PlayUnlentClear` (`vk_rasterizer.cpp:3336-3360`): runs on `"GPURender"`.
+    fn play_unlent_clear(&mut self, clear: &mut UnlentClear) {
+        let Some(gpu_memory) = clear.gpu_memory.take() else {
+            return;
+        };
+        let mut view = self
+            .render_views
+            .remove(&clear.channel_id)
+            .unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        nx2_render_view::apply(&mut view, &clear.view);
+        // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
+        let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
+        let _guard = SwapFlagsGuard {
+            state_tracker: std::ptr::from_mut(&mut self.state_tracker),
+            prev: prev_flags,
+        };
+        self.flush_work(&view, false);
+        let mut kepler_dummy =
+            self.render_kepler_dummy.take().unwrap_or_else(|| Box::new(KeplerCompute::default()));
+        {
+            let mut channel = ChannelInfo {
+                maxwell3d: &mut view,
+                kepler_compute: &mut kepler_dummy,
+                gpu_memory: &gpu_memory,
+                front: None,
+                queries: None,
+            };
+            self.clear_impl_inner(&mut channel, clear.layer_count, true);
+        }
+        self.render_kepler_dummy = Some(kepler_dummy);
+        drop(_guard);
+        self.render_views.insert(clear.channel_id, view);
+    }
+
+    /// `RasterizerVulkan::TryUnlendDispatch` (`vk_rasterizer.cpp:3722-3905`).
+    fn try_unlend_dispatch(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: &Arc<MemoryManager>,
+    ) -> bool {
+        if self.render_follower.is_none()
+            || self.bound_channel_id < 0
+            || self.frame_dump.is_capturing
+            || self.frame_dump.is_counting
+            || render_trace::enabled()
+            || draw_reuse_probe_enabled()
+            || crate::query_cache::frame_trace::enabled()
+            || channel.kepler_compute.get_indirect_list_slot().is_some()
+            || self.buffer_cache.nx2_has_list_copy_requests()
+            || self.has_pending_cpu_writes()
+            || !self.try_empty_flush_caching(channel)
+        {
+            return false;
+        }
+        let indirect_address = channel.kepler_compute.get_indirect_compute_address();
+        let qmd = &channel.kepler_compute.launch_description;
+        let grid = [qmd.grid_dim_x(), qmd.grid_dim_y(), qmd.grid_dim_z()];
+        if indirect_address.is_none() {
+            let max_dim = self.device.get_max_compute_work_group_count();
+            if grid[0] > max_dim[0] || grid[1] > max_dim[1] || grid[2] > max_dim[2] {
+                return false;
+            }
+        }
+        let Some((pipeline_ptr, back_spec)) =
+            self.pipeline_cache.unlent_compute_pipeline(channel.kepler_compute, channel.gpu_memory)
+        else {
+            return false;
+        };
+
+        self.buffer_cache.compute_launch = ComputeLaunch::from(&*channel.kepler_compute);
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let channel_id = self.bound_channel_id;
+        let tic = channel.kepler_compute.regs.tic;
+        let tsc = channel.kepler_compute.regs.tsc;
+        let launch_description = channel.kepler_compute.launch_description;
+
+        let Self {
+            render_follower,
+            buffer_cache,
+            buffer_cache_runtime,
+            memory_allocator,
+            staging_pool,
+            unlend_capture,
+            ..
+        } = self;
+        let host = render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::Dispatch;
+            let dispatch = &mut slot.dispatch;
+            dispatch.channel_id = channel_id;
+            dispatch.gpu_memory = Some(Arc::clone(gpu_memory_arc));
+            dispatch.pipeline = pipeline_ptr;
+            dispatch.tic = tic;
+            dispatch.tsc = tsc;
+            dispatch.launch_description = launch_description;
+            dispatch.grid = grid;
+            dispatch.indirect = indirect_address.is_some();
+            dispatch.indirect_buffer = vk::Buffer::null();
+            dispatch.indirect_offset = 0;
+
+            let arena_storage = std::mem::take(&mut dispatch.half.commands);
+            buffer_cache_runtime.arena().begin_collect(arena_storage);
+            {
+                let mut back_runtime = vk_buffer_cache::Runtime {
+                    this: buffer_cache_runtime,
+                    memory_allocator,
+                    scheduler: None,
+                    state_tracker: None,
+                    staging_pool,
+                    guest_descriptor_queue: unlend_capture,
+                    compute_pass_descriptor_queue: None,
+                    descriptor_pool: None,
+                };
+                back_spec.configure_back(
+                    channel.kepler_compute,
+                    channel.gpu_memory,
+                    buffer_cache,
+                    &mut back_runtime,
+                    &mut dispatch.half,
+                );
+                dispatch.written_storage_buffers.clear();
+                buffer_cache.for_each_written_compute_storage_buffer(
+                    |buffer, offset, device_addr, gpu_addr, size, exact_size| {
+                        dispatch.written_storage_buffers.push(ComputeStorageWrite {
+                            buffer: buffer.handle(),
+                            buffer_offset: u64::from(offset),
+                            device_addr,
+                            gpu_addr,
+                            size,
+                            exact_size,
+                        });
+                    },
+                );
+                if let Some(addr) = indirect_address {
+                    let (buffer, offset) = obtain_indirect_buffer(
+                        buffer_cache,
+                        &mut back_runtime,
+                        channel.gpu_memory,
+                        addr,
+                    );
+                    dispatch.indirect_buffer = buffer_cache.get_buffer(buffer).handle();
+                    dispatch.indirect_offset = u64::from(offset);
+                }
+                buffer_cache.note_work_recorded(&mut back_runtime, true);
+            }
+            let (commands, stamp) = buffer_cache_runtime.arena().close_collect();
+            dispatch.half.commands = commands;
+            dispatch.half.stamp = stamp;
+        });
+        true
+    }
+
+    /// `RasterizerVulkan::PlayUnlentDispatch` (`vk_rasterizer.cpp:3909-4045`): runs on `"GPURender"`.
+    fn play_unlent_dispatch(&mut self, dispatch: &mut UnlentDispatch) {
+        let Some(gpu_memory) = dispatch.gpu_memory.take() else {
+            return;
+        };
+        let mut view = self
+            .render_views
+            .remove(&dispatch.channel_id)
+            .unwrap_or_else(|| Box::new(Maxwell3D::default()));
+        // SAFETY: `view` outlives `_guard`, which restores the previous `dirty.flags` pointer.
+        let prev_flags = unsafe { self.state_tracker.swap_flags(&mut view.dirty.flags) };
+        let _guard = SwapFlagsGuard {
+            state_tracker: std::ptr::from_mut(&mut self.state_tracker),
+            prev: prev_flags,
+        };
+        self.flush_work(&view, true);
+        self.texture_cache_runtime.end_depth_feedback();
+
+        let mut kepler_dummy =
+            self.render_kepler_dummy.take().unwrap_or_else(|| Box::new(KeplerCompute::default()));
+        kepler_dummy.regs.tic = dispatch.tic;
+        kepler_dummy.regs.tsc = dispatch.tsc;
+        kepler_dummy.launch_description = dispatch.launch_description;
+        let linked_tsc = dispatch.launch_description.linked_tsc();
+
+        let recorded = Recorded(dispatch.pipeline.cast_const());
+        // SAFETY: `dispatch.pipeline` is exclusively owned by `GPURender` while packets are in flight.
+        let pipeline = unsafe { &mut *dispatch.pipeline };
+        let defer_bind = !dispatch.written_storage_buffers.is_empty();
+        let mut deferred_bind: Option<BindCommand> = None;
+        let configured = {
+            let mut channel = ChannelInfo {
+                maxwell3d: &mut view,
+                kepler_compute: &mut kepler_dummy,
+                gpu_memory: &gpu_memory,
+                front: None,
+                queries: None,
+            };
+            let mut context = crate::renderer_vulkan::pipeline_helper::ConfigureContext {
+                scheduler: &mut self.scheduler,
+                state_tracker: &mut self.state_tracker,
+                buffer_cache: None,
+                buffer_cache_runtime: None,
+                texture_cache: &mut self.texture_cache,
+                texture_cache_runtime: &mut self.texture_cache_runtime,
+                memory_allocator: &self.memory_allocator,
+                staging_pool: &mut self.render_staging_pool,
+                blit_image: &mut self.blit_image,
+                descriptor_pool: &mut self.descriptor_pool,
+                guest_descriptor_queue: &mut self.guest_descriptor_queue,
+                compute_pass_descriptor_queue: &mut self.compute_pass_descriptor_queue,
+                descriptor_buffer_ring: &mut self.descriptor_buffer_ring,
+                bindless_heap: self.bindless_heap.as_mut(),
+                render_pass_cache: &mut self.render_pass_cache,
+                channel: &mut channel,
+                null_buffer_address: self.null_buffer_address,
+            };
+            pipeline.configure_render(
+                &mut context,
+                &dispatch.half,
+                linked_tsc,
+                if defer_bind { Some(&mut deferred_bind) } else { None },
+            ) == ConfigureResult::Ready
+        };
+        self.render_kepler_dummy = Some(kepler_dummy);
+        if configured {
+            let shader_hash = pipeline.shader_hash();
+            let written_images = pipeline.written_images().to_vec();
+            for written_view_id in written_images {
+                let _ =
+                    textures_render!(self, publish_compute_collision_image_view(written_view_id));
+            }
+            self.scheduler.request_outside_render_pass_operation_context();
+            self.scheduler.note_compute_writes();
+            let prepared_storage =
+                self.prepare_compute_storage_writes_render(&dispatch.written_storage_buffers);
+            self.scheduler.trace_compute_pipeline(shader_hash);
+            let worker = self.scheduler.worker_state();
+            if dispatch.indirect {
+                let indirect_buffer = dispatch.indirect_buffer;
+                let indirect_offset = dispatch.indirect_offset;
+                if indirect_buffer != vk::Buffer::null() {
+                    self.scheduler.record(move |cmdbuf| {
+                        record_dispatch_barrier(cmdbuf);
+                        if let Some(bind) = &mut deferred_bind {
+                            bind(cmdbuf);
+                        }
+                        if !recorded.get().is_bound() {
+                            return;
+                        }
+                        worker.trace_gpu_work(cmdbuf, shader_hash, 0, [0; 3], || {
+                            cmdbuf.dispatch_indirect(indirect_buffer, indirect_offset);
+                        });
+                    });
+                }
+            } else {
+                let dim = dispatch.grid;
+                self.scheduler.record(move |cmdbuf| {
+                    record_dispatch_barrier(cmdbuf);
+                    if let Some(bind) = &mut deferred_bind {
+                        bind(cmdbuf);
+                    }
+                    if !recorded.get().is_bound() {
+                        return;
+                    }
+                    worker.trace_gpu_work(cmdbuf, shader_hash, 0, dim, || {
+                        cmdbuf.dispatch(dim[0], dim[1], dim[2]);
+                    });
+                });
+            }
+            self.sync_compute_storage_writes_render(&dispatch.written_storage_buffers);
+            if prepared_storage {
+                self.scheduler.invalidate_state(&mut self.state_tracker);
+            }
+        }
+        drop(_guard);
+        self.render_views.insert(dispatch.channel_id, view);
     }
 
     /// The query cache, its runtime and what both reach, apart from each other.
@@ -1729,7 +2642,9 @@ impl RasterizerVulkan {
     fn flush_caching(&mut self, channel: &mut ChannelInfo<'_>) {
         self.note_cpu_writes();
         let mut writes = std::mem::take(&mut self.cached_writes);
-        channel.front.flush_caching(&mut writes);
+        if let Some(front) = channel.front.as_deref_mut() {
+            front.flush_caching(&mut writes);
+        }
         writes.inner.append(&mut self.accumulated_invalidations);
         if !writes.inner.is_empty() {
             self.inner_invalidation(&writes.inner);
@@ -2888,13 +3803,172 @@ impl RasterizerVulkan {
         buffers!(self, note_work_recorded(dispatch));
     }
 
-    /// Returns whether the draw was recorded or had nothing to record.
-    pub fn draw(
+    /// `MayRunNx2IndirectReset` (`vk_rasterizer.cpp:1281-1318`): checks if the bound vertex shader
+    /// matches the Turing indirect-record reset kernel.
+    fn may_run_nx2_indirect_reset(
+        &self,
+        channel: &ChannelInfo<'_>,
+        is_indexed: bool,
+        instance_count: u32,
+    ) -> bool {
+        const PROGRAM: [u32; 44] = [
+            0xff007321, 0x0002fcff, 0x00000000, 0x000e2400, 0x00007a11, 0x00004400, 0x078018ff,
+            0x001fca00, 0xff017624, 0x00004500, 0x000e06ff, 0x000fcc00, 0x00007381, 0x00000000,
+            0x001eab00, 0x000ea200, 0x00037802, 0x00000001, 0x00000f00, 0x000fca00, 0x00007386,
+            0x00000403, 0x0010a900, 0x004fe800, 0x00007386, 0x000000ff, 0x0010a900, 0x000fe800,
+            0x00007386, 0x000008ff, 0x0010a900, 0x000fe800, 0x00007386, 0x00000cff, 0x0010a900,
+            0x000fe800, 0x00007386, 0x000010ff, 0x0010a900, 0x000fe200, 0x0000794d, 0x00000000,
+            0x03800000, 0x000fea00,
+        ];
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            !std::env::var("EDEN_NX2_INDIRECT_RESET").is_ok_and(|value| value.starts_with('0'))
+        });
+        let regs = &channel.maxwell3d.regs;
+        let draw = &channel.maxwell3d.draw_manager.draw_state;
+        if !enabled
+            || is_indexed
+            || instance_count != 1
+            || regs.is_mesh_enabled()
+            || draw.topology != maxwell::PrimitiveTopology::Points
+        {
+            return false;
+        }
+        let program = (u64::from(regs.pipelines[1].reserved[0] & 0xff) << 32)
+            | u64::from(regs.pipelines[1].reserved[1]);
+        let address = program.wrapping_add(128);
+        let byte_size = size_of_val(&PROGRAM);
+        if !channel.gpu_memory.is_fully_mapped_range(address, byte_size) {
+            return false;
+        }
+        let mut raw = [0u8; size_of_val(&PROGRAM)];
+        channel.gpu_memory.read_block_unsafe(address, &mut raw);
+        let mut code = [0u32; 44];
+        for (dst, chunk) in code.iter_mut().zip(raw.chunks_exact(4)) {
+            *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        code == PROGRAM
+    }
+
+    /// `TryNx2IndirectReset` (`vk_rasterizer.cpp:1322-1391`): executes the Turing indirect-record
+    /// reset shader's pointer-list writes directly on the host.
+    fn try_nx2_indirect_reset(
         &mut self,
         channel: &mut ChannelInfo<'_>,
         is_indexed: bool,
         instance_count: u32,
     ) -> bool {
+        if !self.may_run_nx2_indirect_reset(channel, is_indexed, instance_count) {
+            return false;
+        }
+        nx2_fast_draw::break_(nx2_fast_draw::Reason::IndirectReset, 0);
+        self.flush_work(channel.maxwell3d, false);
+        let reject = |reason: &str| {
+            static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if REPORTED.fetch_add(1, Ordering::Relaxed) < 8 {
+                log_warning!("Indirect reset skipped: {reason}");
+            }
+            false
+        };
+        let in_gpu_range = |address: u64, size: usize| -> bool {
+            size != 0
+                && address <= u64::MAX - size as u64
+                && channel.gpu_memory.is_within_gpu_address_range(address)
+                && channel.gpu_memory.is_within_gpu_address_range(address + size as u64 - 1)
+        };
+        let cbuf = channel.maxwell3d.state.shader_stages[0].const_buffers[0];
+        if !cbuf.enabled
+            || cbuf.size < 0x120
+            || !in_gpu_range(cbuf.address, 0x120)
+            || !channel.gpu_memory.is_fully_mapped_range(cbuf.address + 0x110, 16)
+        {
+            return reject("descriptor unavailable");
+        }
+        let mut desc_raw = [0u8; 16];
+        channel.gpu_memory.read_block_unsafe(cbuf.address + 0x110, &mut desc_raw);
+        let list = u64::from_le_bytes(desc_raw[0..8].try_into().unwrap());
+        let list_size = u64::from_le_bytes(desc_raw[8..16].try_into().unwrap()) as u32;
+        let draw = &channel.maxwell3d.draw_manager.draw_state;
+        let first = u64::from(draw.vertex_buffer.first);
+        let count = u64::from(draw.vertex_buffer.count);
+        let entries = u64::from(list_size) / 8;
+        const MAX_ENTRIES: u64 = 1 << 20;
+        if list == 0
+            || count == 0
+            || count > MAX_ENTRIES
+            || first > entries
+            || count > entries - first
+            || list > u64::MAX - first * 8
+        {
+            return reject("list outside mapped descriptor");
+        }
+        let range_begin = list + first * 8;
+        let range_size = (count * 8) as usize;
+        if range_begin > u64::MAX - range_size as u64
+            || !in_gpu_range(range_begin, range_size)
+            || !channel.gpu_memory.is_fully_mapped_range(range_begin, range_size)
+        {
+            return reject("list outside mapped descriptor");
+        }
+        let mut ptr_bytes = vec![0u8; range_size];
+        channel.gpu_memory.read_block_unsafe(range_begin, &mut ptr_bytes);
+        let pointers: Vec<u64> = ptr_bytes
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect();
+        const RECORD: [u32; 5] = [0, 1, 0, 0, 0];
+        let mut record_bytes = [0u8; 20];
+        for (dst, &word) in record_bytes.chunks_exact_mut(4).zip(&RECORD) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        for &pointer in &pointers {
+            if pointer == 0 {
+                return reject("record is null");
+            }
+            if !in_gpu_range(pointer, record_bytes.len())
+                || !channel.gpu_memory.is_fully_mapped_range(pointer, record_bytes.len())
+            {
+                return reject("record not mapped");
+            }
+            if pointer < range_begin + range_size as u64
+                && range_begin < pointer + record_bytes.len() as u64
+            {
+                return reject("record overlaps pointer list");
+            }
+            let segments = channel.gpu_memory.get_submapped_range(pointer, record_bytes.len());
+            if segments.len() != 1
+                || segments[0].0 != pointer
+                || segments[0].1 != record_bytes.len()
+            {
+                return reject("record crosses a mapping boundary");
+            }
+        }
+        for pointer in pointers {
+            self.accelerate_inline_to_memory(channel, pointer, &record_bytes);
+        }
+        static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if REPORTED.fetch_add(1, Ordering::Relaxed) < 5 {
+            log_info!("Indirect reset: {} records", count);
+        }
+        true
+    }
+
+    /// Returns whether the draw was recorded or had nothing to record.
+    pub fn draw(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: Option<&Arc<MemoryManager>>,
+        is_indexed: bool,
+        instance_count: u32,
+    ) -> bool {
+        if self.may_run_nx2_indirect_reset(channel, is_indexed, instance_count) {
+            self.drain_render_follower();
+            let channel_id = self.bound_channel_id;
+            self.sync_render_view_into_engine(channel_id, channel.maxwell3d);
+            if self.try_nx2_indirect_reset(channel, is_indexed, instance_count) {
+                return true;
+            }
+        }
         {
             // A draw's first and count can come from memory a skipped (rejected) compute program
             // should have written. Past 16M vertices they are garbage: building the quad index
@@ -2930,13 +4004,29 @@ impl RasterizerVulkan {
             instance_count,
             is_indexed,
         );
+        if channel.maxwell3d.regs.transform_feedback_enabled == 0 && draw_params.num_vertices == 0 {
+            if crate::query_cache::frame_trace::enabled() {
+                self.trace_draws += 1;
+                self.trace_zero_direct += 1;
+            }
+            return true;
+        }
+        if instance_count != 0
+            && let Some(gpu_memory_arc) = gpu_memory_arc
+            && self.try_unlend_draw(channel, gpu_memory_arc, is_indexed, draw_params)
+        {
+            return true;
+        }
+        self.drain_render_follower();
+        let channel_id = self.bound_channel_id;
+        self.sync_render_view_into_engine(channel_id, channel.maxwell3d);
+        self.note_cpu_writes();
         if channel.maxwell3d.regs.transform_feedback_enabled == 0
-            && (draw_params.num_vertices == 0
-                || (instance_count == 0
-                    && self.current_graphics_pipeline(channel).is_some_and(|pipeline| {
-                        // SAFETY: the pipeline cache just gave it out and owns it.
-                        !unsafe { &*pipeline }.is_mesh_pipeline()
-                    })))
+            && instance_count == 0
+            && self.current_graphics_pipeline(channel).is_some_and(|pipeline| {
+                // SAFETY: the pipeline cache just gave it out and owns it.
+                !unsafe { &*pipeline }.is_mesh_pipeline()
+            })
         {
             if crate::query_cache::frame_trace::enabled() {
                 self.trace_draws += 1;
@@ -2991,6 +4081,120 @@ impl RasterizerVulkan {
             },
             false,
         )
+    }
+
+    /// `RasterizerVulkan::DrawIndirect` (`vk_rasterizer.cpp:2796-2890`).
+    pub fn draw_indirect(&mut self, channel: &mut ChannelInfo<'_>) {
+        let src = channel.maxwell3d.draw_manager.indirect_state;
+        let params = crate::buffer_cache::buffer_cache_base::IndirectParams {
+            is_byte_count: src.is_byte_count,
+            is_indexed: src.is_indexed,
+            include_count: src.include_count,
+            count_start_address: src.count_start_address,
+            indirect_start_address: src.indirect_start_address,
+            buffer_size: src.buffer_size,
+            max_draw_counts: src.max_draw_counts,
+            stride: src.stride,
+        };
+        self.buffer_cache.set_draw_indirect(Some(params));
+        let _ = self.prepare_draw(
+            channel,
+            params.is_indexed,
+            |this, channel, _pipeline| {
+                if render_trace::sample_frame(this.render_trace_frame)
+                    && this.render_trace_draws <= 2048
+                {
+                    log_info!(
+                        "Render trace indirect: frame={} draw={} address={:#x} \
+                         count_address={:#x} bytes={} max_draws={} stride={} \
+                         include_count={} byte_count={} mesh={}",
+                        this.render_trace_frame,
+                        this.render_trace_draws,
+                        params.indirect_start_address,
+                        params.count_start_address,
+                        params.buffer_size,
+                        params.max_draw_counts,
+                        params.stride,
+                        params.include_count,
+                        params.is_byte_count,
+                        this.mesh_draw
+                    );
+                }
+                if this.mesh_draw {
+                    this.trace_draw_failure(channel.maxwell3d, "indirect task/mesh unsupported");
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        log_warning!("Indirect task/mesh draw skipped");
+                    }
+                    return;
+                }
+                let (buffer, offset) = this.buffer_cache.get_draw_indirect_buffer();
+                let buffer_obj = buffer.handle();
+                let offset = u64::from(offset);
+                let worker = this.scheduler.worker_state();
+                if params.is_byte_count {
+                    let stride = params.stride as u32;
+                    this.scheduler.record(move |cmdbuf| {
+                        if worker.graphics_pipeline_missing() {
+                            return;
+                        }
+                        cmdbuf.draw_indirect_byte_count_ext(1, 0, buffer_obj, offset, 0, stride);
+                    });
+                    return;
+                }
+                if params.include_count {
+                    let (count_buffer, offset_base) = this.buffer_cache.get_draw_indirect_count();
+                    let draw_buffer_obj = count_buffer.handle();
+                    let offset_base = u64::from(offset_base);
+                    let max_draws = params.max_draw_counts as u32;
+                    let stride = params.stride as u32;
+                    let is_indexed = params.is_indexed;
+                    this.scheduler.record(move |cmdbuf| {
+                        if worker.graphics_pipeline_missing() {
+                            return;
+                        }
+                        if is_indexed {
+                            cmdbuf.draw_indexed_indirect_count(
+                                buffer_obj,
+                                offset,
+                                draw_buffer_obj,
+                                offset_base,
+                                max_draws,
+                                stride,
+                            );
+                        } else {
+                            cmdbuf.draw_indirect_count(
+                                buffer_obj,
+                                offset,
+                                draw_buffer_obj,
+                                offset_base,
+                                max_draws,
+                                stride,
+                            );
+                        }
+                    });
+                    return;
+                }
+                let max_draws = params.max_draw_counts as u32;
+                let stride = params.stride as u32;
+                let is_indexed = params.is_indexed;
+                let (v_hash, f_hash) = this.trace_draw_hashes;
+                this.scheduler.record(move |cmdbuf| {
+                    if worker.graphics_pipeline_missing() {
+                        return;
+                    }
+                    worker.trace_gpu_work(cmdbuf, v_hash, f_hash, [0; 3], || {
+                        if is_indexed {
+                            cmdbuf.draw_indexed_indirect(buffer_obj, offset, max_draws, stride);
+                        } else {
+                            cmdbuf.draw_indirect(buffer_obj, offset, max_draws, stride);
+                        }
+                    });
+                });
+            },
+            true,
+        );
+        self.buffer_cache.set_draw_indirect(None);
     }
 
     fn trace_draw_failure(&mut self, maxwell3d: &Maxwell3D, reason: &str) {
@@ -3529,10 +4733,24 @@ impl RasterizerVulkan {
 
 /// Clears.
 impl RasterizerVulkan {
-    pub fn clear(&mut self, channel: &mut ChannelInfo<'_>, layer_count: u32) {
+    pub fn clear(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: Option<&Arc<MemoryManager>>,
+        layer_count: u32,
+    ) {
+        if let Some(gpu_memory_arc) = gpu_memory_arc
+            && self.try_unlend_clear(channel, gpu_memory_arc, layer_count)
+        {
+            return;
+        }
+        self.drain_render_follower();
+        let channel_id = self.bound_channel_id;
+        self.sync_render_view_into_engine(channel_id, channel.maxwell3d);
+        self.note_cpu_writes();
         self.flush_work(channel.maxwell3d, false);
         self.flush_caching(channel);
-        self.clear_impl(channel, layer_count);
+        self.clear_impl_inner(channel, layer_count, false);
         self.zero_buffers_under_clear(channel);
     }
 
@@ -3553,7 +4771,12 @@ impl RasterizerVulkan {
         }
     }
 
-    fn clear_impl(&mut self, channel: &mut ChannelInfo<'_>, layer_count: u32) {
+    fn clear_impl_inner(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        layer_count: u32,
+        playing_unlent: bool,
+    ) {
         let clear_surface = channel.maxwell3d.regs.clear_surface;
         let use_color = clear_surface.r() != 0
             || clear_surface.g() != 0
@@ -3566,9 +4789,17 @@ impl RasterizerVulkan {
         }
 
         self.texture_cache_runtime.end_depth_feedback();
-        textures!(self, update_render_targets(channel.maxwell3d, true, layer_count, 0));
+        if playing_unlent {
+            textures_render!(self, update_render_targets(channel.maxwell3d, true, layer_count, 0));
+        } else {
+            textures!(self, update_render_targets(channel.maxwell3d, true, layer_count, 0));
+        }
         let regs = &*channel.maxwell3d.regs;
-        let mut framebuffer_id = textures!(self, get_framebuffer(0xff));
+        let mut framebuffer_id = if playing_unlent {
+            textures_render!(self, get_framebuffer(0xff))
+        } else {
+            textures!(self, get_framebuffer(0xff))
+        };
         // An unrelated attachment can shrink the Vulkan render area. Fast Fusion leaves a
         // 128x128 cubemap depth target bound when it clears the full-size lighting target.
         let slot = clear_surface.rt() as usize;
@@ -3583,7 +4814,11 @@ impl RasterizerVulkan {
                 && (render_area.width < target_size.width
                     || render_area.height < target_size.height)
             {
-                framebuffer_id = textures!(self, get_color_clear_framebuffer(slot as u32));
+                framebuffer_id = if playing_unlent {
+                    textures_render!(self, get_color_clear_framebuffer(slot as u32))
+                } else {
+                    textures!(self, get_color_clear_framebuffer(slot as u32))
+                };
             }
         }
         if self.frame_dump.is_counting {
@@ -3601,13 +4836,15 @@ impl RasterizerVulkan {
         let base_array_layer = clear_surface.layer();
         let clear_layers =
             get_framebuffer_clear_layers(base_array_layer, layer_count, framebuffer_layers);
-        if self.clear_volume_slices(
-            regs,
-            framebuffer_layers,
-            render_area,
-            base_array_layer,
-            layer_count,
-        ) {
+        if !playing_unlent
+            && self.clear_volume_slices(
+                regs,
+                framebuffer_layers,
+                render_area,
+                base_array_layer,
+                layer_count,
+            )
+        {
             return;
         }
         if clear_layers.count == 0 {
@@ -3721,15 +4958,27 @@ impl RasterizerVulkan {
             );
         }
 
-        queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
+        if playing_unlent {
+            queries_render!(self, Some(&*channel.maxwell3d), notify_segment(true));
+        } else {
+            queries!(self, Some(&*channel.maxwell3d), notify_segment(true));
+        }
         // Deferred load-op clears have no render pass yet. Starting a query here
         // would begin it outside the pass and end it inside the next draw's pass.
         let zpass = !can_defer_clear && regs.zpass_pixel_count_enable != 0;
-        queries!(
-            self,
-            Some(&*channel.maxwell3d),
-            counter_enable(QueryType::ZPassPixelCount64, zpass)
-        );
+        if playing_unlent {
+            queries_render!(
+                self,
+                Some(&*channel.maxwell3d),
+                counter_enable(QueryType::ZPassPixelCount64, zpass)
+            );
+        } else {
+            queries!(
+                self,
+                Some(&*channel.maxwell3d),
+                counter_enable(QueryType::ZPassPixelCount64, zpass)
+            );
+        }
         self.update_viewports_state(channel.maxwell3d);
         let regs = &*channel.maxwell3d.regs;
 
@@ -3810,7 +5059,8 @@ impl RasterizerVulkan {
                 && framebuffer_layers == 1;
             // Skip while host conditional rendering is active: the predicate lives on the GPU, so
             // mirroring on the CPU / buffer_clear would zero guest memory even if the clear is skipped.
-            if color_full_channels
+            if !playing_unlent
+                && color_full_channels
                 && zero_bits
                 && whole_surface
                 && rt.address() != 0
@@ -3936,6 +5186,42 @@ impl RasterizerVulkan {
             );
         }
     }
+
+    fn prepare_compute_storage_writes_render(&mut self, writes: &ComputeStorageWrites) -> bool {
+        let mut recorded = false;
+        for write in writes {
+            if textures_render!(
+                self,
+                prepare_compute_storage_write(
+                    write.buffer,
+                    write.buffer_offset,
+                    write.device_addr,
+                    write.gpu_addr,
+                    write.size,
+                    write.exact_size,
+                )
+            ) {
+                recorded = true;
+            }
+        }
+        recorded
+    }
+
+    fn sync_compute_storage_writes_render(&mut self, writes: &ComputeStorageWrites) {
+        for write in writes {
+            textures_render!(
+                self,
+                sync_compute_storage_write(
+                    write.buffer,
+                    write.buffer_offset,
+                    write.device_addr,
+                    write.gpu_addr,
+                    write.size,
+                    write.exact_size,
+                )
+            );
+        }
+    }
 }
 
 /// A pointer that a recorded command takes to the worker.
@@ -3963,7 +5249,20 @@ fn native_compute_failure(channel: &ChannelInfo<'_>, what: &str) -> ShaderResult
 /// Compute, queries and the list slots.
 impl RasterizerVulkan {
     /// Fails where C++ throws `Shader::RuntimeError`, which the compute engine catches: the dispatch is dropped.
-    pub fn dispatch_compute(&mut self, channel: &mut ChannelInfo<'_>) -> ShaderResult<()> {
+    pub fn dispatch_compute(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        gpu_memory_arc: Option<&Arc<MemoryManager>>,
+    ) -> ShaderResult<()> {
+        if let Some(gpu_memory_arc) = gpu_memory_arc
+            && self.try_unlend_dispatch(channel, gpu_memory_arc)
+        {
+            return Ok(());
+        }
+        self.drain_render_follower();
+        let channel_id = self.bound_channel_id;
+        self.sync_render_view_into_engine(channel_id, channel.maxwell3d);
+        self.note_cpu_writes();
         self.flush_work(channel.maxwell3d, true);
         self.flush_caching(channel);
         self.buffer_cache.compute_launch = ComputeLaunch::from(&*channel.kepler_compute);
@@ -4051,6 +5350,10 @@ impl RasterizerVulkan {
         if self.frame_dump.is_counting {
             self.frame_dump.note_launch(shader_hash);
             self.last_launch = (shader_hash, pipeline.written_images().to_vec());
+        }
+        let written_images = pipeline.written_images().to_vec();
+        for written_view_id in written_images {
+            let _ = textures!(self, publish_compute_collision_image_view(written_view_id));
         }
 
         let shadow = byte_addressed_shadow.clone();
@@ -5156,6 +6459,7 @@ impl RasterizerVulkan {
         }
         self.fence_manager.tick_frame();
         self.staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
+        self.render_staging_pool.tick_frame(&self.memory_allocator, &mut self.scheduler);
         textures!(self, tick_frame());
         self.scheduler.join_recorders();
     }
@@ -5178,6 +6482,7 @@ impl RasterizerVulkan {
     }
 
     pub fn tick_frame(&mut self) {
+        self.drain_render_follower();
         self.tick_frame_render();
         self.tick_frame_back_full();
     }
@@ -5385,10 +6690,7 @@ impl RasterizerVulkan {
             .segments()
             .set_transform_feedback_enabled(maxwell3d.regs.transform_feedback_enabled != 0);
         if self.descriptor_buffer_ring.needs_submit(&self.scheduler)
-            || self
-                .bindless_heap
-                .as_ref()
-                .is_some_and(|heap| heap.needs_submit(&self.scheduler))
+            || self.bindless_heap.as_ref().is_some_and(|heap| heap.needs_submit(&self.scheduler))
         {
             self.draw_counter = 0;
             self.scheduler.flush(&mut self.state_tracker);
@@ -5715,7 +7017,18 @@ impl RasterizerVulkan {
         channel: &mut ChannelInfo<'_>,
         pipeline: Option<&GraphicsPipeline>,
     ) {
-        self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
+        self.update_dynamic_states_impl(channel, pipeline, false);
+    }
+
+    fn update_dynamic_states_impl(
+        &mut self,
+        channel: &mut ChannelInfo<'_>,
+        pipeline: Option<&GraphicsPipeline>,
+        playing_unlent: bool,
+    ) {
+        if !playing_unlent {
+            self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
+        }
         // A mesh emulation pipeline has static input assembly and vertex input. Binding it replaces
         // that dynamic state, so leave it to the next regular draw to set again.
         let emulated_mesh = pipeline.is_some_and(GraphicsPipeline::is_emulated_mesh);
@@ -5852,7 +7165,7 @@ impl RasterizerVulkan {
                     .with_current_pipeline(channel, |pipeline| pipeline.has_dynamic_vertex_input()),
             };
             if has_dynamic_vertex_input {
-                self.update_vertex_input(channel.maxwell3d);
+                self.update_vertex_input_impl(channel.maxwell3d, playing_unlent);
             }
         }
     }
@@ -6529,7 +7842,13 @@ impl RasterizerVulkan {
     }
 
     fn update_vertex_input(&mut self, maxwell3d: &mut Maxwell3D) {
-        self.buffer_cache.apply_deleted_flags(maxwell3d);
+        self.update_vertex_input_impl(maxwell3d, false);
+    }
+
+    fn update_vertex_input_impl(&mut self, maxwell3d: &mut Maxwell3D, playing_unlent: bool) {
+        if !playing_unlent {
+            self.buffer_cache.apply_deleted_flags(maxwell3d);
+        }
         let mut record = maxwell3d.dirty.flags[Dirty::VertexInput as usize]
             || maxwell3d.dirty.flags[common_dirty::VertexBuffers as usize];
         if !record {
@@ -6704,6 +8023,8 @@ impl RasterizerVulkan {
     }
 
     pub fn bind_channel(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) {
+        self.drain_render_follower();
+        self.sync_render_view_into_engine(channel_id, maxwell3d);
         self.last_repack_engine = std::ptr::null();
         self.uniform_writes_lost = true;
         self.texture_cache_runtime.end_depth_feedback();
@@ -6716,6 +8037,8 @@ impl RasterizerVulkan {
     }
 
     pub fn release_channel(&mut self, channel_id: i32) {
+        self.drain_render_follower();
+        self.render_views.remove(&channel_id);
         if channel_id == self.bound_channel_id {
             self.state_tracker.clear_channel();
             self.last_repack_engine = std::ptr::null();

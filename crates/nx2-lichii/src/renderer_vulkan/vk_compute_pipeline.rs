@@ -25,6 +25,7 @@ use ash::vk;
 use nx2_gpu::engines::kepler_compute::KeplerCompute;
 
 use crate::buffer_cache::buffer_cache_base::{BufferCache, ComputeUniformBufferSizes};
+use crate::buffer_cache::command_arena::CommandArena;
 use crate::cache_types::GPUVAddr;
 use crate::memory_manager::MemoryManager;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
@@ -59,7 +60,7 @@ use crate::renderer_vulkan::vk_texture_cache::{
     ByteAddressedRange, ByteAddressedShadow, TextureCacheRuntime,
 };
 use crate::renderer_vulkan::vk_update_descriptor::{
-    ComputePassDescriptorQueue, GuestDescriptorQueue,
+    ComputePassDescriptorQueue, DescriptorUpdateEntry, GuestDescriptorQueue,
 };
 use crate::shader_cache::shader_jobs::{
     ShaderJob, ShaderJobHandle, ShaderJobPriority, ShaderJobScheduler, ShaderJobStatus,
@@ -154,6 +155,112 @@ struct BuildState {
     /// Whether the SPIR-V uses cooperative matrices, for the build only: info's at construction,
     /// then the deferred emission's, set in the job's CPU stage before its driver stage builds.
     uses_cooperative_matrix: bool,
+}
+
+/// `ComputePipeline::BackHalf`: GPUBack-prepared compute dispatch packet played by `GPURender`.
+#[derive(Default)]
+pub struct ComputeBackHalf {
+    pub commands: CommandArena,
+    pub stamp: u64,
+    pub handles: Vec<u32>,
+    pub entries: Vec<DescriptorUpdateEntry>,
+}
+
+impl ComputeBackHalf {
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.stamp = 0;
+        self.handles.clear();
+        self.entries.clear();
+    }
+}
+
+/// Immutable compute pipeline metadata read by `GPUBack::configure_back` without borrowing
+/// `GPURender`'s `&mut ComputePipeline`.
+pub struct ComputeBackSpec {
+    shared: Arc<Shared>,
+    uniform_buffer_sizes: ComputeUniformBufferSizes,
+    has_texel_buffers: bool,
+    has_byte_addressed_r16: bool,
+}
+
+impl ComputeBackSpec {
+    /// `ComputePipeline::ConfigureBack` (`vk_compute_pipeline.cpp:830-973`): binds storage/uniform
+    /// buffers, reads texture/image handles, and captures descriptor entries + `BufferArena`
+    /// commands on `GPUBack` without touching `Scheduler` or `TextureCache`.
+    pub fn configure_back(
+        &self,
+        kepler_compute: &nx2_gpu::engines::kepler_compute::KeplerCompute,
+        gpu_memory: &MemoryManager,
+        buffer_cache: &mut BufferCache,
+        buffer_runtime: &mut crate::renderer_vulkan::vk_buffer_cache::Runtime<'_>,
+        half: &mut ComputeBackHalf,
+    ) {
+        let info = &self.shared.info;
+        half.handles.clear();
+        half.entries.clear();
+        buffer_cache.set_compute_uniform_buffer_state(
+            info.constant_buffer_mask,
+            &self.uniform_buffer_sizes,
+        );
+        buffer_cache.unbind_compute_storage_buffers(buffer_runtime);
+        for (ssbo_index, desc) in info.storage_buffers_descriptors.iter().enumerate() {
+            debug_assert!(desc.count == 1);
+            buffer_cache.bind_compute_storage_buffer(
+                buffer_runtime,
+                gpu_memory,
+                ssbo_index,
+                desc.cbuf_index,
+                desc.cbuf_offset,
+                desc.is_written,
+                desc.indirect_offset,
+                &desc.write_extent,
+                desc.is_bindless_cbuf,
+            );
+        }
+
+        let storage_alignment = self.shared.device.get_storage_buffer_alignment();
+        {
+            let reader = HandleReader {
+                info,
+                kepler_compute,
+                gpu_memory,
+                buffer_cache: RefCell::new(buffer_cache),
+                storage_alignment,
+            };
+            for desc in &info.texture_descriptors {
+                if desc.count > 1 && desc.handle_program != !0 {
+                    half.handles.extend(reader.read_raw_handles(desc));
+                    continue;
+                }
+                for index in 0..desc.count {
+                    let raw = if handle_is_storage_pointer(info, desc, index) {
+                        0
+                    } else {
+                        reader.read_raw(desc, index)
+                    };
+                    half.handles.push(raw);
+                }
+            }
+            for desc in &info.image_descriptors {
+                for index in 0..desc.count {
+                    half.handles.push(reader.read_raw(desc, index));
+                }
+            }
+        }
+
+        buffer_cache.unbind_compute_texture_buffers();
+        buffer_runtime
+            .guest_descriptor_queue
+            .begin_capture(self.shared.uses_descriptor_buffer, self.shared.bindless.is_some());
+        buffer_cache.update_compute_buffers(buffer_runtime, gpu_memory);
+        buffer_cache.bind_host_compute_buffers(buffer_runtime, gpu_memory);
+        half.entries.extend_from_slice(buffer_runtime.guest_descriptor_queue.captured_entries());
+        if buffer_cache.any_buffer_uploaded {
+            buffer_runtime.post_copy_barrier();
+            buffer_cache.any_buffer_uploaded = false;
+        }
+    }
 }
 
 /// The parts of `ComputePipeline` that jobs and recorded commands use
@@ -306,6 +413,7 @@ impl Shared {
 
 pub struct ComputePipeline {
     shared: Arc<Shared>,
+    back_spec: Arc<ComputeBackSpec>,
     num_descriptor_entries: usize,
     written_images: Vec<ImageViewId>,
     wait_logged: bool,
@@ -388,6 +496,44 @@ impl HandleReader<'_> {
         self.kepler_compute.launch_description.linked_tsc()
     }
 
+    fn read_raw(&self, desc: &impl Descriptor, index: u32) -> u32 {
+        if desc.handle_program() != !0 {
+            return evaluate_texture_handle_cached(
+                self.info,
+                desc.handle_program(),
+                &mut |cbuf| self.cbuf_address(cbuf),
+                &RefCell::new(&mut |addr| self.read_u32(addr)),
+                &mut |binding| self.storage_base(binding),
+                index,
+            );
+        }
+        debug_assert!(self.is_enabled(desc.cbuf_index()));
+        let offset = desc.cbuf_offset() + (index << desc.size_shift().unwrap_or(0));
+        let addr = self.config_address(desc.cbuf_index()) + u64::from(offset);
+        if let Some((secondary_index, secondary_offset, secondary_shift)) = desc.secondary() {
+            debug_assert!(self.is_enabled(secondary_index));
+            let separate_addr = self.config_address(secondary_index) + u64::from(secondary_offset);
+            let lhs_raw = self.read_u32(addr) << desc.shift_left();
+            let rhs_raw = self.read_u32(separate_addr) << secondary_shift;
+            return lhs_raw | rhs_raw;
+        }
+        self.read_u32(addr)
+    }
+
+    fn read_raw_handles(&self, desc: &impl Descriptor) -> Vec<u32> {
+        let mut handles = Vec::with_capacity(desc.count() as usize);
+        evaluate_texture_handles_cached(
+            self.info,
+            desc.handle_program(),
+            &mut |cbuf| self.cbuf_address(cbuf),
+            &RefCell::new(&mut |addr| self.read_u32(addr)),
+            &mut |binding| self.storage_base(binding),
+            desc.count(),
+            &mut |_, raw| handles.push(raw),
+        );
+        handles
+    }
+
     fn read_handle(&self, desc: &impl Descriptor, index: u32) -> (u32, u32) {
         let via_header_index = self.via_header_index();
         if desc.handle_program() != !0 {
@@ -459,8 +605,8 @@ impl ComputePipeline {
         let num_sizes = uniform_buffer_sizes.len();
         uniform_buffer_sizes.copy_from_slice(&info.constant_buffer_used_sizes[..num_sizes]);
 
-        let has_texel_buffers =
-            !info.texture_buffer_descriptors.is_empty() || !info.image_buffer_descriptors.is_empty();
+        let has_texel_buffers = !info.texture_buffer_descriptors.is_empty()
+            || !info.image_buffer_descriptors.is_empty();
         let bindless_shared = bindless.filter(|_| !has_texel_buffers).cloned();
 
         let mut uses_push_descriptor = false;
@@ -581,8 +727,17 @@ impl ComputePipeline {
         } else if !build_queue.owner_builds {
             shared.run_build();
         }
+        let has_byte_addressed_r16 =
+            shared.info.image_descriptors.iter().any(|desc| desc.is_byte_addressed);
+        let back_spec = Arc::new(ComputeBackSpec {
+            shared: Arc::clone(&shared),
+            uniform_buffer_sizes,
+            has_texel_buffers,
+            has_byte_addressed_r16,
+        });
         Ok(Self {
             shared,
+            back_spec,
             num_descriptor_entries,
             written_images: Vec::new(),
             wait_logged: false,
@@ -596,6 +751,22 @@ impl ComputePipeline {
             jobs: build_queue.jobs.clone(),
             job,
         })
+    }
+
+    /// `ComputePipeline::CanUnlend` (`vk_compute_pipeline.h:112`): true when built, non-failed,
+    /// and without texel buffers or packed byte-addressed R16 shadow images.
+    #[must_use]
+    pub fn can_unlend(&self) -> bool {
+        self.is_built()
+            && self.is_bound()
+            && !self.back_spec.has_texel_buffers
+            && !self.back_spec.has_byte_addressed_r16
+    }
+
+    /// Immutable back-half descriptor for `GPUBack::configure_back`.
+    #[must_use]
+    pub fn back_spec(&self) -> Arc<ComputeBackSpec> {
+        Arc::clone(&self.back_spec)
     }
 
     #[must_use]
@@ -706,11 +877,13 @@ impl ComputePipeline {
         shadow: &mut Option<ByteAddressedShadow>,
         deferred_bind: Option<&mut Option<BindCommand>>,
     ) -> ConfigureResult {
+        let null_buffer_address = buffer_cache_runtime.null_buffer_address_ro();
         let mut context = ConfigureContext {
             scheduler,
             state_tracker,
-            buffer_cache,
-            buffer_cache_runtime,
+            buffer_cache: Some(buffer_cache),
+            buffer_cache_runtime: Some(buffer_cache_runtime),
+            null_buffer_address,
             texture_cache,
             texture_cache_runtime,
             memory_allocator,
@@ -727,6 +900,91 @@ impl ComputePipeline {
         // Nobody catches the exceptions that C++ throws from here.
         self.configure_impl(&mut context, pipelines, shadow, deferred_bind)
             .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// `ComputePipeline::ConfigureRender` (`vk_compute_pipeline.cpp:975-1044`): runs on
+    /// `GPURender` with zero mutable references to `GPUBack`'s `BufferCache`.
+    pub fn configure_render(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        half: &ComputeBackHalf,
+        linked_tsc: bool,
+        deferred_bind: Option<&mut Option<BindCommand>>,
+    ) -> ConfigureResult {
+        let shared = Arc::clone(&self.shared);
+        let info = &shared.info;
+        context.texture_cache.synchronize_descriptors(
+            context.channel.maxwell3d,
+            context.channel.kepler_compute,
+            true,
+        );
+        let mut views: Vec<ImageViewInOut> = Vec::with_capacity(half.handles.len());
+        let mut samplers: Vec<SamplerId> = Vec::new();
+        let mut handle_it = half.handles.iter().copied();
+        for desc in &info.texture_descriptors {
+            let table = desc.count > 1 && desc.handle_program != !0;
+            let mut last_sampler_index = !0u32;
+            let mut sampler = SamplerId::default();
+            for index in 0..desc.count {
+                let raw = handle_it.next().unwrap_or(0);
+                let pair = if !table && handle_is_storage_pointer(info, desc, index) {
+                    NULL_TEXTURE_HANDLE
+                } else {
+                    texture_pair(raw, linked_tsc)
+                };
+                views.push(ImageViewInOut {
+                    index: pair.0,
+                    blacklist: false,
+                    id: ImageViewId::default(),
+                });
+                if !table || pair.1 != last_sampler_index {
+                    sampler = textures!(context, get_sampler_id(pair.1, true));
+                    last_sampler_index = pair.1;
+                }
+                samplers.push(sampler);
+            }
+        }
+        for desc in &info.image_descriptors {
+            for _ in 0..desc.count {
+                let raw = handle_it.next().unwrap_or(0);
+                views.push(ImageViewInOut {
+                    index: texture_pair(raw, linked_tsc).0,
+                    blacklist: desc.is_written,
+                    id: ImageViewId::default(),
+                });
+            }
+        }
+        textures!(context, fill_compute_image_views(&mut views));
+        if deferred_bind.is_some() {
+            self.sampled_images.clear();
+            self.sampled_images.extend(views[..samplers.len()].iter().zip(&samplers).map(
+                |(view, sampler)| SampledImage { tic: view.index, id: view.id, sampler: *sampler },
+            ));
+        }
+        self.written_images.clear();
+        let mut image_index = samplers.len();
+        for desc in &info.image_descriptors {
+            for _ in 0..desc.count {
+                if desc.is_written {
+                    self.written_images.push(views[image_index].id);
+                }
+                image_index += 1;
+            }
+        }
+        if shared.bindless.is_some() {
+            context
+                .guest_descriptor_queue
+                .acquire_bindless_bda(context.scheduler, self.num_descriptor_entries);
+        } else {
+            context.guest_descriptor_queue.acquire_descriptor_buffer(
+                context.scheduler,
+                self.num_descriptor_entries,
+                shared.uses_descriptor_buffer,
+            );
+        }
+        context.guest_descriptor_queue.add_entries(&half.entries);
+        context.scheduler.play_collected_arena(&half.commands, half.stamp, 0);
+        self.finish_configure(context, &views, &samplers, None, None, deferred_bind)
     }
 
     fn configure_impl(
@@ -752,23 +1010,25 @@ impl ComputePipeline {
             );
         }
 
-        context.buffer_cache.set_compute_uniform_buffer_state(
+        context.buffer_cache().set_compute_uniform_buffer_state(
             info.constant_buffer_mask,
             &self.uniform_buffer_sizes,
         );
-        context.buffer_cache.unbind_compute_storage_buffers(&buffer_runtime!(context));
+        buffers!(context, unbind_compute_storage_buffers());
         for (ssbo_index, desc) in info.storage_buffers_descriptors.iter().enumerate() {
             debug_assert!(desc.count == 1);
-            context.buffer_cache.bind_compute_storage_buffer(
-                &buffer_runtime!(context),
-                gpu_memory,
-                ssbo_index,
-                desc.cbuf_index,
-                desc.cbuf_offset,
-                desc.is_written,
-                desc.indirect_offset,
-                &desc.write_extent,
-                desc.is_bindless_cbuf,
+            buffers!(
+                context,
+                bind_compute_storage_buffer(
+                    gpu_memory,
+                    ssbo_index,
+                    desc.cbuf_index,
+                    desc.cbuf_offset,
+                    desc.is_written,
+                    desc.indirect_offset,
+                    &desc.write_extent,
+                    desc.is_bindless_cbuf,
+                )
             );
         }
 
@@ -788,7 +1048,12 @@ impl ComputePipeline {
                     info,
                     kepler_compute: &*context.channel.kepler_compute,
                     gpu_memory,
-                    buffer_cache: RefCell::new(&mut *context.buffer_cache),
+                    buffer_cache: RefCell::new(
+                        context
+                            .buffer_cache
+                            .as_deref_mut()
+                            .expect("buffer_cache required outside ConfigureRender"),
+                    ),
                     storage_alignment,
                 }
             };
@@ -904,17 +1169,19 @@ impl ComputePipeline {
             *shadow = Some(self.make_shadow(context, info, &views, first_image, shadow_index)?);
         }
 
-        context.buffer_cache.unbind_compute_texture_buffers();
+        context.buffer_cache().unbind_compute_texture_buffers();
         let mut index = 0;
         let mut add_buffer = |count: u32, format: Option<PixelFormat>, is_written, is_image| {
             for _ in 0..count {
                 let image_view = context.texture_cache.get_image_view(views[index].id);
-                context.buffer_cache.bind_compute_texture_buffer(
+                let (gpu_addr, buffer_size, img_format) =
+                    (image_view.gpu_addr, image_view.buffer_size(), image_view.format);
+                context.buffer_cache().bind_compute_texture_buffer(
                     gpu_memory,
                     index,
-                    image_view.gpu_addr,
-                    image_view.buffer_size(),
-                    format.unwrap_or(image_view.format),
+                    gpu_addr,
+                    buffer_size,
+                    format.unwrap_or(img_format),
                     is_written,
                     is_image,
                 );
@@ -936,7 +1203,7 @@ impl ComputePipeline {
                 .iter()
                 .all(|&id| context.texture_cache.storage_view_holds_shader_writes(id));
             let outputs_hold_data =
-                images_hold_shader_writes && context.buffer_cache.compute_writes_hold_gpu_data();
+                images_hold_shader_writes && context.buffer_cache().compute_writes_hold_gpu_data();
             if pipelines.skip_unbuilt_dispatch(self, outputs_hold_data) {
                 return Ok(ConfigureResult::Skipped);
             }
@@ -944,9 +1211,9 @@ impl ComputePipeline {
 
         buffers!(context, update_compute_buffers(gpu_memory));
         buffers!(context, bind_host_compute_buffers(gpu_memory));
-        if context.buffer_cache.any_buffer_uploaded {
+        if context.buffer_cache().any_buffer_uploaded {
             buffer_runtime!(context).post_copy_barrier();
-            context.buffer_cache.any_buffer_uploaded = false;
+            context.buffer_cache().any_buffer_uploaded = false;
         }
 
         if context.guest_descriptor_queue.has_rejected_texel_buffer() {
@@ -955,7 +1222,7 @@ impl ComputePipeline {
 
         // The dispatch records its bindings now, so the views it binds are stamped for this tick; a
         // batch a later call abandons releases them when the queue is next acquired.
-        let now = context.buffer_cache_runtime.arena().now(context.scheduler);
+        let now = context.buffer_cache_runtime().arena().now();
         context.guest_descriptor_queue.restamp_texel_views(now);
         Ok(self.finish_configure(
             context,
@@ -1226,7 +1493,11 @@ impl ComputePipeline {
                 bindless_bda = self.last_bindless_bda;
                 draw_args.touch_frame(context.scheduler);
             } else {
-                let null_bda = buffer_runtime!(context).null_buffer_address();
+                let null_bda = if context.null_buffer_address != 0 {
+                    context.null_buffer_address
+                } else {
+                    buffer_runtime!(context).null_buffer_address()
+                };
                 let draw_args =
                     context.bindless_heap.as_deref_mut().expect("bindless heap").draw_args();
                 let Some((bda, generation)) = draw_args.write_entries(

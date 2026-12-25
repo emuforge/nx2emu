@@ -201,7 +201,7 @@ fn get_framebuffer_layout(
 pub struct RendererVulkan {
     pub blit_swapchain: BlitScreen,
     pub present_manager: PresentManager,
-    pub rasterizer: RasterizerVulkan,
+    pub rasterizer: Box<RasterizerVulkan>,
     pub device: Arc<Device>,
     debug_messenger: DebugUtilsMessenger,
     pub messages: Arc<Messages>,
@@ -242,7 +242,7 @@ impl RendererVulkan {
         let scheduler = Scheduler::new(&device, &mut state_tracker);
         let present_manager = PresentManager::new();
         let blit_swapchain = BlitScreen::new();
-        let rasterizer = RasterizerVulkan::new(
+        let mut rasterizer = Box::new(RasterizerVulkan::new(
             gpu,
             device_memory,
             Arc::clone(&device),
@@ -250,7 +250,9 @@ impl RendererVulkan {
             state_tracker,
             scheduler,
             sparse_regions,
-        );
+        ));
+        rasterizer.ensure_null_buffer_address();
+        rasterizer.start_render_follower();
         let this = Self {
             blit_swapchain,
             present_manager,
@@ -278,6 +280,7 @@ impl RendererVulkan {
 
     pub fn composite(&mut self, framebuffers: &[FramebufferConfig]) {
         let Self { blit_swapchain, present_manager, rasterizer, device, trace_frame, .. } = self;
+        rasterizer.drain_render_follower();
         let current = present_manager.shown_frame().map(|frame| (frame.width, frame.height));
         let frame = present_manager
             .get_render_frame(&mut rasterizer.scheduler, &mut rasterizer.state_tracker);
@@ -305,7 +308,7 @@ impl RendererVulkan {
         let tick = rasterizer.scheduler.flush(&mut rasterizer.state_tracker);
         present_manager.frames[frame].present_done = tick;
 
-        present_manager.present(&mut rasterizer.scheduler, frame);
+        present_manager.present(frame);
 
         rasterizer.tick_frame();
     }
@@ -313,6 +316,7 @@ impl RendererVulkan {
     /// The part of `RenderToBuffer` that reads a frame back, for the frame that is shown: its width, its height and its pixels.
     pub fn read_shown_frame(&mut self) -> Option<(u32, u32, Vec<u8>)> {
         let Self { present_manager, rasterizer, .. } = self;
+        rasterizer.drain_render_follower();
         let frame = present_manager.shown_frame()?;
         let (width, height, image) = (frame.width, frame.height, *frame.image);
         let size = width as usize * height as usize * 4;
@@ -359,6 +363,7 @@ impl RendererVulkan {
 
 impl Drop for RendererVulkan {
     fn drop(&mut self) {
+        self.rasterizer.stop_render_follower();
         self.rasterizer.scheduler.register_on_submit(Box::new(|| {}));
         let _ = self.device.get_logical().wait_idle();
         self.blit_swapchain.clear_layers(&mut self.rasterizer);

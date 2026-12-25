@@ -30,6 +30,11 @@ impl InnerFence {
         self.base.is_stubbed()
     }
 
+    #[must_use]
+    pub const fn wait_tick(&self) -> u64 {
+        self.wait_tick
+    }
+
     pub fn queue(&mut self, scheduler: &mut Scheduler, state_tracker: &mut StateTracker) {
         if self.is_stubbed() {
             return;

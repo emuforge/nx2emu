@@ -627,6 +627,11 @@ impl StagingBufferPool {
         offset: vk::DeviceSize,
         size: usize,
     ) {
+        self.touch_stream_range_direct(offset, size);
+    }
+
+    /// Touches a stream range without needing `&Scheduler` (safe during `GPUBack::ConfigureBack`).
+    pub fn touch_stream_range_direct(&mut self, offset: vk::DeviceSize, size: usize) {
         let now = self.now();
         self.stream_ring.touch_range(offset as usize, size, now);
     }
@@ -651,6 +656,18 @@ impl StagingBufferPool {
         &mut self,
         memory_allocator: &MemoryAllocator,
         _scheduler: &Scheduler,
+        size: usize,
+        usage: MemoryUsage,
+        deferred: bool,
+    ) -> StagingBufferRef {
+        self.request_direct(memory_allocator, size, usage, deferred)
+    }
+
+    /// Allocates a staging buffer without needing `&Scheduler` (uses atomic `master_semaphore` /
+    /// `ArenaClock`, safe during `GPUBack::ConfigureBack`).
+    pub fn request_direct(
+        &mut self,
+        memory_allocator: &MemoryAllocator,
         size: usize,
         usage: MemoryUsage,
         deferred: bool,

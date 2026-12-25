@@ -3,19 +3,27 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //!
-//! In C++ `WritebackDefault` is true for three titles, by their program IDs (writeback_switches.h:14-31). Those are left out,
-//! as all that is there for one game, so it is false for every title. What it switches is all written.
+//! Collector/join write-backs and stale-page uploads are enabled game-agnostically by default so
+//! GPU-written images evicted or overlapped before resampling retain their contents instead of
+//! showing recycled host memory. `EDEN_NX2_WRITEBACK=0` disables them.
 
-/// Titles whose collector and join write-backs and stale-page uploads are on: they sample
-/// GPU-written images the collector would drop, which otherwise show recycled host memory.
-pub const fn writeback_default() -> bool {
-    false
+use std::sync::OnceLock;
+
+/// Whether collector/join write-backs and stale-page uploads are enabled.
+#[must_use]
+pub fn writeback_default() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("EDEN_NX2_WRITEBACK").is_ok_and(|value| value.starts_with('0'))
+    })
 }
 
-pub const fn any_writeback_on() -> bool {
+#[must_use]
+pub fn any_writeback_on() -> bool {
     writeback_default()
 }
 
-pub const fn upload_stale() -> bool {
+#[must_use]
+pub fn upload_stale() -> bool {
     writeback_default()
 }

@@ -91,10 +91,11 @@ use crate::renderer_vulkan::pipeline_helper::uses_separate_texture_arrays;
 use crate::renderer_vulkan::pipeline_helper::vk_descriptor_buffer::DescriptorBufferLimits;
 use crate::renderer_vulkan::vk_bindless::BindlessShared;
 use crate::renderer_vulkan::vk_buffer_cache::static_vertex_repack_enabled;
-use crate::renderer_vulkan::vk_compute_pipeline::{ComputePipeline, EmitModule};
+use crate::renderer_vulkan::vk_compute_pipeline::{ComputeBackSpec, ComputePipeline, EmitModule};
 use crate::renderer_vulkan::vk_descriptor_pool::{DescriptorPool, PipelineLayoutCache};
 use crate::renderer_vulkan::vk_graphics_pipeline::{
-    EmitStages, GraphicsPipeline, GraphicsPipelineCacheKey, KeptGraphicsStages, MeshEmulationSetup,
+    EmitStages, GraphicsBackSpec, GraphicsPipeline, GraphicsPipelineCacheKey, KeptGraphicsStages,
+    MeshEmulationSetup,
 };
 use crate::renderer_vulkan::vk_pipeline_binaries::PipelineBinaries;
 use crate::renderer_vulkan::vk_rasterizer::LookupCaches;
@@ -1003,6 +1004,12 @@ pub struct PipelineCache {
     translated_again: u64,
 
     compute_cache: ComputeCache,
+    /// Zero-aliasing unlent side tables read by `GPUBack` while `GPURender` owns `&mut Pipeline`.
+    unlent_graphics_by_key:
+        HashMap<GraphicsPipelineCacheKey, (*mut GraphicsPipeline, Arc<GraphicsBackSpec>)>,
+    unlent_graphics_specs: HashMap<usize, Arc<GraphicsBackSpec>>,
+    unlent_compute_by_key:
+        HashMap<ComputePipelineLookupKey, (*mut ComputePipeline, Arc<ComputeBackSpec>)>,
     /// Replaced compute pipelines, destroyed once the GPU and their queued build are done with
     /// them (tick, pipeline)
     retired_compute_pipelines: VecDeque<(u64, Box<ComputePipeline>)>,
@@ -1507,6 +1514,9 @@ impl PipelineCache {
             rebuilt_from_kept: 0,
             translated_again: 0,
             compute_cache: HashMap::new(),
+            unlent_graphics_by_key: HashMap::new(),
+            unlent_graphics_specs: HashMap::new(),
+            unlent_compute_by_key: HashMap::new(),
             retired_compute_pipelines: VecDeque::new(),
             graphics_cache: HashMap::new(),
             async_runtime_builds: HashMap::new(),
@@ -1711,12 +1721,19 @@ impl PipelineCache {
         maxwell3d: &Maxwell3D,
     ) -> Option<*mut GraphicsPipeline> {
         let frame_count = self.frame_count;
+        let ptr = self.current_pipeline?;
+        let graphics_key = self.graphics_key;
         let pipeline = self.current()?;
         pipeline.mark_used(frame_count);
         if pipeline.is_built() {
+            if pipeline.can_unlend() {
+                let spec = pipeline.back_spec();
+                self.unlent_graphics_specs.insert(ptr as usize, Arc::clone(&spec));
+                self.unlent_graphics_by_key.insert(graphics_key, (ptr, spec));
+            }
             return self.current_pipeline;
         }
-        self.built_pipeline(caches, maxwell3d, self.current_pipeline?)
+        self.built_pipeline(caches, maxwell3d, ptr)
     }
 
     /// key_unchanged: no register the key reads changed since this cache's last lookup, which
@@ -1786,6 +1803,102 @@ impl PipelineCache {
             return self.use_current(caches, maxwell3d);
         }
         self.current_graphics_pipeline_slow_path(caches, maxwell3d, gpu_memory)
+    }
+
+    /// Fast read-only cache lookup for `GPUBack::try_unlend_draw`: never touches `Scheduler`,
+    /// `TextureCache`, or `&GraphicsPipeline` (uses the zero-aliasing `unlent_*` side tables),
+    /// returning `Some((ptr, back_spec))` only on a built, unlendable cache hit.
+    pub fn try_unlent_graphics_pipeline(
+        &mut self,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
+        key_unchanged: bool,
+    ) -> Option<(*mut GraphicsPipeline, Arc<GraphicsBackSpec>)> {
+        let mesh_draw = maxwell3d.regs.is_mesh_enabled();
+        let mut flushed = false;
+        if key_unchanged
+            && let Some(ptr) = self.current_pipeline
+            && !self.vertex_input_lent
+            && !mesh_draw
+        {
+            let bound = BoundMemoryManager {
+                memory: gpu_memory,
+                rasterizer: &mut |_, _, _| {
+                    flushed = true;
+                },
+            };
+            if self.base.stages_clean(maxwell3d, &bound) && !flushed {
+                if let Some(spec) = self.unlent_graphics_specs.get(&(ptr as usize)) {
+                    return Some((ptr, Arc::clone(spec)));
+                }
+            }
+            return None;
+        }
+        let hashes = self.graphics_key.unique_hashes;
+        let refreshed = {
+            let mut bound = BoundMemoryManager {
+                memory: gpu_memory,
+                rasterizer: &mut |_, _, _| {
+                    flushed = true;
+                },
+            };
+            self.base.refresh_stages(maxwell3d, &mut bound, &mut self.graphics_key.unique_hashes)
+        };
+        if !refreshed || flushed {
+            return None;
+        }
+        if key_unchanged
+            && let Some(ptr) = self.current_pipeline
+            && !mesh_draw
+            && !self.vertex_input_lent
+            && hashes == self.graphics_key.unique_hashes
+            && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
+        {
+            if let Some(spec) = self.unlent_graphics_specs.get(&(ptr as usize)) {
+                return Some((ptr, Arc::clone(spec)));
+            }
+            return None;
+        }
+        if self.vertex_input_lent || mesh_draw {
+            return None;
+        }
+        self.graphics_key.state.refresh(maxwell3d, &self.dynamic_features);
+        let key = self.graphics_key;
+        let (ptr, spec) = self.unlent_graphics_by_key.get(&key)?;
+        self.current_pipeline = Some(*ptr);
+        Some((*ptr, Arc::clone(spec)))
+    }
+
+    /// `PipelineCache::UnlentComputePipeline` (`vk_pipeline_cache.cpp:1527-1572`): read-only
+    /// lookup for `GPUBack::try_unlend_dispatch` returning `Some((ptr, back_spec))` without
+    /// touching `Scheduler`, `TextureCache`, or `&ComputePipeline`.
+    pub fn unlent_compute_pipeline(
+        &mut self,
+        kepler_compute: &mut KeplerCompute,
+        gpu_memory: &MemoryManager,
+    ) -> Option<(*mut ComputePipeline, Arc<ComputeBackSpec>)> {
+        let mut flushed = false;
+        let shader = {
+            let mut bound = BoundMemoryManager {
+                memory: gpu_memory,
+                rasterizer: &mut |_, _, _| {
+                    flushed = true;
+                },
+            };
+            self.base.compute_shader(kepler_compute, &mut bound).ok().flatten()?
+        };
+        if flushed {
+            return None;
+        }
+        let qmd = &kepler_compute.launch_description;
+        let key = ComputePipelineCacheKey {
+            unique_hash: shader.unique_hash,
+            shared_memory_size: qmd.shared_alloc(),
+            workgroup_size: [qmd.block_dim_x(), qmd.block_dim_y(), qmd.block_dim_z()],
+        };
+        let lookup = dispatch_lookup_key(kepler_compute, &key);
+        let (ptr, spec) = self.unlent_compute_by_key.get(&lookup)?;
+        Some((*ptr, Arc::clone(spec)))
     }
 
     /// The pipeline lies in a box of the cache until it is retired, and then until its work is done.
@@ -1975,6 +2088,25 @@ impl PipelineCache {
                 entry.write_schema_as = as_id;
             }
         }
+        let unlent_spec = if entry.pending_rebuild.is_none() && entry.null_pointer_slots.is_empty()
+        {
+            entry
+                .pipeline
+                .as_deref()
+                .filter(|pipeline| pipeline.can_unlend() && pipeline.is_built())
+                .map(ComputePipeline::back_spec)
+        } else {
+            None
+        };
+        if let Some(spec) = unlent_spec {
+            self.unlent_compute_by_key.insert(at, (result, Arc::clone(&spec)));
+            if at != lookup {
+                self.unlent_compute_by_key.insert(lookup, (result, spec));
+            }
+        } else {
+            self.unlent_compute_by_key.remove(&at);
+            self.unlent_compute_by_key.remove(&lookup);
+        }
         if self.used_compute_this_session.insert(key.hash_value())
             && self.used_pipelines_saved.elapsed() > SAVE_USED_INTERVAL
         {
@@ -1991,7 +2123,10 @@ impl PipelineCache {
         tick: u64,
     ) -> ComputePipelineLookupKey {
         let retired = &mut self.retired_compute_pipelines;
+        let unlent = &mut self.unlent_compute_by_key;
         publish_compute_rebuild(&mut self.compute_cache, at, rebuilt, |pipeline| {
+            let old_ptr = std::ptr::from_ref(&*pipeline).cast_mut();
+            unlent.retain(|_, (ptr, _)| *ptr != old_ptr);
             retired.push_back((tick, pipeline));
         })
     }
@@ -3366,8 +3501,21 @@ impl PipelineCache {
         let frame_count = self.frame_count;
         let current = self.current()?;
         if !current.was_used() {
-            // `CurrentDepthFeedback` goes by the shaders of one game.
-            current.set_depth_feedback(DepthFeedback::None);
+            use crate::shader_environment::shader_info::TextureType as ShaderTextureType;
+            let has_2d_frag_texture =
+                current.stage_infos()[4].texture_descriptors.iter().any(|d| {
+                    matches!(
+                        d.type_,
+                        ShaderTextureType::Color2D
+                            | ShaderTextureType::ColorArray2D
+                            | ShaderTextureType::Color2DRect
+                    )
+                });
+            current.set_depth_feedback(if has_2d_frag_texture {
+                DepthFeedback::Capture
+            } else {
+                DepthFeedback::None
+            });
         }
         current.mark_used(frame_count);
         self.built_pipeline(caches, maxwell3d, pipeline)
@@ -3713,6 +3861,8 @@ impl PipelineCache {
             let Some(Some(mut pipeline)) = self.graphics_cache.remove(key) else {
                 continue;
             };
+            self.unlent_graphics_by_key.remove(key);
+            self.unlent_graphics_specs.remove(&(std::ptr::from_ref(&*pipeline) as usize));
             let hash = key.hash_value();
             if self.used_this_session.remove(&std::ptr::from_ref(&*pipeline)) {
                 self.used_and_evicted.insert(hash);
@@ -4132,7 +4282,12 @@ impl Shared {
             }
             let found_stages: Vec<&Program> =
                 found.iter().flatten().map(|found| &found.program).collect();
-            reuse_all = pipeline_textures_fit(&found_stages, host_info);
+            let found_has_texel_buffers = self.profile.bindless_bda
+                && found_stages.iter().any(|program| {
+                    !program.info.texture_buffer_descriptors.is_empty()
+                        || !program.info.image_buffer_descriptors.is_empty()
+                });
+            reuse_all = !found_has_texel_buffers && pipeline_textures_fit(&found_stages, host_info);
             let mut previous: Option<usize> = None;
             let mut bindings = Bindings::default();
             for index in 0..MAX_SHADER_PROGRAM {
@@ -4316,9 +4471,20 @@ impl Shared {
                 };
             let textures_fit =
                 stages(&programs, &|stages| Ok(pipeline_textures_fit(stages, host_info)))?;
-            if !textures_fit || layer_source_program.is_some() || mesh_unsupported {
-                // Translate any stage skipped via StageCache so array capping / emulation has full IR,
-                // and avoid polluting StageCache with pipeline-specifically capped stages.
+            let has_texel_buffers = self.profile.bindless_bda
+                && (first_program..MAX_SHADER_PROGRAM).any(|index| {
+                    is_stage(index)
+                        && (!programs[index].info.texture_buffer_descriptors.is_empty()
+                            || !programs[index].info.image_buffer_descriptors.is_empty())
+                });
+            if !textures_fit
+                || layer_source_program.is_some()
+                || mesh_unsupported
+                || has_texel_buffers
+            {
+                // Translate any stage skipped via StageCache so array capping / emulation /
+                // non-bindless fallback has full IR, and avoid polluting StageCache with
+                // pipeline-specifically capped or non-bindless stages.
                 for index in 0..MAX_SHADER_PROGRAM {
                     if found[index].take().is_some() {
                         let env = &mut *envs[stage_envs[index]];
@@ -4330,9 +4496,11 @@ impl Shared {
                     recorded[index] = None;
                 }
             }
-            stages(&programs, &|stages| {
-                limit_pipeline_sampled_texture_arrays(stages, host_info).map(|()| true)
-            })?;
+            if !textures_fit {
+                stages(&programs, &|stages| {
+                    limit_pipeline_sampled_texture_arrays(stages, host_info).map(|()| true)
+                })?;
+            }
         }
         // Mesh emulation without VK_EXT_mesh_shader (prototype): a mesh program, after an optional
         // task program, before a pixel program only.
@@ -4345,6 +4513,15 @@ impl Shared {
                 return Ok(None);
             }
         }
+        let has_texel_buffers = (first_program..MAX_SHADER_PROGRAM).any(|index| {
+            is_stage(index)
+                && (!programs[index].info.texture_buffer_descriptors.is_empty()
+                    || !programs[index].info.image_buffer_descriptors.is_empty())
+        });
+        let legacy_fallback =
+            self.profile.bindless_bda && (mesh_emulation.is_some() || has_texel_buffers);
+        let pipeline_profile =
+            if legacy_fallback { self.legacy_profile(device) } else { self.profile.clone() };
         if !self.tessellation_fits_device(key, &programs) {
             return Ok(None);
         }
@@ -4489,10 +4666,11 @@ impl Shared {
             } else {
                 let begin = Instant::now();
                 stage_spirv[stage_index] = self.emit_stage(
+                    &pipeline_profile,
                     runtime_info,
                     &programs[index],
                     &mut binding,
-                    recorded[index].as_ref(),
+                    if legacy_fallback { None } else { recorded[index].as_ref() },
                 )?;
                 if build_in_parallel {
                     add_runtime_spirv_time(0, begin);
@@ -4520,10 +4698,11 @@ impl Shared {
                 for (stage, (runtime_info, translation)) in stages.enumerate() {
                     if let Some(runtime_info) = runtime_info {
                         spirv[stage] = shared.emit_stage(
+                            &pipeline_profile,
                             runtime_info,
                             &programs[stage + 1],
                             &mut stage_binding,
-                            translation.as_ref(),
+                            if legacy_fallback { None } else { translation.as_ref() },
                         )?;
                     }
                 }
@@ -4562,16 +4741,28 @@ impl Shared {
         Ok(Some(Box::new(pipeline)))
     }
 
+    /// Non-bindless profile used when a pipeline falls back to the legacy descriptor layout
+    /// (texel buffers or mesh emulation) on a bindless-BDA device so SPIR-V and VkPipelineLayout
+    /// always match.
+    fn legacy_profile(&self, device: &Device) -> Profile {
+        Profile {
+            bindless_bda: false,
+            separate_texture_arrays: uses_separate_texture_arrays(device),
+            ..self.profile.clone()
+        }
+    }
+
     /// `EmitStageSpirv`, and the stage cache's record of what it gave
     fn emit_stage(
         &self,
+        profile: &Profile,
         runtime_info: RuntimeInfo,
         program: &Program,
         binding: &mut Bindings,
         translation: Option<&Arc<StageTranslationEntry>>,
     ) -> ShaderResult<Vec<u32>> {
         let bindings_in = *binding;
-        let spirv = emit_pipeline_shader(&self.profile, &runtime_info, program, binding)?;
+        let spirv = emit_pipeline_shader(profile, &runtime_info, program, binding)?;
         if let Some(translation) = translation {
             let emitted = Emitted {
                 runtime_info,
@@ -4738,7 +4929,12 @@ impl Shared {
             setup.payload_binding = output_binding + 1;
             setup.offsets_binding = output_binding + 2;
             setup.args_binding = output_binding + 3;
-            setup.distribution_spirv = emit_mesh_emulation_distribution(&self.profile)?;
+            let distribution_profile = if self.profile.bindless_bda {
+                self.legacy_profile(&self.device)
+            } else {
+                self.profile.clone()
+            };
+            setup.distribution_spirv = emit_mesh_emulation_distribution(&distribution_profile)?;
         }
         let position_x = Attribute::PositionX.0 as u32;
         for (line, attribute) in mesh.vertex_lines.iter().enumerate() {
@@ -5657,6 +5853,13 @@ impl Shared {
                 emit,
             )
         };
+        let has_texel_buffers = !program.info.texture_buffer_descriptors.is_empty()
+            || !program.info.image_buffer_descriptors.is_empty();
+        let compute_profile = if self.profile.bindless_bda && has_texel_buffers {
+            self.legacy_profile(device)
+        } else {
+            self.profile.clone()
+        };
         let ir_bytes = if emit_on_worker { program.ir_bytes() } else { 0 };
         let ir_reservation = emit_on_worker.then(|| self.queued_ir.try_reserve(ir_bytes)).flatten();
         let pipeline = if let Some(reservation) = ir_reservation {
@@ -5667,7 +5870,7 @@ impl Shared {
                 let begin = Instant::now();
                 let module = emit_compute_module(
                     &shared.device,
-                    &shared.profile,
+                    &compute_profile,
                     &program,
                     shader_hash,
                     kept_spirv,
@@ -5685,8 +5888,13 @@ impl Shared {
             )?
         } else {
             let mut kept_spirv = Vec::new();
-            let module =
-                emit_compute_module(device, &self.profile, &program, shader_hash, &mut kept_spirv)?;
+            let module = emit_compute_module(
+                device,
+                &compute_profile,
+                &program,
+                shader_hash,
+                &mut kept_spirv,
+            )?;
             // The driver may compile on this thread, and the program goes before that.
             let Program { info, body, .. } = program;
             drop(body);

@@ -4135,11 +4135,13 @@ impl TextureCacheRuntime {
         }
     }
 
-    /// Lichii reuses depth images for one title only (`AllowDepthImageReuse`, depth_image_reuse.h:16), which is left out:
-    /// the pool below stays as it is there for every other title, without images.
+    /// Game-agnostic counterpart of Lichii's `AllowDepthImageReuse` (`depth_image_reuse.h:14`).
     #[must_use]
-    pub const fn depth_image_reuse_enabled(&self) -> bool {
-        false
+    pub fn depth_image_reuse_enabled(&self) -> bool {
+        crate::texture_cache::depth_image_reuse::allow_depth_image_reuse(
+            self.device.get_driver_id() == vk::DriverId::MESA_RADV,
+            self.can_report_memory_usage(),
+        )
     }
 
     pub fn prepare_depth_image_retirement(&self, under_pressure: bool) -> bool {
@@ -8419,7 +8421,9 @@ impl Image {
 struct StorageViews {
     formats:
         [[vkw::ImageView; NUM_TEXTURE_TYPES as usize]; ImageFormat::R32G32B32A32_UINT as usize + 1],
+    format_slots: [[u32; NUM_TEXTURE_TYPES as usize]; ImageFormat::R32G32B32A32_UINT as usize + 1],
     typeless: [vkw::ImageView; NUM_TEXTURE_TYPES as usize],
+    typeless_slots: [u32; NUM_TEXTURE_TYPES as usize],
 }
 
 #[derive(Default)]
@@ -8432,6 +8436,7 @@ struct ReadFormatView {
     format: PixelFormat,
     texture_type: TextureType,
     handle: vkw::ImageView,
+    bindless_storage_slot: u32,
 }
 
 /// The views are dropped before the null images that they are made from.
@@ -9005,8 +9010,59 @@ impl ImageView {
             format: read_pixel_format,
             texture_type,
             handle,
+            bindless_storage_slot: 0,
         });
         view
+    }
+
+    /// O(1) cached global bindless storage-image slot for `(texture_type, image_format,
+    /// read_format)`, allocating and scheduling its 1-shot descriptor write on first use without
+    /// locking the bindless registry on subsequent draws/dispatches.
+    #[must_use]
+    pub fn bindless_storage_slot(
+        &mut self,
+        texture_type: TextureType,
+        image_format: ImageFormat,
+        is_byte_addressed: bool,
+        read_format: Option<TexturePixelFormat>,
+        scheduler: &mut Scheduler,
+    ) -> (u32, vk::ImageView) {
+        let view = self.storage_view(texture_type, image_format, is_byte_addressed, read_format);
+        if view == vk::ImageView::null() {
+            return (0, vk::ImageView::null());
+        }
+        if image_format == ImageFormat::Typeless {
+            if let Some(read_format) = read_format {
+                let read_pixel_format = surface::PIXEL_FORMATS[read_format.0 as usize];
+                if let Some(entry) = self.typeless_read_views.iter_mut().find(|entry| {
+                    entry.format == read_pixel_format && entry.texture_type == texture_type
+                }) {
+                    if entry.bindless_storage_slot == 0
+                        && let Some(registry) = &self.bindless_registry
+                    {
+                        entry.bindless_storage_slot =
+                            registry.allocate_storage_image(scheduler, view);
+                    }
+                    return (entry.bindless_storage_slot, view);
+                }
+            }
+            let index = texture_type as usize;
+            let slot = &mut self.storage_views.get_or_insert_default().typeless_slots[index];
+            if *slot == 0
+                && let Some(registry) = &self.bindless_registry
+            {
+                *slot = registry.allocate_storage_image(scheduler, view);
+            }
+            return (*slot, view);
+        }
+        let (row, index) = (image_format as usize, texture_type as usize);
+        let slot = &mut self.storage_views.get_or_insert_default().format_slots[row][index];
+        if *slot == 0
+            && let Some(registry) = &self.bindless_registry
+        {
+            *slot = registry.allocate_storage_image(scheduler, view);
+        }
+        (*slot, view)
     }
 
     #[must_use]
@@ -9375,6 +9431,18 @@ impl Drop for ImageView {
             }
         }
         if let Some(storage) = &self.storage_views {
+            for row in &storage.format_slots {
+                for &slot in row {
+                    if slot != 0 {
+                        registry.retire_storage_image_slot(slot);
+                    }
+                }
+            }
+            for &slot in &storage.typeless_slots {
+                if slot != 0 {
+                    registry.retire_storage_image_slot(slot);
+                }
+            }
             for row in &storage.formats {
                 for view in row {
                     if view.is_some() {
@@ -9389,6 +9457,9 @@ impl Drop for ImageView {
             }
         }
         for view in &self.typeless_read_views {
+            if view.bindless_storage_slot != 0 {
+                registry.retire_storage_image_slot(view.bindless_storage_slot);
+            }
             if view.handle.is_some() {
                 registry.retire_transient_image_view(*view.handle);
             }

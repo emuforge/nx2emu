@@ -431,6 +431,36 @@ impl UpdateDescriptorQueue {
         }
     }
 
+    /// Standalone capture-only descriptor queue for `GPUBack::ConfigureBack` (never touches
+    /// `Scheduler`, resets to offset 0 on each `begin_capture`).
+    #[must_use]
+    pub fn new_capture(device: &Arc<Device>) -> Self {
+        Self::new(device, 0x4000, device.is_ext_descriptor_buffer_supported())
+    }
+
+    /// Starts capturing a single draw or dispatch's buffer/BDA entries on `GPUBack` without
+    /// touching `Scheduler`.
+    pub fn begin_capture(&mut self, use_descriptor_buffer: bool, use_bindless_bda: bool) {
+        self.use_descriptor_buffer = self.supports_descriptor_buffer && use_descriptor_buffer;
+        self.use_bindless_bda = use_bindless_bda;
+        self.rejected_texel_buffer = false;
+        self.texel_stamps.clear();
+        self.payload_start = self.payload.as_mut_ptr().cast();
+        self.payload_cursor = self.payload_start;
+        self.upload_start = self.payload_start;
+    }
+
+    /// Entries written since the last `begin_capture` (or `acquire`).
+    #[must_use]
+    pub fn captured_entries(&self) -> &[DescriptorUpdateEntry] {
+        let count = self.update_count();
+        if count == 0 || self.upload_start.is_null() {
+            return &[];
+        }
+        // SAFETY: `upload_start..payload_cursor` holds `count` initialized entries.
+        unsafe { std::slice::from_raw_parts(self.upload_start, count) }
+    }
+
     #[must_use]
     pub const fn uses_descriptor_buffer(&self) -> bool {
         self.use_descriptor_buffer

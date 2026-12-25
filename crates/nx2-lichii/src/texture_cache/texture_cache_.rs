@@ -136,6 +136,42 @@ fn landing_for(image: &ImageBase) -> (DAddr, DAddr) {
     WrittenImage::new(image).landing()
 }
 
+fn is_newer_maxwell_write(image: &ImageBase, tick: u64) -> bool {
+    !image.info.native_tiling
+        && image.modification_tick > tick
+        && (image.flags & ImageFlagBits::GpuModified).any()
+        && (image.flags & (ImageFlagBits::Remapped | ImageFlagBits::GuestReplacedContents)).none()
+}
+
+/// Game-agnostic mode for Switch 2 hinted Maxwell-GOB texture layouts (`load_store_hint`):
+/// - `0` / `off`: disabled (only BC7 and cube-arrays handled in `ImageInfo::from_tic`)
+/// - `1` / `standard`: standard hinted Maxwell-GOB formats with full native GPU provenance tracking
+/// - `all`: all single-sample block-linear hinted formats with native GPU provenance tracking
+/// Controlled by `EDEN_NX2_HINTED_MAXWELL_GOB` (defaults to `1` / standard).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HintedMaxwellGobMode {
+    Off,
+    Standard,
+    AllFormats,
+}
+
+fn hinted_maxwell_gob_mode() -> HintedMaxwellGobMode {
+    static MODE: std::sync::OnceLock<HintedMaxwellGobMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("EDEN_NX2_HINTED_MAXWELL_GOB").as_deref() {
+        Ok("0") | Ok("off") | Ok("false") => HintedMaxwellGobMode::Off,
+        Ok("all") | Ok("2") => HintedMaxwellGobMode::AllFormats,
+        _ => HintedMaxwellGobMode::Standard,
+    })
+}
+
+fn uses_hinted_maxwell_gob() -> bool {
+    hinted_maxwell_gob_mode() != HintedMaxwellGobMode::Off
+}
+
+fn uses_all_format_hinted_maxwell_gob() -> bool {
+    hinted_maxwell_gob_mode() == HintedMaxwellGobMode::AllFormats
+}
+
 /// Whether `image` still holds GPU-written native-order contents (not replaced by guest writes or
 /// remapped). Retained across GPU writebacks, which keep the bytes in the native GOB order, and
 /// across partial tile/layer writes where untouched subregions still hold GPU-written native bytes.
@@ -4501,14 +4537,272 @@ impl TextureCache {
             || self.writeback_pending_over(addr, size)
     }
 
-    /// Whether a DMA there writes the Maxwell GOB order. Only the titles whose hinted textures have it can say yes
-    /// (texture_cache.h:4686-4741), which is left out.
-    pub fn uses_maxwell_gob_layout_at(&self, _gpu_addr: GPUVAddr, _size: usize) -> bool {
-        false
+    /// `PublishComputeCollisionImage` (texture_cache.h:2340-2361): queues a preemptive download
+    /// when a compute dispatch writes a CPU-readable 256x256 pitch-linear `R16G16B16A16_SNORM`
+    /// height map, matching Lichii without waiting synchronously on the GPU.
+    pub fn publish_compute_collision_image_view(
+        &mut self,
+        runtime: &Runtime<'_>,
+        view_id: ImageViewId,
+    ) -> bool {
+        if !view_id.is_valid() || !self.slot_image_views.contains(view_id) {
+            return false;
+        }
+        let image_id = self.slot_image_views[view_id].image_id;
+        if !image_id.is_valid() {
+            return false;
+        }
+        let image = &self.slot_images[image_id];
+        let info = &image.info;
+        if info.r#type != ImageType::Linear
+            || info.format != PixelFormat::R16G16B16A16_SNORM
+            || info.size.width != 256
+            || info.size.height != 256
+            || info.size.depth != 1
+            || info.pitch() != 2048
+            || info.resources.layers != 1
+            || info.resources.levels != 1
+            || !Self::is_downloadable(runtime, image)
+            || !self
+                .gpu_memory()
+                .is_fully_mapped_range(image.gpu_addr, image.guest_size_bytes as usize)
+        {
+            return false;
+        }
+        self.uncommitted_downloads.push(PendingDownload {
+            is_swizzle: true,
+            async_buffer_id: 0,
+            object_id: image_id,
+            retired_image: None,
+            retired_tick: 0,
+            tick: 0,
+        });
+        true
     }
 
-    /// Marks pages a DMA wrote in the native GOB order, for the same titles (texture_cache.h:4743-4835), which is left out.
-    pub fn mark_native_order_at(&mut self, _gpu_addr: GPUVAddr, _size: usize) {}
+    fn for_each_image_in_region_ro(
+        &self,
+        cpu_addr: DAddr,
+        size: usize,
+        mut func: impl FnMut(ImageId, &ImageBase) -> bool,
+    ) {
+        let mut seen: Vec<ImageId> = Vec::new();
+        for page in Self::pages(cpu_addr, size) {
+            let Some(map_ids) = self.page_table.get(&page) else {
+                continue;
+            };
+            for &map_id in map_ids {
+                let map = &self.slot_map_views[map_id];
+                if !map.overlaps(cpu_addr, size) || seen.contains(&map.image_id) {
+                    continue;
+                }
+                seen.push(map.image_id);
+                if func(map.image_id, &self.slot_images[map.image_id]) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Whether a DMA there writes the Maxwell GOB order (`texture_cache.h:4686-4741`).
+    pub fn uses_maxwell_gob_layout_at(&self, gpu_addr: GPUVAddr, size: usize) -> bool {
+        if !self.gpu_memory().uses_native_tiling() || !uses_hinted_maxwell_gob() {
+            return false;
+        }
+        let all_format_gob = uses_all_format_hinted_maxwell_gob();
+        let req_size = size.max(1);
+        let mut maxwell = false;
+        let mut native = false;
+        let mut native_written = false;
+        let mut all_pieces_native_written = true;
+        let mut mapped = false;
+        for (piece_addr, piece_size) in
+            self.gpu_memory().get_submapped_device_range(gpu_addr, req_size)
+        {
+            mapped = true;
+            let piece_size_u64 = piece_size as u64;
+            let mut piece_native_written = if all_format_gob {
+                self.native_order_pages.any(piece_addr, piece_size_u64)
+            } else {
+                self.native_order_pages.covers(piece_addr, piece_size_u64)
+            };
+            if all_format_gob {
+                native_written |= piece_native_written;
+            }
+            self.for_each_image_in_region_ro(piece_addr, piece_size, |_, image| {
+                if image.info.maxwell_gob_layout {
+                    maxwell = true;
+                } else if if all_format_gob {
+                    has_native_gpu_written_layout(image)
+                } else {
+                    has_native_gpu_written_layout_at(image, piece_addr, piece_size_u64)
+                } {
+                    native = true;
+                    piece_native_written = true;
+                    if all_format_gob {
+                        native_written = true;
+                    }
+                } else if (image.flags
+                    & (ImageFlagBits::CpuModified
+                        | ImageFlagBits::Remapped
+                        | ImageFlagBits::GuestReplacedContents))
+                    .none()
+                {
+                    native = true;
+                }
+                all_format_gob && native_written
+            });
+            if all_format_gob && native_written {
+                return false;
+            }
+            all_pieces_native_written &= piece_native_written;
+        }
+        if mapped && !all_format_gob && all_pieces_native_written {
+            return false;
+        }
+        if mapped && !maxwell && !native {
+            return all_format_gob;
+        }
+        maxwell
+    }
+
+    /// Marks pages a DMA wrote in the native GOB order (`texture_cache.h:4743-4763`).
+    pub fn mark_native_order_at(&mut self, gpu_addr: GPUVAddr, size: usize) {
+        if !self.gpu_memory().uses_native_tiling() || !uses_hinted_maxwell_gob() {
+            return;
+        }
+        let all_format_gob = uses_all_format_hinted_maxwell_gob();
+        let req_size = size.max(1);
+        let pieces = self.gpu_memory().get_submapped_device_range(gpu_addr, req_size);
+        for &(piece_addr, piece_size) in &pieces {
+            let page_filter = &self.page_filter;
+            let device_memory = &self.device_memory;
+            self.native_order_pages.mark(piece_addr, piece_size as u64, |addr, run_size| {
+                page_filter.mark(addr, run_size);
+                device_memory.update_pages_cached_count(addr, run_size as usize, 1);
+            });
+        }
+        self.invalidate_gob_views_for_native_write(gpu_addr, req_size, &pieces, all_format_gob);
+    }
+
+    /// `HasFullNativeProvenance` (`texture_cache.h:4766-4797`): whether every submapped piece of
+    /// `[gpu_addr, gpu_addr + size)` is proven to hold native-order GPU-written bytes.
+    fn has_full_native_provenance(&self, gpu_addr: GPUVAddr, size: usize) -> bool {
+        if size == 0 {
+            return false;
+        }
+        let pieces = self.gpu_memory().get_submapped_device_range(gpu_addr, size);
+        if pieces.is_empty() {
+            return false;
+        }
+        for (piece_addr, piece_size) in pieces {
+            let piece_size_u64 = piece_size as u64;
+            if self.native_order_pages.covers(piece_addr, piece_size_u64) {
+                continue;
+            }
+            let mut piece_covered = false;
+            self.for_each_image_in_region_ro(piece_addr, piece_size, |_, other| {
+                if !has_native_gpu_written_layout_at(other, piece_addr, piece_size_u64) {
+                    return false;
+                }
+                if other.overlapping_images.iter().any(|&ov_id| {
+                    is_newer_maxwell_write(&self.slot_images[ov_id], other.modification_tick)
+                }) {
+                    return false;
+                }
+                piece_covered = true;
+                true
+            });
+            if !piece_covered {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `InvalidateXenobladeGobViews` (`texture_cache.h:8002-8017`).
+    fn invalidate_xenoblade_gob_views(&mut self, image_id: ImageId) {
+        if !self.slot_images[image_id].xenoblade_gob_view {
+            return;
+        }
+        self.slot_images[image_id].xenoblade_gob_view = false;
+        let view_ids = self.slot_images[image_id].image_view_ids.clone();
+        self.remove_image_view_references(&view_ids);
+        let alt_ids = self.slot_images[image_id].alternate_image_view_ids.clone();
+        if !alt_ids.is_empty() {
+            self.remove_image_view_references(&alt_ids);
+        }
+        for &channel_id in &self.active_channel_ids {
+            let info = &mut self.channel_storage[channel_id];
+            info.graphics_image_table.invalidate();
+            info.compute_image_table.invalidate();
+        }
+        nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
+    }
+
+    /// `InvalidateGobViewsForNativeWrite` (`texture_cache.h:4800-4835`).
+    fn invalidate_gob_views_for_native_write(
+        &mut self,
+        gpu_addr: GPUVAddr,
+        size: usize,
+        marked: &[(DAddr, usize)],
+        all_format: bool,
+    ) {
+        let mut to_invalidate: Vec<ImageId> = Vec::new();
+        let mut split_views: Vec<ImageId> = Vec::new();
+        let current_as = self.current_address_space;
+        for &(addr, length) in marked {
+            for id in self.images_in_region(addr, length) {
+                let image = &self.slot_images[id];
+                if !image.xenoblade_gob_view || !image.info.maxwell_gob_layout {
+                    continue;
+                }
+                if all_format || image.info.r#type == ImageType::E3D {
+                    if !to_invalidate.contains(&id) {
+                        to_invalidate.push(id);
+                    }
+                } else if (image.flags & ImageFlagBits::NonContiguous).any() {
+                    if image.address_space == current_as && !split_views.contains(&id) {
+                        split_views.push(id);
+                    }
+                } else if self.native_order_pages.covers(image.cpu_addr, image.guest_size_bytes)
+                    && !to_invalidate.contains(&id)
+                {
+                    to_invalidate.push(id);
+                }
+            }
+        }
+        if size != 0 && self.current_channel_id != UNSET_CHANNEL {
+            for id in self.images_in_region_gpu(current_as, gpu_addr, size) {
+                let image = &self.slot_images[id];
+                if (image.flags & ImageFlagBits::NonContiguous).none()
+                    || !image.xenoblade_gob_view
+                    || !image.info.maxwell_gob_layout
+                {
+                    continue;
+                }
+                if all_format || image.info.r#type == ImageType::E3D {
+                    if !to_invalidate.contains(&id) {
+                        to_invalidate.push(id);
+                    }
+                } else if image.address_space == current_as && !split_views.contains(&id) {
+                    split_views.push(id);
+                }
+            }
+        }
+        for id in to_invalidate {
+            self.invalidate_xenoblade_gob_views(id);
+        }
+        for id in split_views {
+            let (check, img_gpu_addr, img_size) = {
+                let image = &self.slot_images[id];
+                (image.xenoblade_gob_view, image.gpu_addr, image.guest_size_bytes as usize)
+            };
+            if check && self.has_full_native_provenance(img_gpu_addr, img_size) {
+                self.invalidate_xenoblade_gob_views(id);
+            }
+        }
+    }
 
     pub fn dma_buffer_image_copy(
         &mut self,
@@ -5361,10 +5655,7 @@ impl TextureCache {
         runtime.upload_image(image, staging, &copies);
     }
 
-    /// Create an image view from a guest descriptor
-    ///
-    /// Left out: the hinted textures of single titles (texture_cache.h:5782-5858, 5874-5880), whose images are looked up in
-    /// the Maxwell GOB order or in the native one by what the GPU wrote there.
+    /// Create an image view from a guest descriptor (`texture_cache.h:5770-5880`).
     fn create_image_view(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -5373,7 +5664,7 @@ impl TextureCache {
     ) -> ImageViewId {
         let native = self.gpu_memory().uses_native_tiling();
         let config = texture_view_header(*raw_config, native);
-        let info = ImageInfo::from_tic(&config);
+        let mut info = ImageInfo::from_tic(&config);
         if info.r#type == ImageType::Buffer {
             let view_info = ImageViewInfo::from_tic(&config, 0);
             let view = runtime.new_buffer_view(&info, &view_info, config.address());
@@ -5381,14 +5672,69 @@ impl TextureCache {
         }
         let layer_offset = u64::from(config.base_layer()) * u64::from(info.layer_stride);
         let image_gpu_addr = config.address() - layer_offset;
-        let image_id = self.find_or_insert_image(
-            runtime,
-            None,
-            &info,
-            image_gpu_addr,
-            RelaxedOptions::default(),
-            Some(retry),
-        );
+        let mut image_id = ImageId::default();
+        let any_format = uses_all_format_hinted_maxwell_gob();
+        let mut hinted_gob = native
+            && uses_hinted_maxwell_gob()
+            && crate::texture_cache::image_info::is_maxwell_gob_upload(&info, &config, any_format);
+        let mut native_provenance_override = false;
+        if hinted_gob {
+            let size = calculate_guest_size_in_bytes(&info) as usize;
+            if any_format {
+                if let Some(cpu_addr) = self.image_cpu_address(image_gpu_addr, size) {
+                    hinted_gob = !self.native_order_pages.any(cpu_addr, size as u64);
+                    if hinted_gob {
+                        self.for_each_image_in_region_ro(cpu_addr, size, |_, existing| {
+                            if has_native_gpu_written_layout(existing) {
+                                hinted_gob = false;
+                            }
+                            !hinted_gob
+                        });
+                    }
+                }
+            } else if self.has_full_native_provenance(image_gpu_addr, size) {
+                hinted_gob = false;
+            }
+            if !hinted_gob {
+                info.maxwell_gob_layout = false;
+                native_provenance_override = true;
+            }
+        }
+        if hinted_gob {
+            info.maxwell_gob_layout = false;
+            let native_id = self.find_image_retry(
+                runtime,
+                &info,
+                image_gpu_addr,
+                RelaxedOptions::default(),
+                None,
+            );
+            if native_id.is_valid() {
+                let image = &self.slot_images[native_id];
+                if image.is_safe_gpu_copy()
+                    && image.gpu_addr == image_gpu_addr
+                    && image.info.format == info.format
+                    && image.info.size == info.size
+                    && (image.flags & ImageFlagBits::GuestReplacedContents).none()
+                    && !image.overlapping_images.iter().any(|&other_id| {
+                        is_newer_maxwell_write(&self.slot_images[other_id], image.modification_tick)
+                    })
+                {
+                    image_id = native_id;
+                }
+            }
+            info.maxwell_gob_layout = !image_id.is_valid();
+        }
+        if !image_id.is_valid() {
+            image_id = self.find_or_insert_image(
+                runtime,
+                None,
+                &info,
+                image_gpu_addr,
+                RelaxedOptions::default(),
+                Some(retry),
+            );
+        }
         if !image_id.is_valid() {
             return NULL_IMAGE_VIEW_ID;
         }
@@ -5406,6 +5752,7 @@ impl TextureCache {
         let image_view_id = self.find_or_emplace_image_view(runtime, image_id, &view_info);
         self.slot_image_views[image_view_id].flags |= ImageViewFlagBits::Strong;
         self.slot_images[image_id].flags |= ImageFlagBits::Strong;
+        self.slot_images[image_id].xenoblade_gob_view |= hinted_gob || native_provenance_override;
         image_view_id
     }
 
@@ -7785,25 +8132,94 @@ impl TextureCache {
         }
     }
 
-    /// Mark an image as modified from the GPU
-    ///
-    /// The end of the C++ function drops the GOB order views of hinted textures in single titles
-    /// (texture_cache.h:8167-8197), which is left out.
+    /// Mark an image as modified from the GPU (`texture_cache.h:8155-8197`).
     fn mark_modification(&mut self, image_id: ImageId) {
-        let image = &mut self.slot_images[image_id];
-        let was_modified = (image.flags & ImageFlagBits::GpuModified).any();
-        image.flags |= ImageFlagBits::GpuModified;
-        image.gpu_written = true;
-        image.cpu_replaced_layers.clear();
-        image.cpu_replaced_ranges.clear();
-        image.storage_written_levels = 0;
-        let forced_flushed = image.info.forced_flushed;
+        let (
+            was_modified,
+            previous_tick,
+            mut gains_coverage,
+            forced_flushed,
+            native_tiling,
+            cpu_addr,
+            cpu_addr_end,
+            gpu_addr,
+            guest_size_bytes,
+            address_space,
+            non_contiguous,
+            overlapping,
+        ) = {
+            let image = &mut self.slot_images[image_id];
+            let was_modified = (image.flags & ImageFlagBits::GpuModified).any();
+            image.flags |= ImageFlagBits::GpuModified;
+            let previous_tick = image.modification_tick;
+            let gains_coverage = !image.gpu_written
+                || !image.cpu_replaced_layers.is_empty()
+                || !image.cpu_replaced_ranges.is_empty();
+            image.gpu_written = true;
+            image.cpu_replaced_layers.clear();
+            image.cpu_replaced_ranges.clear();
+            image.storage_written_levels = 0;
+            (
+                was_modified,
+                previous_tick,
+                gains_coverage,
+                image.info.forced_flushed,
+                image.info.native_tiling,
+                image.cpu_addr,
+                image.cpu_addr_end,
+                image.gpu_addr,
+                image.guest_size_bytes,
+                image.address_space,
+                (image.flags & ImageFlagBits::NonContiguous).any(),
+                image.overlapping_images.clone(),
+            )
+        };
         self.track_gpu_modified_image(image_id);
         if !was_modified || forced_flushed {
             self.arm_image_read_traps(image_id);
         }
         self.modification_tick += 1;
         set_modification_tick(&mut self.slot_images, image_id, self.modification_tick);
+        if (!gains_coverage && overlapping.is_empty()) || !uses_hinted_maxwell_gob() {
+            return;
+        }
+        let all_format_gob = uses_all_format_hinted_maxwell_gob();
+        for other_id in overlapping {
+            let (other_native, other_is_3d, other_cpu_addr, other_cpu_end, newer_maxwell) = {
+                let other = &self.slot_images[other_id];
+                (
+                    other.info.native_tiling,
+                    other.info.r#type == ImageType::E3D,
+                    other.cpu_addr,
+                    other.cpu_addr_end,
+                    is_newer_maxwell_write(other, previous_tick),
+                )
+            };
+            if native_tiling == other_native {
+                continue;
+            }
+            gains_coverage |= newer_maxwell;
+            if !all_format_gob
+                && !other_is_3d
+                && (other_cpu_addr < cpu_addr || other_cpu_end > cpu_addr_end)
+            {
+                continue;
+            }
+            self.invalidate_xenoblade_gob_views(other_id);
+        }
+        if gains_coverage
+            && native_tiling
+            && !all_format_gob
+            && address_space == self.current_address_space
+            && !non_contiguous
+        {
+            self.invalidate_gob_views_for_native_write(
+                gpu_addr,
+                guest_size_bytes as usize,
+                &[],
+                false,
+            );
+        }
     }
 
     /// Synchronize image aliases, copying data if needed

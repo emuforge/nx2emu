@@ -11,7 +11,8 @@
 
 use std::ffi::CStr;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use ash::{khr, vk};
@@ -19,6 +20,7 @@ use nx2_gpu::Frame;
 
 use crate::renderer::{Error, Inner, Named};
 use crate::renderer_vulkan::present::util::download_color_image;
+use crate::renderer_vulkan::vk_scheduler::SubmitWatch;
 use crate::vulkan_common::vulkan_device::Device;
 
 /// One buffer of the card, for whoever shows pictures. Whoever imports a descriptor owns it then.
@@ -102,19 +104,36 @@ impl Slot {
 #[derive(Default)]
 pub(crate) struct Shares {
     slots: Vec<Slot>,
-    /// Earlier ones, with how many more pictures they are kept: the window shows one of them until it has the new ones.
-    retired: Vec<(Slot, u32)>,
+    /// Earlier ones, with how many more pictures they are kept and the last GPU tick that used
+    /// them: destroyed once the window has moved on and the GPU tick has completed (no finish stall).
+    retired: Vec<(Slot, u32, u64)>,
     unsent: Vec<SharedBuffer>,
     last_id: u32,
     handed: u64,
-    /// The number of the picture that was handed out last.
+    /// The number of the picture that was staged or handed out last.
     last: u64,
+    /// Slot index currently staged in `Side::mailbox` awaiting window pickup.
+    pending_slot: Option<usize>,
+    /// Last GPU tick that wrote into each current slot (for async retirement on resize).
+    last_tick: u64,
 }
 
 impl Shares {
     pub(crate) fn close(self, device: &Device) {
-        let old = self.retired.into_iter().map(|(slot, _)| slot);
+        let old = self.retired.into_iter().map(|(slot, _, _)| slot);
         self.slots.into_iter().chain(old).for_each(|slot| slot.destroy(device));
+    }
+
+    /// Applies any window slot pickup that happened outside the `Inner` lock.
+    fn sync_taken(&mut self, taken_slot: Option<usize>) {
+        if let Some(index) = taken_slot {
+            if index < self.slots.len() {
+                self.hand_out(index);
+            }
+            if self.pending_slot == Some(index) {
+                self.pending_slot = None;
+            }
+        }
     }
 
     /// Buffers of at least `size` bytes.
@@ -138,14 +157,18 @@ impl Shares {
             }
         }
         let old = std::mem::replace(&mut self.slots, slots);
-        self.retired.extend(old.into_iter().map(|slot| (slot, 2)));
+        let retire_tick = self.last_tick;
+        self.retired.extend(old.into_iter().map(|slot| (slot, 2, retire_tick)));
+        self.pending_slot = None;
         self.unsent = buffers;
         Ok(())
     }
 
     /// One that was never handed out, or the one that is back the longest.
     fn pick(&self) -> Option<usize> {
-        let free = |index: &usize| self.slots[*index].turn != Turn::Shown;
+        let free = |index: &usize| {
+            self.slots[*index].turn != Turn::Shown && self.pending_slot != Some(*index)
+        };
         (0..self.slots.len()).filter(free).min_by_key(|&index| self.slots[index].handed)
     }
 
@@ -284,19 +307,67 @@ impl Outside {
     }
 }
 
-/// What can be asked while the renderer is busy.
+struct ReadyShare {
+    buffers: Vec<SharedBuffer>,
+    picture: SharedPicture,
+    submit_tick: u64,
+    slot_index: usize,
+    picture_serial: u64,
+}
+
+#[derive(Default)]
+struct PresentMailbox {
+    ready: Option<ReadyShare>,
+    last_taken: u64,
+    taken_slot: Option<usize>,
+}
+
+/// What can be asked while the renderer is busy, without touching the global `Inner` mutex.
+/// Holds zero owning Vulkan handles so `Pictures` outliving `VulkanRenderer` never keeps
+/// `VkDevice` alive past `vkDestroyInstance`.
 pub(crate) struct Side {
     outside: Option<Outside>,
+    submit_watch: Arc<SubmitWatch>,
+    window_active: AtomicBool,
+    pictures_count: AtomicU64,
+    mailbox: Mutex<PresentMailbox>,
 }
 
 impl Side {
-    pub(crate) fn new(device: &Device) -> Self {
-        Self { outside: Outside::new(device) }
+    pub(crate) fn new(device: &Device, submit_watch: Arc<SubmitWatch>) -> Self {
+        Self {
+            outside: Outside::new(device),
+            submit_watch,
+            window_active: AtomicBool::new(false),
+            pictures_count: AtomicU64::new(0),
+            mailbox: Mutex::new(PresentMailbox::default()),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        self.submit_watch.close();
+        let mut mailbox = self.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        mailbox.ready = None;
+    }
+
+    pub(crate) fn note_presented(&self, picture_serial: u64) {
+        self.pictures_count.store(picture_serial, Ordering::Release);
+    }
+
+    pub(crate) fn is_window_active(&self) -> bool {
+        self.outside.is_some() && self.window_active.load(Ordering::Acquire)
+    }
+
+    fn take_ready(&self) -> Option<ReadyShare> {
+        let mut mailbox = self.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = mailbox.ready.take()?;
+        mailbox.last_taken = ready.picture_serial;
+        mailbox.taken_slot = Some(ready.slot_index);
+        Some(ready)
     }
 }
 
-/// For how long a window's thread waits for the renderer. The driver compiles large programs for many seconds, with the
-/// renderer's lock held, and a window has to answer all that time.
+/// For how long a window's thread waits for the renderer on the cold fallback path.
 const SOON: Duration = Duration::from_millis(4);
 
 fn lock_soon(inner: &Mutex<Inner>) -> Option<MutexGuard<'_, Inner>> {
@@ -338,17 +409,44 @@ impl Pictures {
         None
     }
 
-    /// The newest picture in a buffer, with the buffers when they are new. The window does what the module says. While the
-    /// renderer is busy there is nothing new. `pixels` asks for the new picture's pixels too, which waits for the card. After
-    /// this call the renderer can be busy again, for longer than anyone waits for [`Pictures::read`].
+    /// The newest picture in a buffer, with the buffers when they are new. Steady-state frames
+    /// pop directly from `Side::mailbox` without ever locking the global `Inner` mutex, and wait
+    /// for queue submission outside the lock so the GPU thread never stalls on `wait_worker()`.
     pub fn shared(&self, pixels: bool) -> Result<Shared, Error> {
+        if self.side.outside.is_none() {
+            return Err(Error::NoMemoryType("other programs"));
+        }
+        self.side.window_active.store(true, Ordering::Release);
+        if let Some(ready) = self.side.take_ready() {
+            self.side.submit_watch.wait_queue_submitted(ready.submit_tick);
+            let read_pixels = if pixels {
+                self.inner.upgrade().and_then(|inner| lock_soon(&inner)?.read_frame())
+            } else {
+                None
+            };
+            return Ok(Shared {
+                buffers: ready.buffers,
+                picture: Some(ready.picture),
+                pixels: read_pixels,
+            });
+        }
+        // Fast exit when no new picture was presented since the last one taken.
+        let last_taken =
+            self.side.mailbox.lock().unwrap_or_else(PoisonError::into_inner).last_taken;
+        if self.side.pictures_count.load(Ordering::Acquire) == last_taken {
+            return Ok(Shared::default());
+        }
+        // Cold path (first frame bootstrap or a static frame produced while previous was unconsumed).
         let Some(inner) = self.inner.upgrade() else { return Ok(Shared::default()) };
         let Some(mut inner) = lock_soon(&inner) else { return Ok(Shared::default()) };
-        let mut shared = inner.share()?;
-        if pixels && shared.picture.is_some() {
-            shared.pixels = inner.read_frame();
-        }
-        Ok(shared)
+        inner.stage_share_into_mailbox()?;
+        let read_pixels = if pixels { inner.read_frame() } else { None };
+        drop(inner);
+        let Some(ready) = self.side.take_ready() else {
+            return Ok(Shared::default());
+        };
+        self.side.submit_watch.wait_queue_submitted(ready.submit_tick);
+        Ok(Shared { buffers: ready.buffers, picture: Some(ready.picture), pixels: read_pixels })
     }
 
     /// The newest picture through the processor's memory. `None` without one, or while the renderer is busy.
@@ -360,15 +458,44 @@ impl Pictures {
 }
 
 impl Inner {
-    fn share(&mut self) -> Result<Shared, Error> {
+    /// Stages the newest presented frame into `Side::mailbox` without blocking on `wait_worker()`
+    /// or `scheduler.finish()`. Called from `VulkanRenderer::present()` on the GPU thread whenever
+    /// a window is actively consuming frames, and from `Pictures::shared()` on cold bootstrap.
+    pub(crate) fn stage_share_into_mailbox(&mut self) -> Result<(), Error> {
         let Self { renderer, shares, side, pictures, .. } = self;
         let device = &renderer.device;
         let rasterizer = &mut renderer.rasterizer;
+        {
+            let mut mailbox = side.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+            let taken = mailbox.taken_slot.take();
+            shares.sync_taken(taken);
+            if mailbox.ready.is_some() {
+                return Ok(());
+            }
+        }
+        // Destroy any retired resize slots whose GPU tick has finished (zero `finish()` stall).
+        shares.retired.retain_mut(|(_, left, _)| {
+            *left = left.saturating_sub(1);
+            true
+        });
+        let mut ready_to_destroy = Vec::new();
+        let mut idx = 0;
+        while idx < shares.retired.len() {
+            if shares.retired[idx].1 == 0 && rasterizer.scheduler.is_free(shares.retired[idx].2) {
+                ready_to_destroy.push(shares.retired.swap_remove(idx).0);
+            } else {
+                idx += 1;
+            }
+        }
+        for old_slot in ready_to_destroy {
+            old_slot.destroy(device);
+        }
+
         let Some(frame) = renderer.present_manager.shown_frame() else {
-            return Ok(Shared::default());
+            return Ok(());
         };
         if shares.last == *pictures {
-            return Ok(Shared::default());
+            return Ok(());
         }
         let Some(outside) = &side.outside else {
             return Err(Error::NoMemoryType("other programs"));
@@ -377,7 +504,9 @@ impl Inner {
         // Where every driver can start a row.
         let stride = (size[0] * 4).next_multiple_of(256);
         shares.fit(device, outside, u64::from(stride) * u64::from(size[1]))?;
-        let index = shares.pick().expect("only one of them is shown");
+        let Some(index) = shares.pick() else {
+            return Ok(());
+        };
         let slot = &shares.slots[index];
         let (id, buffer) = (slot.id, slot.buffer);
         let barrier = move |from, to, before, after| {
@@ -420,19 +549,18 @@ impl Inner {
         let tick =
             rasterizer.scheduler.flush_semaphores(&mut rasterizer.state_tracker, ready, released);
         frame.present_done = tick;
-        // The window waits for `ready` right away, so the submission has to be on its way.
-        rasterizer.scheduler.wait_worker();
-
-        shares.hand_out(index);
+        shares.last_tick = tick;
+        shares.pending_slot = Some(index);
         shares.last = *pictures;
-        shares.retired.iter_mut().for_each(|(_, left)| *left -= 1);
-        if shares.retired.iter().any(|(_, left)| *left == 0) {
-            rasterizer.scheduler.finish(&mut rasterizer.state_tracker);
-            for (slot, _) in shares.retired.extract_if(.., |(_, left)| *left == 0) {
-                slot.destroy(device);
-            }
-        }
         let buffers = std::mem::take(&mut shares.unsent);
-        Ok(Shared { buffers, picture: Some(SharedPicture { id, size, stride }), pixels: None })
+        let mut mailbox = side.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        mailbox.ready = Some(ReadyShare {
+            buffers,
+            picture: SharedPicture { id, size, stride },
+            submit_tick: tick,
+            slot_index: index,
+            picture_serial: *pictures,
+        });
+        Ok(())
     }
 }

@@ -360,6 +360,17 @@ impl StateTracker {
         }
     }
 
+    /// Swaps the active dirty-flags pointer (`StateTracker::SwapFlags`, `vk_state_tracker.h:311`)
+    /// so `GPURender` tracks dynamic state against its per-channel `Maxwell3D` view instead of
+    /// `GPUBack`'s engine.
+    ///
+    /// # Safety
+    /// If `new_flags` is non-null, it must remain valid for exclusive access by `StateTracker`
+    /// until swapped back.
+    pub unsafe fn swap_flags(&mut self, new_flags: *mut Flags) -> *mut Flags {
+        std::mem::replace(&mut self.flags, new_flags)
+    }
+
     /// `*flags`
     fn flags(&mut self) -> &mut Flags {
         if self.flags.is_null() {

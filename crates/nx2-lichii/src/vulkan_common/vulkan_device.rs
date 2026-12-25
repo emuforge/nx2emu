@@ -3137,6 +3137,8 @@ impl DeviceInfo {
         let ok = on(self.features.buffer_device_address.buffer_device_address)
             && on(f.shader_sampled_image_array_dynamic_indexing)
             && on(f.shader_storage_image_array_dynamic_indexing)
+            && on(di.shader_sampled_image_array_non_uniform_indexing)
+            && on(di.shader_storage_image_array_non_uniform_indexing)
             && on(di.descriptor_binding_sampled_image_update_after_bind)
             && on(di.descriptor_binding_storage_image_update_after_bind)
             && on(di.descriptor_binding_partially_bound)

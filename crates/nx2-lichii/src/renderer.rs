@@ -40,7 +40,7 @@ use crate::common::settings;
 use crate::framebuffer_config::{
     BlendMode, BufferTransformFlags, ColorSpace, FramebufferConfig, Rectangle,
 };
-use crate::memory_manager::MemoryManagers;
+use crate::memory_manager::{MemoryManager, MemoryManagers};
 use crate::page_filter::ActivePageFilter;
 use crate::rasterizer_interface::{
     DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
@@ -301,10 +301,10 @@ struct Telling {
 }
 
 pub(crate) struct Inner {
-    pub(crate) renderer: RendererVulkan,
-    managers: MemoryManagers,
     pub(crate) shares: Shares,
     pub(crate) side: Arc<Side>,
+    pub(crate) renderer: RendererVulkan,
+    managers: MemoryManagers,
     /// How many pictures were shown.
     pub(crate) pictures: u64,
     report: Report,
@@ -385,6 +385,7 @@ impl ReadBack for Reader {
         let mut last = None;
         let mut inner = lock(&renderer);
         let rasterizer = &mut inner.renderer.rasterizer;
+        rasterizer.drain_render_follower();
         rasterizer.note_cpu_writes();
         let device_memory = Arc::clone(&rasterizer.device_memory);
         device_memory.apply_op_on_paddr(page, |address| {
@@ -405,7 +406,9 @@ impl ReadBack for Reader {
             let card = Arc::clone(rasterizer.scheduler.get_master_semaphore());
             drop(inner);
             card.wait(tick);
-            lock(&renderer).renderer.rasterizer.land_reads(tick);
+            let mut inner = lock(&renderer);
+            inner.renderer.rasterizer.drain_render_follower();
+            inner.renderer.rasterizer.land_reads(tick);
         }
     }
 }
@@ -458,7 +461,11 @@ impl VulkanRenderer {
                 &mut callback,
             );
         }
-        let side = Arc::new(Side::new(&renderer.device));
+        let side = Arc::new(Side::new(
+            &renderer.device,
+            renderer.rasterizer.scheduler.worker_state().submit_watch(),
+        ));
+        let master = Arc::clone(renderer.rasterizer.scheduler.get_master_semaphore());
         let inner = Inner {
             renderer,
             managers: MemoryManagers::new(Arc::clone(&device_memory), sparse_regions),
@@ -472,6 +479,23 @@ impl VulkanRenderer {
         };
         let inner = Arc::new(Mutex::new(inner));
         guest.tracker().set_read_back(Some(Arc::new(Reader(Arc::downgrade(&inner)))));
+        {
+            let weak = Arc::downgrade(&inner);
+            let wake_release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    let mut guard = lock(&inner);
+                    guard.renderer.rasterizer.drain_render_follower();
+                    crate::fence_manager::FenceManager::flush_unsubmitted_and_release(
+                        &mut guard.renderer.rasterizer,
+                    );
+                }
+            });
+            lock(&inner)
+                .renderer
+                .rasterizer
+                .fence_manager
+                .start_release_thread(master, wake_release);
+        }
         Ok(Self { inner, guest, device_memory })
     }
 
@@ -562,6 +586,7 @@ impl VulkanRenderer {
         each: Box<dyn FnMut(Step) + Send>,
     ) {
         let mut inner = lock(&self.inner);
+        inner.renderer.rasterizer.drain_render_follower();
         let dump = &mut inner.renderer.rasterizer.frame_dump;
         dump.start(readbacks);
         dump.is_capturing = steps.contains(&0);
@@ -571,6 +596,7 @@ impl VulkanRenderer {
     /// Ends [`Self::tell`], with the picture's last pass.
     pub fn tell_no_more(&self) {
         let mut inner = lock(&self.inner);
+        inner.renderer.rasterizer.drain_render_follower();
         let Some(mut telling) = inner.telling.take() else { return };
         let rasterizer = &mut inner.renderer.rasterizer;
         let (pictures, _) = rasterizer.finish_step(None);
@@ -598,16 +624,18 @@ impl VulkanRenderer {
     pub fn fill(&mut self, at: PAddr, size: u64, value: u32) {
         let mut inner = lock(&self.inner);
         let rasterizer = &mut inner.renderer.rasterizer;
+        rasterizer.drain_render_follower();
         rasterizer.flush_region(at.0, size, CacheType::ALL);
         let bytes = value.to_le_bytes().repeat(size as usize / 4);
         rasterizer.device_memory.write_block_unsafe(at.0, &bytes);
         rasterizer.invalidate_region(at.0, size, CacheType::ALL);
     }
 
-    /// The renderer for a command, with the processor's writes before it noted.
+    /// The renderer for a command, with `"GPURender"` drained and the processor's writes noted.
     #[inline(always)]
     fn inner(&self) -> MutexGuard<'_, Inner> {
         let mut inner = lock(&self.inner);
+        inner.renderer.rasterizer.drain_render_follower();
         inner.renderer.rasterizer.note_cpu_writes();
         inner
     }
@@ -626,23 +654,54 @@ impl VulkanRenderer {
             maxwell3d: engines.maxwell_3d,
             kepler_compute: engines.kepler_compute,
             gpu_memory: &memory,
-            front: engines.gpu_memory,
+            front: Some(engines.gpu_memory),
             queries: None,
         };
         f(&mut inner, &mut channel)
     }
+
+    /// Like [`Self::with_channel`], without draining `"GPURender"` upfront: used by `draw`, `clear`,
+    /// `dispatch_compute`, and uniform-buffer binds that can run concurrently on `GPUBack`.
+    fn with_channel_unlent<R: Default>(
+        &self,
+        state: &mut dyn EngineState,
+        f: impl FnOnce(&mut Inner, &mut ChannelInfo<'_>, &Arc<MemoryManager>) -> R,
+    ) -> R {
+        let mut inner = lock(&self.inner);
+        let Some(engines) = state.channel() else { return R::default() };
+        let memory = inner.managers.get(&*engines.gpu_memory);
+        let mut channel = ChannelInfo {
+            maxwell3d: engines.maxwell_3d,
+            kepler_compute: engines.kepler_compute,
+            gpu_memory: &memory,
+            front: Some(engines.gpu_memory),
+            queries: None,
+        };
+        f(&mut inner, &mut channel, &memory)
+    }
 }
 
 impl Drop for VulkanRenderer {
-    /// Waits for the card and calls the fences that are left. What only the card has is gone.
+    /// Stops `GPURender` and `GPUFencingThread`, waits for the card, and calls the fences that are left.
     fn drop(&mut self) {
         self.guest.tracker().set_read_back(None);
+        let fence_thread = {
+            let mut inner = lock(&self.inner);
+            let rasterizer = &mut inner.renderer.rasterizer;
+            rasterizer.stop_render_follower();
+            rasterizer.scheduler.flush_deferred(&mut rasterizer.state_tracker);
+            rasterizer.fence_manager.signal_stop_and_take_thread()
+        };
+        if let Some(handle) = fence_thread {
+            let _ = handle.join();
+        }
         let mut inner = lock(&self.inner);
-        let Inner { renderer, shares, .. } = &mut *inner;
+        let Inner { renderer, shares, side, .. } = &mut *inner;
         let rasterizer = &mut renderer.rasterizer;
         rasterizer.signal_fence(Box::new(|_| {}));
         rasterizer.release_fences(true);
         rasterizer.scheduler.finish(&mut rasterizer.state_tracker);
+        side.close();
         std::mem::take(shares).close(&renderer.device);
     }
 }
@@ -738,9 +797,14 @@ impl Renderer for VulkanRenderer {
     }
 
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
-        self.with_channel(state, |inner, channel| {
-            let is_drawn =
-                inner.renderer.rasterizer.draw(channel, is_indexed(draw.kind), draw.instances);
+        self.with_channel_unlent(state, |inner, channel, memory| {
+            let unlend_memory = inner.telling.is_none().then_some(memory);
+            let is_drawn = inner.renderer.rasterizer.draw(
+                channel,
+                unlend_memory,
+                is_indexed(draw.kind),
+                draw.instances,
+            );
             if is_drawn {
                 inner.report.draws += 1;
             } else {
@@ -761,6 +825,13 @@ impl Renderer for VulkanRenderer {
         });
     }
 
+    fn draw_indirect(&mut self, state: &mut dyn EngineState) {
+        self.with_channel(state, |inner, channel| {
+            inner.renderer.rasterizer.draw_indirect(channel);
+            inner.report.draws += 1;
+        });
+    }
+
     fn draw_texture(&mut self, state: &mut dyn EngineState) {
         self.with_channel(state, |inner, channel| {
             inner.renderer.rasterizer.draw_texture(channel);
@@ -775,8 +846,9 @@ impl Renderer for VulkanRenderer {
     }
 
     fn clear(&mut self, state: &mut dyn EngineState, clear: &Clear) {
-        self.with_channel(state, |inner, channel| {
-            inner.renderer.rasterizer.clear(channel, clear.layers);
+        self.with_channel_unlent(state, |inner, channel, memory| {
+            let unlend_memory = inner.telling.is_none().then_some(memory);
+            inner.renderer.rasterizer.clear(channel, unlend_memory, clear.layers);
             let (maxwell3d, gpu_memory) = (&*channel.maxwell3d, channel.gpu_memory);
             inner.told(
                 None,
@@ -792,8 +864,9 @@ impl Renderer for VulkanRenderer {
 
     /// The launch's description is in the compute engine.
     fn dispatch_compute(&mut self, state: &mut dyn EngineState, _dispatch: &Dispatch<'_>) -> bool {
-        self.with_channel(state, |inner, channel| {
-            if let Err(error) = inner.renderer.rasterizer.dispatch_compute(channel) {
+        self.with_channel_unlent(state, |inner, channel, memory| {
+            let unlend_memory = inner.telling.is_none().then_some(memory);
+            if let Err(error) = inner.renderer.rasterizer.dispatch_compute(channel, unlend_memory) {
                 inner.say(&format!("graphics card: native compute shader rejected: {error}"));
                 return false;
             }
@@ -852,7 +925,7 @@ impl Renderer for VulkanRenderer {
         gpu_addr: GPUVAddr,
         size: u32,
     ) {
-        self.with_channel(state, |inner, channel| {
+        self.with_channel_unlent(state, |inner, channel, _| {
             inner.renderer.rasterizer.bind_graphics_uniform_buffer(
                 channel.gpu_memory,
                 stage,
@@ -869,7 +942,7 @@ impl Renderer for VulkanRenderer {
         stage: usize,
         index: u32,
     ) {
-        self.inner().renderer.rasterizer.disable_graphics_uniform_buffer(stage, index);
+        lock(&self.inner).renderer.rasterizer.disable_graphics_uniform_buffer(stage, index);
     }
 
     fn fence(&mut self, done: Box<dyn FnOnce() + Send>) {
@@ -1314,6 +1387,12 @@ impl Renderer for VulkanRenderer {
         }
         inner.renderer.composite(&framebuffers);
         inner.pictures += 1;
+        inner.side.note_presented(inner.pictures);
+        if inner.side.is_window_active()
+            && let Err(error) = inner.stage_share_into_mailbox()
+        {
+            inner.say(&format!("graphics card: share staging failed: {error}"));
+        }
     }
 
     fn read_frame(&mut self) -> Option<Frame> {

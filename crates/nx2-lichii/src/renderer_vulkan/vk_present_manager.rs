@@ -86,9 +86,8 @@ impl PresentManager {
         frame
     }
 
-    /// Pushes a frame for presentation
-    pub fn present(&mut self, scheduler: &mut Scheduler, frame: usize) {
-        scheduler.wait_worker();
+    /// Pushes a frame for presentation without stalling the GPU thread on `wait_worker()`.
+    pub fn present(&mut self, frame: usize) {
         if let Some(earlier) = self.shown.replace(frame) {
             self.free_queue.push_back(earlier);
         }

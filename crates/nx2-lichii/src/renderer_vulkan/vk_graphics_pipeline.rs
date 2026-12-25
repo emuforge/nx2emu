@@ -37,6 +37,7 @@ use nx2_gpu::engines::maxwell_3d::regs::{
 use nx2_gpu::formats::{DepthFormat, RenderTargetFormat};
 
 use crate::buffer_cache::buffer_cache_base::{BufferCache, UniformBufferSizes};
+use crate::buffer_cache::command_arena::CommandArena;
 use crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::cache_types::{DAddr, GPUVAddr};
 use crate::common::settings as common_settings;
@@ -1727,8 +1728,139 @@ struct ComputedHandles {
     values: Vec<u32>,
 }
 
+/// `GraphicsPipeline::BackHalf`: GPUBack-prepared graphics draw packet played by `GPURender`.
+#[derive(Default)]
+pub struct GraphicsBackHalf {
+    pub commands: CommandArena,
+    pub stamp: u64,
+    pub ensure_vertex_mask: u32,
+    pub handles: Vec<u32>,
+    pub entries: Vec<DescriptorUpdateEntry>,
+    pub stage_entries: [(u32, u32); NUM_STAGES],
+}
+
+impl GraphicsBackHalf {
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.stamp = 0;
+        self.ensure_vertex_mask = 0;
+        self.handles.clear();
+        self.entries.clear();
+        self.stage_entries = [(0, 0); NUM_STAGES];
+    }
+}
+
+/// Immutable graphics pipeline metadata read by `GPUBack::configure_back` without borrowing
+/// `GPURender`'s `&mut GraphicsPipeline`.
+pub struct GraphicsBackSpec {
+    shared: Arc<Shared>,
+    spec: Spec,
+    enabled_uniform_buffer_masks: [u32; NUM_STAGES],
+    uniform_buffer_sizes: UniformBufferSizes,
+    texture_is_storage_ptr: Vec<bool>,
+    stage_texture_ptr_base: [usize; NUM_STAGES],
+    any_texture_is_storage_ptr: bool,
+}
+
+impl GraphicsBackSpec {
+    /// `GraphicsPipeline::ConfigureBack` (`vk_graphics_pipeline.cpp:1206-1430`): binds buffers,
+    /// reads texture/image handles, and captures per-stage descriptor entries + `BufferArena`
+    /// commands on `GPUBack` without touching `Scheduler` or `TextureCache`.
+    pub fn configure_back(
+        &self,
+        maxwell3d: &mut Maxwell3D,
+        gpu_memory: &MemoryManager,
+        buffer_cache: &mut BufferCache,
+        buffer_runtime: &mut crate::renderer_vulkan::vk_buffer_cache::Runtime<'_>,
+        is_indexed: bool,
+        half: &mut GraphicsBackHalf,
+    ) {
+        half.handles.clear();
+        half.entries.clear();
+        half.stage_entries = [(0, 0); NUM_STAGES];
+        buffer_cache.set_uniform_buffers_state(
+            &self.enabled_uniform_buffer_masks,
+            &self.uniform_buffer_sizes,
+        );
+        let storage_alignment = self.shared.device.get_storage_buffer_alignment();
+        for stage in self.spec.stages() {
+            buffer_cache.unbind_graphics_storage_buffers(buffer_runtime, stage);
+            let info = &self.shared.stage_infos[stage];
+            if self.spec.has_storage_buffers {
+                for (ssbo_index, desc) in info.storage_buffers_descriptors.iter().enumerate() {
+                    debug_assert!(desc.count == 1);
+                    buffer_cache.bind_graphics_storage_buffer(
+                        buffer_runtime,
+                        maxwell3d,
+                        gpu_memory,
+                        stage,
+                        ssbo_index,
+                        desc.cbuf_index,
+                        desc.cbuf_offset,
+                        desc.is_written,
+                        desc.indirect_offset,
+                        desc.is_bindless_cbuf,
+                    );
+                }
+            }
+            let reader = HandleReader::new(info, maxwell3d, stage, gpu_memory, storage_alignment);
+            let mut ptr_elem = self.stage_texture_ptr_base[stage];
+            for desc in &info.texture_descriptors {
+                if desc.count > 1 && desc.handle_program != !0 {
+                    half.handles.extend(reader.evaluate_all(desc.handle_program, desc.count));
+                    ptr_elem += desc.count as usize;
+                    continue;
+                }
+                for index in 0..desc.count {
+                    let element = ptr_elem + index as usize;
+                    let raw = if self.any_texture_is_storage_ptr
+                        && self.texture_is_storage_ptr[element]
+                    {
+                        0
+                    } else {
+                        reader.read_raw(desc, index)
+                    };
+                    half.handles.push(raw);
+                }
+                ptr_elem += desc.count as usize;
+            }
+            for desc in &info.image_descriptors {
+                for index in 0..desc.count {
+                    half.handles.push(reader.read_raw(desc, index));
+                }
+            }
+            buffer_cache.unbind_graphics_texture_buffers(stage);
+        }
+
+        buffer_cache.update_graphics_buffers(
+            buffer_runtime,
+            maxwell3d,
+            gpu_memory,
+            is_indexed,
+            false,
+        );
+        buffer_cache.bind_host_geometry_buffers(buffer_runtime, maxwell3d, is_indexed);
+        half.ensure_vertex_mask = buffer_cache.enabled_vertex_buffers_mask();
+
+        for stage in self.spec.stages() {
+            buffer_runtime
+                .guest_descriptor_queue
+                .begin_capture(self.shared.uses_descriptor_buffer, self.shared.bindless.is_some());
+            buffer_cache.bind_host_stage_buffers(buffer_runtime, maxwell3d, gpu_memory, stage);
+            let first = half.entries.len() as u32;
+            half.entries
+                .extend_from_slice(buffer_runtime.guest_descriptor_queue.captured_entries());
+            half.stage_entries[stage] = (first, (half.entries.len() as u32) - first);
+        }
+        if buffer_cache.any_buffer_uploaded {
+            buffer_runtime.post_copy_barrier();
+            buffer_cache.any_buffer_uploaded = false;
+        }
+    }
+}
+
 /// What a draw binds
-struct PreparedBinding {
+pub struct PreparedBinding {
     rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
     render_area: RenderAreaPushConstant,
     descriptor_buffer_offset: vk::DeviceSize,
@@ -1745,6 +1877,7 @@ type SlotRanges = [[(u32, u32); MAX_CONST_BUFFERS]; NUM_STAGES];
 
 pub struct GraphicsPipeline {
     shared: Arc<Shared>,
+    back_spec: Arc<GraphicsBackSpec>,
     color_slots: u8,
     spec: Spec,
 
@@ -2216,9 +2349,19 @@ impl GraphicsPipeline {
         };
         let present_stages = infos.map(|info| info.is_some());
         let spec = Spec::find(&present_stages, &shared.stage_infos);
+        let back_spec = Arc::new(GraphicsBackSpec {
+            shared: Arc::clone(&shared),
+            spec,
+            enabled_uniform_buffer_masks,
+            uniform_buffer_sizes,
+            texture_is_storage_ptr: texture_is_storage_ptr.clone(),
+            stage_texture_ptr_base,
+            any_texture_is_storage_ptr,
+        });
         let build = Arc::new(PipelineBuild::new(build_queue, task, emit));
         Ok(Self {
             shared,
+            back_spec,
             color_slots,
             spec,
             transition_hashes: Vec::new(),
@@ -2770,6 +2913,21 @@ impl<'a> HandleReader<'a> {
         self.cbufs()[cbuf as usize].enabled || (cbuf == 17 && self.maxwell3d.root_tables.loaded)
     }
 
+    fn read_raw(&self, desc: &impl Descriptor, index: u32) -> u32 {
+        if desc.handle_program() != !0 {
+            return self.evaluate(desc.handle_program(), index);
+        }
+        debug_assert!(self.is_bound(desc.cbuf_index()));
+        let offset = desc.cbuf_offset() + (index << desc.size_shift().unwrap_or(0));
+        if let Some((secondary_index, secondary_offset, secondary_shift)) = desc.secondary() {
+            debug_assert!(self.is_bound(secondary_index));
+            let lhs_raw = self.read_cbuf_word(desc.cbuf_index(), offset) << desc.shift_left();
+            let rhs_raw = self.read_cbuf_word(secondary_index, secondary_offset) << secondary_shift;
+            return lhs_raw | rhs_raw;
+        }
+        self.read_cbuf_word(desc.cbuf_index(), offset)
+    }
+
     /// `read_handle`. `note_computed` gets the value of a handle that a program computes.
     fn read_handle(
         &self,
@@ -2899,6 +3057,69 @@ unsafe fn same_payload(
 }
 
 impl GraphicsPipeline {
+    /// Whether draws using this pipeline can be unlent to `GPURender` (`CanUnlend`).
+    #[must_use]
+    pub fn can_unlend(&self) -> bool {
+        !self.spec.has_texture_buffers
+            && !self.spec.has_image_buffers
+            && self.shared.mesh_emulation.is_none()
+    }
+
+    /// Immutable back-half descriptor/buffer metadata for `GPUBack::configure_back`.
+    #[must_use]
+    pub fn back_spec(&self) -> Arc<GraphicsBackSpec> {
+        Arc::clone(&self.back_spec)
+    }
+
+    /// `GraphicsPipeline::ConfigureRender` (`vk_graphics_pipeline.cpp:1925-2246`): replays
+    /// `GPUBack`-collected buffer commands and descriptor entries on `GPURender`, resolves
+    /// textures/images/render targets, and records the draw binding.
+    #[expect(clippy::too_many_arguments)]
+    pub fn configure_render(
+        &mut self,
+        scheduler: &mut Scheduler,
+        state_tracker: &mut StateTracker,
+        texture_cache: &mut TextureCache,
+        texture_cache_runtime: &mut TextureCacheRuntime,
+        memory_allocator: &MemoryAllocator,
+        staging_pool: &mut StagingBufferPool,
+        blit_image: &mut BlitImageHelper,
+        descriptor_pool: &mut DescriptorPool,
+        guest_descriptor_queue: &mut GuestDescriptorQueue,
+        compute_pass_descriptor_queue: &mut ComputePassDescriptorQueue,
+        descriptor_buffer_ring: &mut DescriptorBufferRing,
+        bindless_heap: Option<&mut BindlessHeap>,
+        render_pass_cache: &mut RenderPassCache,
+        channel: &mut ChannelInfo<'_>,
+        null_buffer_address: vk::DeviceAddress,
+        half: &GraphicsBackHalf,
+        is_indexed: bool,
+    ) -> bool {
+        self.configure_render_impl(
+            &mut ConfigureContext {
+                scheduler,
+                state_tracker,
+                buffer_cache: None,
+                buffer_cache_runtime: None,
+                texture_cache,
+                texture_cache_runtime,
+                memory_allocator,
+                staging_pool,
+                blit_image,
+                descriptor_pool,
+                guest_descriptor_queue,
+                compute_pass_descriptor_queue,
+                descriptor_buffer_ring,
+                bindless_heap,
+                render_pass_cache,
+                channel,
+                null_buffer_address,
+            },
+            half,
+            is_indexed,
+        )
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn configure(
         &mut self,
@@ -2920,12 +3141,13 @@ impl GraphicsPipeline {
         channel: &mut ChannelInfo<'_>,
         is_indexed: bool,
     ) -> bool {
+        let null_buffer_address = buffer_cache_runtime.null_buffer_address_ro();
         self.configure_impl(
             &mut ConfigureContext {
                 scheduler,
                 state_tracker,
-                buffer_cache,
-                buffer_cache_runtime,
+                buffer_cache: Some(buffer_cache),
+                buffer_cache_runtime: Some(buffer_cache_runtime),
                 texture_cache,
                 texture_cache_runtime,
                 memory_allocator,
@@ -2938,6 +3160,7 @@ impl GraphicsPipeline {
                 bindless_heap,
                 render_pass_cache,
                 channel,
+                null_buffer_address,
             },
             is_indexed,
         )
@@ -2968,12 +3191,13 @@ impl GraphicsPipeline {
         channel: &mut ChannelInfo<'_>,
         is_indexed: bool,
     ) -> bool {
+        let null_buffer_address = buffer_cache_runtime.null_buffer_address_ro();
         self.configure_delta_impl(
             &mut ConfigureContext {
                 scheduler,
                 state_tracker,
-                buffer_cache,
-                buffer_cache_runtime,
+                buffer_cache: Some(buffer_cache),
+                buffer_cache_runtime: Some(buffer_cache_runtime),
                 texture_cache,
                 texture_cache_runtime,
                 memory_allocator,
@@ -2986,6 +3210,7 @@ impl GraphicsPipeline {
                 bindless_heap,
                 render_pass_cache,
                 channel,
+                null_buffer_address,
             },
             is_indexed,
         )
@@ -3111,7 +3336,7 @@ impl GraphicsPipeline {
             disabled |= u32::from(stream.enable() == 0) << index;
         }
         buffer_cache_runtime.arena().check_vertex_reads(
-            scheduler,
+            Some(scheduler),
             &VertexReads {
                 pipeline: key.hash_value(),
                 vertex: key.unique_hashes[1],
@@ -3742,7 +3967,7 @@ impl GraphicsPipeline {
         let gpu_memory = context.gpu_memory();
         let mut views = views.iter();
         for stage in self.spec.stages() {
-            context.buffer_cache.unbind_graphics_texture_buffers(stage);
+            context.buffer_cache().unbind_graphics_texture_buffers(stage);
             if !self.spec.has_texture_buffers && !self.spec.has_image_buffers {
                 continue;
             }
@@ -3753,13 +3978,16 @@ impl GraphicsPipeline {
                     let id = views.next().expect("a view for each descriptor").id;
                     let image_view = context.texture_cache.get_image_view(id);
                     let format: Option<PixelFormat> = explicit_format;
-                    context.buffer_cache.bind_graphics_texture_buffer(
+                    let gpu_addr = image_view.gpu_addr();
+                    let buffer_size = image_view.buffer_size();
+                    let view_format = image_view.format;
+                    context.buffer_cache().bind_graphics_texture_buffer(
                         gpu_memory,
                         stage,
                         index,
-                        image_view.gpu_addr(),
-                        image_view.buffer_size(),
-                        format.unwrap_or(image_view.format),
+                        gpu_addr,
+                        buffer_size,
+                        format.unwrap_or(view_format),
                         is_written,
                         is_image,
                     );
@@ -3805,9 +4033,9 @@ impl GraphicsPipeline {
     }
 
     fn post_copy_barrier(context: &mut ConfigureContext<'_, '_>) {
-        if context.buffer_cache.any_buffer_uploaded {
+        if context.buffer_cache().any_buffer_uploaded {
             buffer_runtime!(context).post_copy_barrier();
-            context.buffer_cache.any_buffer_uploaded = false;
+            context.buffer_cache().any_buffer_uploaded = false;
         }
     }
 
@@ -3845,7 +4073,7 @@ impl GraphicsPipeline {
             false,
         );
 
-        context.buffer_cache.set_uniform_buffers_state(
+        context.buffer_cache().set_uniform_buffers_state(
             &self.enabled_uniform_buffer_masks,
             &self.uniform_buffer_sizes,
         );
@@ -4034,6 +4262,175 @@ impl GraphicsPipeline {
         Some(mesh_reads_target)
     }
 
+    /// Replays an unlent `GraphicsBackHalf` on `GPURender` without touching `BufferCache`.
+    fn configure_render_impl(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        half: &GraphicsBackHalf,
+        is_indexed: bool,
+    ) -> bool {
+        let spec = self.spec;
+        let shared = Arc::clone(&self.shared);
+        context.texture_cache.synchronize_descriptors(
+            context.channel.maxwell3d,
+            context.channel.kepler_compute,
+            false,
+        );
+
+        let via_header_index =
+            context.channel.maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding;
+        let mut images = ResolvedImages {
+            views: Vec::with_capacity(shared.num_image_elements),
+            samplers: Vec::with_capacity(self.num_textures),
+            ..Default::default()
+        };
+        let mut handle_it = half.handles.iter().copied();
+        for stage in spec.stages() {
+            let info = &shared.stage_infos[stage];
+            let mut ptr_elem = self.stage_texture_ptr_base[stage];
+            let mut last_sampler_index = !0u32;
+            let mut last_sampler = SamplerId::default();
+            for desc in &info.texture_descriptors {
+                let is_table = desc.count > 1 && desc.handle_program != !0;
+                for index in 0..desc.count {
+                    let raw = handle_it.next().unwrap_or(0);
+                    let element = ptr_elem + index as usize;
+                    let handle = if !is_table
+                        && self.any_texture_is_storage_ptr
+                        && self.texture_is_storage_ptr[element]
+                    {
+                        NULL_TEXTURE_HANDLE
+                    } else {
+                        texture_pair(raw, via_header_index)
+                    };
+                    images.views.push(image_in_out(handle.0, false, ImageViewId::default()));
+                    if handle.1 != last_sampler_index {
+                        last_sampler = textures!(context, get_sampler_id(handle.1, false));
+                        last_sampler_index = handle.1;
+                    }
+                    images.samplers.push(last_sampler);
+                }
+                ptr_elem += desc.count as usize;
+            }
+            for desc in &info.image_descriptors {
+                for _ in 0..desc.count {
+                    let raw = handle_it.next().unwrap_or(0);
+                    let handle = texture_pair(raw, via_header_index);
+                    images.views.push(image_in_out(
+                        handle.0,
+                        desc.is_written,
+                        ImageViewId::default(),
+                    ));
+                }
+            }
+        }
+        debug_assert!(images.views.len() == shared.num_image_elements);
+        debug_assert!(images.samplers.len() == self.num_textures);
+        let bound_view_serial = context.texture_cache.image_view_removal_serial();
+        self.find_array_ranges(&mut images);
+        if images.array_ranges.is_empty() {
+            textures!(context, fill_graphics_image_views(&mut images.views, spec.has_images));
+        } else {
+            self.fill_with_kept_arrays(context, &mut images);
+        }
+        if draw_reuse_probe_enabled() || recording_sampled_textures() {
+            self.note_sampled_images(&images);
+        }
+
+        if shared.bindless.is_some() {
+            context
+                .guest_descriptor_queue
+                .acquire_bindless_bda(context.scheduler, shared.num_descriptor_entries);
+        } else {
+            context.guest_descriptor_queue.acquire_descriptor_buffer(
+                context.scheduler,
+                shared.num_descriptor_entries,
+                shared.uses_descriptor_buffer,
+            );
+        }
+
+        let mut rescaling = RescalingPushConstant::default();
+        let mut render_area = RenderAreaPushConstant::default();
+        let mut samplers_it = &*images.samplers;
+        let mut views_it = &*images.views;
+        let mut fragment_entry = 0;
+        let mut separate_refs =
+            SeparateArrayRefs { draw: next_separate_draw(), ..Default::default() };
+        if images.range_fill.len() == images.array_ranges.len() {
+            for (i, &(first, _)) in images.array_ranges.iter().enumerate() {
+                if images.range_in_set1[i] {
+                    let is_keyed = images.key_at(first) != 0;
+                    separate_refs.keys.push(if is_keyed { images.range_fill[i] } else { 0 });
+                }
+            }
+        }
+        for stage in spec.stages() {
+            let info = &shared.stage_infos[stage];
+            let (first, count) = half.stage_entries[stage];
+            if count != 0 {
+                let first = first as usize;
+                let count = count as usize;
+                context.guest_descriptor_queue.add_entries(&half.entries[first..first + count]);
+            }
+            let first_entry = context.guest_descriptor_queue.update_count();
+            if stage == 4 {
+                fragment_entry = first_entry;
+            }
+            if shared.bindless.is_some() {
+                let registry =
+                    Arc::clone(context.bindless_heap.as_ref().expect("bindless heap").registry());
+                push_image_descriptors_bindless(
+                    context.texture_cache,
+                    context.scheduler,
+                    &registry,
+                    context.guest_descriptor_queue,
+                    info,
+                    &mut rescaling,
+                    &mut samplers_it,
+                    &mut views_it,
+                );
+            } else {
+                push_image_descriptors(
+                    context.texture_cache,
+                    context.guest_descriptor_queue,
+                    info,
+                    &mut rescaling,
+                    &mut samplers_it,
+                    &mut views_it,
+                    self.stage_separates[stage].then_some(&mut separate_refs),
+                );
+            }
+            Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+        }
+
+        context.scheduler.play_collected_arena(&half.commands, half.stamp, half.ensure_vertex_mask);
+        let geometry_tick = context.scheduler.current_tick();
+
+        if !self.bind_separate_set(context, &separate_refs) {
+            return false;
+        }
+        let sampled_views = images.sampled_views();
+        let first_array = images.fragment_range_start.min(images.range_distinct.len());
+        let Some(mesh_reads_target) = self.configure_render_targets(
+            context,
+            &images.views,
+            sampled_views.as_deref().unwrap_or(&images.views),
+            &spec.enabled_stages,
+            fragment_entry,
+            bound_view_serial,
+            &images.range_distinct[first_array..],
+        ) else {
+            return false;
+        };
+        if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed()) {
+            return false;
+        }
+        if context.scheduler.current_tick() != geometry_tick {
+            context.scheduler.rebind_collected_geometry(half.ensure_vertex_mask, is_indexed);
+        }
+        self.configure_draw(context, &rescaling, &render_area, mesh_reads_target)
+    }
+
     /// The end that `ConfigureImpl` and `ConfigureDelta` share
     fn finish_configure(
         &mut self,
@@ -4089,7 +4486,7 @@ impl GraphicsPipeline {
         let configured_stages = self.configured_stages;
         let stages = || (0..NUM_STAGES).filter(|&stage| configured_stages[stage]);
         let bound_view_serial = context.texture_cache.image_view_removal_serial();
-        context.buffer_cache.set_uniform_buffers_state(
+        context.buffer_cache().set_uniform_buffers_state(
             &self.enabled_uniform_buffer_masks,
             &self.uniform_buffer_sizes,
         );
@@ -4362,7 +4759,14 @@ impl GraphicsPipeline {
         let texture_cache = &*context.texture_cache;
         let runtime = &mut *context.texture_cache_runtime;
         let depth_id = texture_cache.get_render_targets().depth_buffer_id;
-        if self.depth_feedback == DepthFeedback::None
+        let depth_feedback = match self.depth_feedback {
+            DepthFeedback::None => DepthFeedback::None,
+            DepthFeedback::Capture if context.channel.maxwell3d.regs.depth_write_enabled != 0 => {
+                DepthFeedback::Capture
+            }
+            DepthFeedback::Capture | DepthFeedback::Reuse => DepthFeedback::Reuse,
+        };
+        if depth_feedback == DepthFeedback::None
             || !stages[4]
             || self.shared.mesh_emulation.is_some()
             || !depth_id.is_valid()
@@ -4373,7 +4777,7 @@ impl GraphicsPipeline {
         let attachment = texture_cache.get_image_view(depth_id);
         if attachment.samples() != vk::SampleCountFlags::TYPE_1
             || get_format_type(attachment.format) != SurfaceType::Depth
-            || (self.depth_feedback == DepthFeedback::Reuse
+            || (depth_feedback == DepthFeedback::Reuse
                 && !runtime.matches_active_depth_feedback(attachment))
         {
             runtime.end_depth_feedback();
@@ -4403,8 +4807,7 @@ impl GraphicsPipeline {
                 TextureType::Color2D | TextureType::ColorArray2D | TextureType::Color2DRect
             );
             if !is_2d_texture_type
-                || (separate
-                    && !views_retired
+                || (!views_retired
                     && distinct.is_some_and(|distinct| !distinct.iter().any(samples_attachment)))
             {
                 view_index += desc.count as usize;
@@ -4518,8 +4921,7 @@ impl GraphicsPipeline {
             };
             if desc.type_ != TextureType::Color2D
                 || desc.is_depth
-                || (separate
-                    && !views_retired
+                || (!views_retired
                     && distinct.is_some_and(|distinct| !distinct.iter().any(samples_attachment)))
             {
                 view_index += desc.count as usize;
@@ -4675,8 +5077,7 @@ impl GraphicsPipeline {
         if shared.bindless.is_some() && num_entries != 0 {
             // SAFETY: `update_count == num_entries` was checked above and every entry was written
             // via `add_bindless_row`.
-            let entries =
-                unsafe { std::slice::from_raw_parts(descriptor_data.get(), num_entries) };
+            let entries = unsafe { std::slice::from_raw_parts(descriptor_data.get(), num_entries) };
             let heap = context.bindless_heap.as_deref_mut().expect("bindless heap");
             let draw_args = heap.draw_args();
             let reuse = self.last_bindless_generation == draw_args.current_generation()
@@ -4691,7 +5092,11 @@ impl GraphicsPipeline {
                 bindless_bda = self.last_bindless_bda;
                 draw_args.touch_frame(context.scheduler);
             } else {
-                let null_bda = buffer_runtime!(context).null_buffer_address();
+                let null_bda = if context.null_buffer_address != 0 {
+                    context.null_buffer_address
+                } else {
+                    buffer_runtime!(context).null_buffer_address()
+                };
                 let draw_args =
                     context.bindless_heap.as_deref_mut().expect("bindless heap").draw_args();
                 let Some((bda, generation)) = draw_args.write_entries(
@@ -4774,8 +5179,10 @@ impl GraphicsPipeline {
         );
         // The render target update above can finish a tick, so the views this draw binds are stamped
         // for the tick it records in.
-        let stamp = context.buffer_cache_runtime.arena().now(context.scheduler);
-        context.guest_descriptor_queue.restamp_texel_views(stamp);
+        if let Some(buffer_cache_runtime) = context.buffer_cache_runtime.as_deref_mut() {
+            let stamp = buffer_cache_runtime.arena().now();
+            context.guest_descriptor_queue.restamp_texel_views(stamp);
+        }
         let binding = PreparedBinding {
             rescaling: *rescaling.data(),
             render_area: *render_area,

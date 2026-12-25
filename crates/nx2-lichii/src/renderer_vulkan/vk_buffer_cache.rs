@@ -709,8 +709,7 @@ impl QuadIndexBuffer {
     }
 
     fn update_buffer(&mut self, runtime: &mut Runtime<'_>, num_indices: u32) {
-        while self.retired_buffers.first().is_some_and(|(tick, _)| runtime.scheduler.is_free(*tick))
-        {
+        while self.retired_buffers.first().is_some_and(|(tick, _)| runtime.is_free(*tick)) {
             self.retired_buffers.remove(0);
         }
         if num_indices <= self.num_indices {
@@ -838,6 +837,7 @@ const TEXEL_VIEW_TICKS_TO_DESTROY: usize = 8;
 
 pub struct BufferCacheRuntime {
     pub device: Arc<Device>,
+    master_semaphore: Arc<crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore>,
     uniform_buffer_alignment: u32,
     storage_buffer_alignment: u32,
     arena: BufferArena,
@@ -920,6 +920,7 @@ impl BufferCacheRuntime {
             StagingBufferPool::new(device, memory_allocator, scheduler, arena.clock().cloned(), 2)
         });
         Self {
+            master_semaphore: Arc::clone(scheduler.get_master_semaphore()),
             uniform_buffer_alignment: device.get_uniform_buffer_alignment() as u32,
             storage_buffer_alignment: device.get_storage_buffer_alignment() as u32,
             arena,
@@ -997,6 +998,12 @@ impl BufferCacheRuntime {
     #[must_use]
     pub fn arena(&mut self) -> &mut BufferArena {
         &mut self.arena
+    }
+
+    /// Read-only accessor for the null buffer's BDA (safe to read once initialized).
+    #[must_use]
+    pub const fn null_buffer_address_ro(&self) -> vk::DeviceAddress {
+        self.null_buffer_address
     }
 
     /// Retires a swept texel buffer view for delayed destruction.
@@ -1155,15 +1162,18 @@ impl BufferCacheRuntime {
 }
 
 /// The runtime with what the C++ class has references to, in the order of its constructor.
+/// During `GPUBack::ConfigureBack` (arena collecting mode), `scheduler`, `state_tracker`,
+/// `compute_pass_descriptor_queue`, and `descriptor_pool` are `None` so `GPUBack` holds zero
+/// mutable references to `GPURender`-owned state.
 pub struct Runtime<'a> {
     pub this: &'a mut BufferCacheRuntime,
     pub memory_allocator: &'a MemoryAllocator,
-    pub scheduler: &'a mut Scheduler,
-    pub state_tracker: &'a mut StateTracker,
+    pub scheduler: Option<&'a mut Scheduler>,
+    pub state_tracker: Option<&'a mut StateTracker>,
     pub staging_pool: &'a mut StagingBufferPool,
     pub guest_descriptor_queue: &'a mut GuestDescriptorQueue,
-    pub compute_pass_descriptor_queue: &'a mut ComputePassDescriptorQueue,
-    pub descriptor_pool: &'a mut DescriptorPool,
+    pub compute_pass_descriptor_queue: Option<&'a mut ComputePassDescriptorQueue>,
+    pub descriptor_pool: Option<&'a mut DescriptorPool>,
 }
 
 impl Deref for Runtime<'_> {
@@ -1183,11 +1193,11 @@ impl DerefMut for Runtime<'_> {
 /// What reaches the scheduler, the arena and the staging pool.
 impl Runtime<'_> {
     fn arena_now(&self) -> u64 {
-        self.this.arena.now(self.scheduler)
+        self.this.arena.now()
     }
 
     fn arena_is_free(&self, stamp: u64) -> bool {
-        self.this.arena.is_free(self.scheduler, stamp)
+        self.this.arena.is_free(stamp)
     }
 
     fn arena_mapped_fast(&self, now: u64) -> u64 {
@@ -1199,11 +1209,13 @@ impl Runtime<'_> {
     }
 
     fn arena_is_free_fast(&self, stamp: u64, now: u64) -> bool {
-        self.this.arena.is_free_fast(self.scheduler, stamp, now)
+        self.this.arena.is_free_fast(stamp, now)
     }
 
     fn arena_outside_render_pass(&mut self) {
-        self.this.arena.outside_render_pass(self.scheduler, self.state_tracker);
+        self.this
+            .arena
+            .outside_render_pass(self.scheduler.as_deref_mut(), self.state_tracker.as_deref_mut());
     }
 
     fn arena_copy(
@@ -1214,15 +1226,15 @@ impl Runtime<'_> {
         mode: CopyMode,
         barrier: bool,
     ) {
-        self.this.arena.copy(self.scheduler, src, dst, copies, mode, barrier);
+        self.this.arena.copy(self.scheduler.as_deref_mut(), src, dst, copies, mode, barrier);
     }
 
     fn arena_copy_barrier(&mut self, barrier: Barrier) {
-        self.this.arena.copy_barrier(self.scheduler, barrier);
+        self.this.arena.copy_barrier(self.scheduler.as_deref_mut(), barrier);
     }
 
     fn arena_clear(&mut self, buffer: vk::Buffer, offset: u32, size: usize, value: u32) {
-        self.this.arena.clear(self.scheduler, buffer, offset, size, value);
+        self.this.arena.clear(self.scheduler.as_deref_mut(), buffer, offset, size, value);
     }
 
     fn arena_fill(
@@ -1232,7 +1244,7 @@ impl Runtime<'_> {
         size: vk::DeviceSize,
         dst_access: vk::AccessFlags,
     ) {
-        self.this.arena.fill(self.scheduler, buffer, offset, size, dst_access);
+        self.this.arena.fill(self.scheduler.as_deref_mut(), buffer, offset, size, dst_access);
     }
 
     fn arena_index_table(
@@ -1242,7 +1254,7 @@ impl Runtime<'_> {
         dst: vk::Buffer,
         size: vk::DeviceSize,
     ) {
-        self.this.arena.index_table(self.scheduler, src, src_offset, dst, size);
+        self.this.arena.index_table(self.scheduler.as_deref_mut(), src, src_offset, dst, size);
     }
 
     fn arena_bind_index(
@@ -1252,7 +1264,13 @@ impl Runtime<'_> {
         index_type: vk::IndexType,
         tracked: bool,
     ) {
-        self.this.arena.bind_index(self.scheduler, buffer, offset, index_type, tracked);
+        self.this.arena.bind_index(
+            self.scheduler.as_deref_mut(),
+            buffer,
+            offset,
+            index_type,
+            tracked,
+        );
     }
 
     fn request_staging(
@@ -1261,13 +1279,13 @@ impl Runtime<'_> {
         usage: MemoryUsage,
         deferred: bool,
     ) -> StagingBufferRef {
-        self.staging_pool.request(self.memory_allocator, self.scheduler, size, usage, deferred)
+        self.staging_pool.request_direct(self.memory_allocator, size, usage, deferred)
     }
 
     /// `UploadPool().Request(size, MemoryUsage::Upload)`
     fn request_upload(&mut self, size: usize) -> StagingBufferRef {
         let pool = self.this.upload_pool.as_mut().unwrap_or(&mut *self.staging_pool);
-        pool.request(self.memory_allocator, self.scheduler, size, MemoryUsage::Upload, false)
+        pool.request_direct(self.memory_allocator, size, MemoryUsage::Upload, false)
     }
 
     /// `UploadPool()`
@@ -1276,34 +1294,41 @@ impl Runtime<'_> {
     }
 
     fn release_staging_memory(&mut self) {
-        self.staging_pool.release_memory(self.scheduler);
+        let scheduler = self.scheduler.as_deref().expect("scheduler");
+        self.staging_pool.release_memory(scheduler);
     }
 
     fn scheduler_flush(&mut self) -> u64 {
-        self.scheduler.flush(self.state_tracker)
+        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
+        let state_tracker = self.state_tracker.as_deref_mut().expect("state_tracker");
+        scheduler.flush(state_tracker)
     }
 
     /// `Scheduler::CurrentTick`
     #[must_use]
     pub fn current_tick(&self) -> u64 {
-        self.scheduler.current_tick()
+        self.this.master_semaphore.current_tick()
     }
 
     #[must_use]
     pub fn is_free(&self, tick: u64) -> bool {
-        self.scheduler.is_free(tick)
+        self.this.master_semaphore.is_free(tick)
     }
 
     pub fn wait(&mut self, tick: u64) {
-        self.scheduler.wait(self.state_tracker, tick);
+        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
+        let state_tracker = self.state_tracker.as_deref_mut().expect("state_tracker");
+        scheduler.wait(state_tracker, tick);
     }
 
     /// Waits for a submitted tick (flushing first if its submission was deferred).
     pub fn wait_submitted_tick(&mut self, tick: u64) {
-        if !self.scheduler.is_submitted(tick) {
-            self.scheduler.flush(self.state_tracker);
+        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
+        let state_tracker = self.state_tracker.as_deref_mut().expect("state_tracker");
+        if !scheduler.is_submitted(tick) {
+            scheduler.flush(state_tracker);
         }
-        let master = self.scheduler.get_master_semaphore();
+        let master = scheduler.get_master_semaphore();
         if master.is_free(tick) {
             return;
         }
@@ -1311,7 +1336,9 @@ impl Runtime<'_> {
     }
 
     pub fn finish(&mut self) {
-        self.scheduler.finish(self.state_tracker);
+        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
+        let state_tracker = self.state_tracker.as_deref_mut().expect("state_tracker");
+        scheduler.finish(state_tracker);
     }
 
     pub fn finish_for_host_read(&mut self) {
@@ -1333,7 +1360,7 @@ impl Runtime<'_> {
         self.arena_outside_render_pass();
         self.arena_copy_barrier(Barrier::HostRead);
         let tick = self.current_tick();
-        if !self.scheduler.defer_flush() {
+        if !self.scheduler.as_deref_mut().expect("scheduler").defer_flush() {
             self.scheduler_flush();
         }
         tick
@@ -1341,35 +1368,36 @@ impl Runtime<'_> {
 
     /// Waits for a `submit_for_host_read` or `queue_for_host_read` tick.
     pub fn wait_for_host_read(&mut self, tick: u64) {
-        if self.scheduler.is_free(tick) {
+        if self.is_free(tick) {
             return;
         }
-        let sample = self.scheduler.get_master_semaphore().begin_wait_sample(tick);
+        let sample = self.this.master_semaphore.begin_wait_sample(tick);
         self.wait(tick);
         let source = if T_READING.get() { WaitSource::GuestRead } else { WaitSource::GpuSideWrite };
-        self.scheduler.get_master_semaphore().end_wait_sample(sample, tick, source);
+        self.this.master_semaphore.end_wait_sample(sample, tick, source);
     }
 
     /// Whether the host GPU completed `tick`, asking it when the tick is submitted but not known to
     /// be done.
     #[must_use]
     pub fn is_free_now(&self, tick: u64) -> bool {
-        if self.scheduler.is_free(tick) {
+        if self.this.master_semaphore.is_free(tick) {
             return true;
         }
-        if !self.scheduler.is_submitted(tick) {
+        if tick >= self.this.master_semaphore.current_tick() {
             return false;
         }
-        self.scheduler.get_master_semaphore().refresh();
-        self.scheduler.is_free(tick)
+        self.this.master_semaphore.refresh();
+        self.this.master_semaphore.is_free(tick)
     }
 }
 
 impl Runtime<'_> {
     pub fn tick_frame(&mut self, slot_buffers: &mut SlotVector<Buffer>) {
-        let tick = self.scheduler.current_tick();
-        let completed_tick = self.scheduler.known_gpu_tick();
-        self.this.multi_range_buffers.tick_frame(self.scheduler, tick, completed_tick);
+        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
+        let tick = scheduler.current_tick();
+        let completed_tick = scheduler.known_gpu_tick();
+        self.this.multi_range_buffers.tick_frame(scheduler, tick, completed_tick);
         for source in self.this.retired_sparse_sources.iter_mut().rev() {
             if source.tick.is_some() {
                 break;
@@ -1384,10 +1412,10 @@ impl Runtime<'_> {
         {
             self.this.retired_sparse_sources.pop_front();
         }
-        self.this.arena.tick_frame(self.scheduler);
+        self.this.arena.tick_frame(scheduler);
         self.this.retired_texel_views.tick();
         if let Some(upload_pool) = &mut self.this.upload_pool {
-            upload_pool.tick_frame(self.memory_allocator, self.scheduler);
+            upload_pool.tick_frame(self.memory_allocator, scheduler);
         }
         let tracked: Vec<BufferId> = self.this.usage_tracked.iter().copied().collect();
         for id in tracked {
@@ -1423,7 +1451,11 @@ impl Runtime<'_> {
         // Reordering to the upload command buffer only avoids ending an active render pass.
         // Outside a render pass, keeping uploads in the in-order batch avoids splitting batches,
         // opening the upload command buffer, and polling timeline semaphores.
-        if !self.scheduler.has_active_render_pass_no_join() {
+        if self
+            .scheduler
+            .as_deref()
+            .is_none_or(|scheduler| !scheduler.has_active_render_pass_no_join())
+        {
             for copy in copies {
                 buffer.mark_usage(self, copy.dst_offset, copy.size as u64);
             }
@@ -1448,8 +1480,7 @@ impl Runtime<'_> {
         if !reorder
             && !curr_used
             && prev_used
-            && let Some(prev_tick) =
-                self.this.arena.tick_of(self.scheduler, buffer.prev_usage_tick())
+            && let Some(prev_tick) = self.this.arena.tick_of(buffer.prev_usage_tick())
         {
             refreshed_semaphore = true;
             if self.is_free_now(prev_tick) {
@@ -1462,7 +1493,7 @@ impl Runtime<'_> {
             // regions, so the upload may still go to the upload command buffer and leave the render
             // pass open. A use in the open command buffer carries its current tick, which is never
             // finished.
-            let tick = self.this.arena.tick_of(self.scheduler, buffer.last_usage_tick());
+            let tick = self.this.arena.tick_of(buffer.last_usage_tick());
             if tick.is_some_and(|tick| self.is_free_now(tick)) {
                 buffer.reset_usage_tracking(self.this);
                 reorder = true;
@@ -1531,7 +1562,7 @@ impl Runtime<'_> {
         }
         let reference = self.this.multi_range_buffers.get(
             &self.this.device,
-            self.scheduler,
+            self.scheduler.as_deref_mut().expect("scheduler"),
             self.memory_allocator,
             key,
             &self.this.multi_range_sources,
@@ -1569,7 +1600,10 @@ impl Runtime<'_> {
 
     /// Takes the buffer when an alias still uses it. Otherwise it is given back.
     pub fn retire_buffer_if_sparse_source(&mut self, buffer: Buffer) -> Option<Buffer> {
-        if !self.this.multi_range_buffers.drop_owner(self.scheduler, buffer.handle()) {
+        let Some(scheduler) = self.scheduler.as_deref_mut() else {
+            return Some(buffer);
+        };
+        if !self.this.multi_range_buffers.drop_owner(scheduler, buffer.handle()) {
             return Some(buffer);
         }
         self.this.retired_sparse_sources.push_back(RetiredSparseSource { buffer, tick: None });
@@ -1592,10 +1626,12 @@ impl Runtime<'_> {
         if topology == PrimitiveTopology::Quads || topology == PrimitiveTopology::QuadStrip {
             vk_index_type = vk::IndexType::UINT32;
             (vk_buffer, vk_offset) = self.this.quad_index_pass.assemble(
-                self.scheduler,
-                self.descriptor_pool,
+                self.scheduler.as_deref_mut().expect("scheduler"),
+                self.descriptor_pool.as_deref_mut().expect("descriptor_pool"),
                 self.staging_pool,
-                self.compute_pass_descriptor_queue,
+                self.compute_pass_descriptor_queue
+                    .as_deref_mut()
+                    .expect("compute_pass_descriptor_queue"),
                 self.memory_allocator,
                 index_format,
                 num_indices,
@@ -1610,10 +1646,12 @@ impl Runtime<'_> {
             vk_index_type = vk::IndexType::UINT16;
             if let Some(uint8_pass) = &mut self.this.uint8_pass {
                 (vk_buffer, vk_offset) = uint8_pass.assemble(
-                    self.scheduler,
-                    self.descriptor_pool,
+                    self.scheduler.as_deref_mut().expect("scheduler"),
+                    self.descriptor_pool.as_deref_mut().expect("descriptor_pool"),
                     self.staging_pool,
-                    self.compute_pass_descriptor_queue,
+                    self.compute_pass_descriptor_queue
+                        .as_deref_mut()
+                        .expect("compute_pass_descriptor_queue"),
                     self.memory_allocator,
                     num_indices,
                     buffer,
@@ -1677,10 +1715,12 @@ impl Runtime<'_> {
         buffer_size: u64,
     ) -> Option<(vk::Buffer, vk::DeviceSize)> {
         self.this.vertex_repack_pass.as_mut()?.assemble(
-            self.scheduler,
-            self.descriptor_pool,
+            self.scheduler.as_deref_mut().expect("scheduler"),
+            self.descriptor_pool.as_deref_mut().expect("descriptor_pool"),
             self.staging_pool,
-            self.compute_pass_descriptor_queue,
+            self.compute_pass_descriptor_queue
+                .as_deref_mut()
+                .expect("compute_pass_descriptor_queue"),
             self.memory_allocator,
             source,
             offset,
@@ -1714,7 +1754,7 @@ impl Runtime<'_> {
         }
         if self.device.is_ext_extended_dynamic_state_supported() {
             self.this.arena.bind_vertex(
-                self.scheduler,
+                self.scheduler.as_deref_mut(),
                 index,
                 buffer,
                 u64::from(offset),
@@ -1729,7 +1769,15 @@ impl Runtime<'_> {
             buffer = *self.null_buffer;
             offset = 0;
         }
-        self.this.arena.bind_vertex(self.scheduler, index, buffer, u64::from(offset), 0, 0, false);
+        self.this.arena.bind_vertex(
+            self.scheduler.as_deref_mut(),
+            index,
+            buffer,
+            u64::from(offset),
+            0,
+            0,
+            false,
+        );
     }
 
     pub fn bind_vertex_buffers(
@@ -1783,7 +1831,7 @@ impl Runtime<'_> {
         }
         let extended = self.device.is_ext_extended_dynamic_state_supported();
         self.this.arena.bind_vertices(
-            self.scheduler,
+            self.scheduler.as_deref_mut(),
             bindings.min_index,
             &buffer_handles[..binding_count],
             &bindings.offsets,
@@ -1813,7 +1861,7 @@ impl Runtime<'_> {
             size = 0;
         }
         self.this.arena.bind_transform_feedback(
-            self.scheduler,
+            self.scheduler.as_deref_mut(),
             index,
             &[buffer],
             &[u64::from(offset)],
@@ -1842,7 +1890,7 @@ impl Runtime<'_> {
             buffer_handles.push(handle);
         }
         self.this.arena.bind_transform_feedback(
-            self.scheduler,
+            self.scheduler.as_deref_mut(),
             0,
             &buffer_handles,
             &bindings.offsets,
@@ -1897,8 +1945,7 @@ impl Runtime<'_> {
     pub fn rebind_stream_uniform(&mut self, reference: &StreamUniformRef, size: u32) {
         if reference.stream_epoch0 != 0 {
             let pool = self.this.upload_pool.as_mut().unwrap_or(&mut *self.staging_pool);
-            pool.touch_stream_range(
-                self.scheduler,
+            pool.touch_stream_range_direct(
                 u64::from(reference.offset),
                 reference.alloc_size as usize,
             );
@@ -1926,7 +1973,7 @@ impl Runtime<'_> {
         if !self.this.nx2_list_slots.has_owed() {
             return false;
         }
-        let scheduler = &mut *self.scheduler;
+        let scheduler = self.scheduler.as_deref_mut().expect("scheduler");
         self.this.nx2_list_slots.patch(
             device_addr,
             size,
@@ -1953,8 +2000,8 @@ impl Runtime<'_> {
             return Vec::new();
         }
         self.this.nx2_list_slots.land_range(
-            self.scheduler,
-            self.state_tracker,
+            self.scheduler.as_deref_mut().expect("scheduler"),
+            self.state_tracker.as_deref_mut().expect("state_tracker"),
             device_addr,
             size,
             reader,

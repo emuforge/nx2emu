@@ -2817,6 +2817,7 @@ impl BufferCache {
             && shader_size < 0x1_0000
             && size > 0
             && size < shader_size;
+        let bound_size = if needs_bindless_pad { shader_size } else { size };
         // Native programs keep tables next to their code in a 64 KiB bank read with indirect
         // offsets. Writes to that memory can go unnoticed by the memory tracker, leaving stale host
         // contents, so upload such a bank again once per frame.
@@ -2827,15 +2828,12 @@ impl BufferCache {
         // Unnoticed writes would reach a kept bank too: those stream as before.
         // A range with GPU-written list words owed in it streams: they go over the stream
         // (Nx2ListIndirect).
-        if !needs_bindless_pad
-            && self.uniform_range_kept(stage, index, device_addr, size)
-            && !native_bank
-            && !range_owes
-        {
-            let reuse = self.channel_uniform_reuse.entry(self.current_channel_id).or_default();
+        if self.uniform_range_kept(stage, index, device_addr, size) && !native_bank && !range_owes {
+            let reuse = &mut self.channel_storage[self.current_channel_id].uniform_reuse;
             if self.ubo_keep_verify {
                 // Only the ranges rebind_kept_uniform would bind again: the others are streamed.
-                if kept_uniform_matches(reuse, runtime, stage, index, device_addr, size) {
+                if kept_uniform_matches(reuse, runtime, stage, index, device_addr, size, bound_size)
+                {
                     self.uniform_keep.verified += 1;
                     verify_kept = true;
                     if !kept_uniform_holds(
@@ -2845,6 +2843,7 @@ impl BufferCache {
                         index,
                         device_addr,
                         size,
+                        bound_size,
                     ) {
                         if self.uniform_keep.mismatches < 16 {
                             eprintln!(
@@ -2855,8 +2854,16 @@ impl BufferCache {
                         self.uniform_keep.mismatches += 1;
                     }
                 }
-            } else if rebind_kept_uniform(reuse, runtime, stage, index, device_addr, size) {
-                self.note_fast_bound_uniform(stage, binding_index, size);
+            } else if rebind_kept_uniform(
+                reuse,
+                runtime,
+                stage,
+                index,
+                device_addr,
+                size,
+                bound_size,
+            ) {
+                self.note_fast_bound_uniform(stage, binding_index, bound_size);
                 self.uniform_keep.kept += 1;
                 return;
             }
@@ -2881,15 +2888,15 @@ impl BufferCache {
             use_fast_buffer = alignment > 1 && offset % alignment != 0;
         }
         if use_fast_buffer {
-            self.note_fast_bound_uniform(stage, binding_index, if needs_bindless_pad { shader_size } else { size });
+            self.note_fast_bound_uniform(stage, binding_index, bound_size);
             // Stream buffer path to avoid stalling on non-Nvidia drivers or Vulkan
             let mut streamed = false;
             // The same bytes as this slot's previous bind, in the same command buffer: bind that
             // stream allocation again instead of allocating and copying (uniform_stream_reuse).
             // EDEN_NX2_UBOREUSE=0 turns it off.
-            if !needs_bindless_pad && uniform_stream_reuse_enabled() && !range_owes {
+            if uniform_stream_reuse_enabled() && !range_owes {
                 let mut kept_size = size;
-                let reuse = self.channel_uniform_reuse.entry(self.current_channel_id).or_default();
+                let reuse = &mut self.channel_storage[self.current_channel_id].uniform_reuse;
                 streamed = bind_small_uniform_reusing(
                     reuse,
                     runtime,
@@ -2899,6 +2906,7 @@ impl BufferCache {
                     binding_index,
                     device_addr,
                     size,
+                    bound_size,
                     self.ubo_keep_verify,
                     Some(&mut kept_size),
                 );

@@ -28,6 +28,7 @@ use ash::vk;
 
 use self::vertex_bind_tracker::VertexBindTracker;
 use crate::buffer_cache::command_arena::{ArenaClock, CommandArena, Record};
+use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
 use crate::vulkan_common::vulkan_device::{Device, settings};
@@ -405,6 +406,8 @@ pub(super) struct ArenaPlayer {
     bound_index_valid: bool,
 
     bound_vertices: [BoundVertexState; NUM_VERTEX_BUFFERS],
+    last_vertex_epoch: u64,
+    bound_in_epoch_mask: u32,
 
     /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
     /// what the check found.
@@ -442,6 +445,155 @@ impl ArenaPlayer {
             play.clear();
             player.play = play;
         });
+    }
+
+    /// `PlayCollected` (`vk_buffer_arena.cpp:353-366`): plays an unlent packet's collected buffer
+    /// commands on `GPURender`, maps its arena stamp to the current Vulkan tick, and rebinds any
+    /// vertex buffers missing from a newly started command buffer epoch.
+    pub(super) fn play_collected(
+        scheduler: &mut Scheduler,
+        commands: &CommandArena,
+        stamp: u64,
+        ensure_vertex_mask: u32,
+    ) {
+        Self::with(scheduler, |player, scheduler| {
+            player.clock.map_stamp(stamp, scheduler.current_tick());
+            if !commands.empty() {
+                player.play_records(scheduler, commands);
+            }
+            if ensure_vertex_mask != 0 {
+                player.rebind_vertices_if_new_command_buffer(scheduler, ensure_vertex_mask);
+            }
+        });
+    }
+
+    /// Rebinds vertex buffers and (if indexed) the last index buffer when a new command buffer
+    /// recording epoch began between `play_collected` and `configure_draw`.
+    pub(super) fn rebind_geometry_if_new_command_buffer(
+        scheduler: &mut Scheduler,
+        ensure_vertex_mask: u32,
+        is_indexed: bool,
+    ) {
+        Self::with(scheduler, |player, scheduler| {
+            if ensure_vertex_mask != 0 {
+                player.rebind_vertices_if_new_command_buffer(scheduler, ensure_vertex_mask);
+            }
+            if is_indexed && player.bound_index_valid {
+                let epoch = scheduler.recording_epoch();
+                if player.bound_index_epoch != epoch {
+                    let buffer = player.bound_index_buffer;
+                    let offset = player.bound_index_offset;
+                    let index_type = player.bound_index_type;
+                    player.bound_index_epoch = epoch;
+                    scheduler.record(move |cmdbuf| {
+                        cmdbuf.bind_index_buffer(buffer, offset, index_type);
+                    });
+                }
+            }
+        });
+    }
+
+    /// `RebindVerticesIfNewCommandBuffer` (`vk_buffer_arena.cpp:368-417`).
+    fn rebind_vertices_if_new_command_buffer(
+        &mut self,
+        scheduler: &mut Scheduler,
+        enabled_mask: u32,
+    ) {
+        let epoch = scheduler.recording_epoch();
+        if epoch != self.last_vertex_epoch {
+            self.last_vertex_epoch = epoch;
+            self.bound_in_epoch_mask = 0;
+        }
+        let mut missing = enabled_mask & !self.bound_in_epoch_mask;
+        if missing == 0 {
+            return;
+        }
+        let mut buffers = Vec::with_capacity(8);
+        let mut offsets = Vec::with_capacity(8);
+        let mut sizes = Vec::with_capacity(8);
+        let mut strides = Vec::with_capacity(8);
+        let mut run_first = 0u32;
+        let mut run_extended = false;
+        let flush_run = |player: &mut Self,
+                         scheduler: &mut Scheduler,
+                         run_first: u32,
+                         run_extended: bool,
+                         buffers: &mut Vec<vk::Buffer>,
+                         offsets: &mut Vec<u64>,
+                         sizes: &mut Vec<u64>,
+                         strides: &mut Vec<u64>| {
+            if buffers.is_empty() {
+                return;
+            }
+            player.note_vertices_bound(scheduler, run_first, buffers.len());
+            record_vertices_range(
+                scheduler,
+                run_first,
+                run_extended,
+                player.pass_strides,
+                buffers,
+                offsets,
+                if run_extended { sizes } else { &[] },
+                if run_extended { strides } else { &[] },
+            );
+            buffers.clear();
+            offsets.clear();
+            sizes.clear();
+            strides.clear();
+        };
+        while missing != 0 {
+            let slot = missing.trailing_zeros();
+            missing &= missing - 1;
+            let idx = slot as usize;
+            if idx >= self.bound_vertices.len() || !self.bound_vertices[idx].valid {
+                flush_run(
+                    self,
+                    scheduler,
+                    run_first,
+                    run_extended,
+                    &mut buffers,
+                    &mut offsets,
+                    &mut sizes,
+                    &mut strides,
+                );
+                continue;
+            }
+            let b = self.bound_vertices[idx];
+            if !buffers.is_empty()
+                && (slot != run_first + buffers.len() as u32 || b.extended != run_extended)
+            {
+                flush_run(
+                    self,
+                    scheduler,
+                    run_first,
+                    run_extended,
+                    &mut buffers,
+                    &mut offsets,
+                    &mut sizes,
+                    &mut strides,
+                );
+            }
+            if buffers.is_empty() {
+                run_first = slot;
+                run_extended = b.extended;
+            }
+            buffers.push(b.buffer);
+            offsets.push(b.offset);
+            sizes.push(b.size);
+            strides.push(b.stride);
+            self.bound_vertices[idx].epoch = epoch;
+            self.bound_in_epoch_mask |= 1u32 << slot;
+        }
+        flush_run(
+            self,
+            scheduler,
+            run_first,
+            run_extended,
+            &mut buffers,
+            &mut offsets,
+            &mut sizes,
+            &mut strides,
+        );
     }
 
     fn play_records(&mut self, scheduler: &mut Scheduler, commands: &CommandArena) {
@@ -488,6 +640,10 @@ impl ArenaPlayer {
         let slot = first as usize;
         if !verify() && slot + count <= self.bound_vertices.len() {
             let epoch = scheduler.recording_epoch();
+            if epoch != self.last_vertex_epoch {
+                self.last_vertex_epoch = epoch;
+                self.bound_in_epoch_mask = 0;
+            }
             let bound = &mut self.bound_vertices[slot..slot + count];
             let matches = |bound: &[BoundVertexState], i: usize| {
                 let cur = &bound[i];
@@ -502,9 +658,15 @@ impl ArenaPlayer {
                 !extended || (cur.size == sizes[i] && cur.stride == strides[i])
             };
             while begin < end && matches(bound, begin) {
+                if slot + begin < NUM_VERTEX_BUFFERS {
+                    self.bound_in_epoch_mask |= 1u32 << (slot + begin);
+                }
                 begin += 1;
             }
             while end > begin && matches(bound, end - 1) {
+                if slot + end - 1 < NUM_VERTEX_BUFFERS {
+                    self.bound_in_epoch_mask |= 1u32 << (slot + end - 1);
+                }
                 end -= 1;
             }
             if begin == end {
@@ -520,6 +682,9 @@ impl ArenaPlayer {
                     extended,
                     valid: true,
                 };
+                if slot + i < NUM_VERTEX_BUFFERS {
+                    self.bound_in_epoch_mask |= 1u32 << (slot + i);
+                }
             }
         }
         record_vertices_range(
@@ -771,6 +936,9 @@ impl Body for BindVertexBody {
                 && cur.offset == vk_offset
                 && (!extended || (cur.size == vk_size && cur.stride == stride))
             {
+                if epoch == player.last_vertex_epoch && (index as usize) < NUM_VERTEX_BUFFERS {
+                    player.bound_in_epoch_mask |= 1u32 << index;
+                }
                 return;
             }
             *cur = BoundVertexState {
@@ -782,6 +950,13 @@ impl Body for BindVertexBody {
                 extended,
                 valid: true,
             };
+            if epoch != player.last_vertex_epoch {
+                player.last_vertex_epoch = epoch;
+                player.bound_in_epoch_mask = 0;
+            }
+            if (index as usize) < NUM_VERTEX_BUFFERS {
+                player.bound_in_epoch_mask |= 1u32 << index;
+            }
         }
         if extended {
             let pass = player.pass_strides;
@@ -853,6 +1028,16 @@ impl Body for BindVerticesBody {
                     extended,
                     valid: true,
                 };
+            }
+            if epoch != player.last_vertex_epoch {
+                player.last_vertex_epoch = epoch;
+                player.bound_in_epoch_mask = 0;
+            }
+            for i in 0..count {
+                let b_idx = slot + i;
+                if b_idx < NUM_VERTEX_BUFFERS {
+                    player.bound_in_epoch_mask |= 1u32 << b_idx;
+                }
             }
         }
         let mut buffers = [vk::Buffer::null(); NUM_VERTEX_BUFFERS];
@@ -938,7 +1123,9 @@ impl Body for VertexReads {
 /// Design after Fritchii's memory stage recorder and player (c351072099, 0225a76fbb).
 pub struct BufferArena {
     enabled: bool,
+    master_semaphore: Arc<MasterSemaphore>,
     clock: Arc<ArenaClock>,
+    collecting: Option<CommandArena>,
     back_clock_stamp: Cell<u64>,
     back_mapped_cache: Cell<u64>,
     back_gpu_tick_cache: Cell<u64>,
@@ -951,6 +1138,7 @@ impl BufferArena {
         assert!(scheduler.arena_player.is_none(), "a scheduler has one buffer arena");
         let enabled = scheduler.buffer_arena_enabled();
         let clock = Arc::<ArenaClock>::default();
+        let master_semaphore = Arc::clone(scheduler.get_master_semaphore());
         scheduler.arena_player = Some(Box::new(ArenaPlayer {
             enabled,
             // As the pipeline cache's has_dynamic_vertex_input, which pipelines' keys must match.
@@ -965,6 +1153,8 @@ impl BufferArena {
             bound_index_epoch: 0,
             bound_index_valid: false,
             bound_vertices: [BoundVertexState::default(); NUM_VERTEX_BUFFERS],
+            last_vertex_epoch: !0,
+            bound_in_epoch_mask: 0,
             vertex_binds: VertexBindTracker::default(),
             vertex_checks: 0,
             vertex_misses: 0,
@@ -977,14 +1167,46 @@ impl BufferArena {
         }
         Self {
             enabled,
+            master_semaphore,
             clock,
+            collecting: None,
             back_clock_stamp: Cell::new(0),
             back_mapped_cache: Cell::new(0),
             back_gpu_tick_cache: Cell::new(0),
         }
     }
 
-    fn submit<B: Body>(&self, scheduler: &mut Scheduler, body: B, array: &[B::Element]) {
+    /// Starts collecting buffer commands into `target` for an unlent packet (`BufferArena::Collect`).
+    pub fn begin_collect(&mut self, mut target: CommandArena) {
+        debug_assert!(self.enabled && self.collecting.is_none());
+        target.clear();
+        self.collecting = Some(target);
+    }
+
+    /// Finishes collecting for an unlent packet (`CloseCollected`), advancing the arena clock and
+    /// returning `(commands, stamp)`.
+    pub fn close_collect(&mut self) -> (CommandArena, u64) {
+        let commands = self.collecting.take().expect("BufferArena::close_collect without begin");
+        let stamp = self.clock.close();
+        (commands, stamp)
+    }
+
+    #[must_use]
+    pub const fn is_collecting(&self) -> bool {
+        self.collecting.is_some()
+    }
+
+    fn submit<B: Body>(
+        &mut self,
+        scheduler: Option<&mut Scheduler>,
+        body: B,
+        array: &[B::Element],
+    ) {
+        if let Some(collecting) = &mut self.collecting {
+            collecting.push_array(B::OP as u16, &body, array);
+            return;
+        }
+        let scheduler = scheduler.expect("Scheduler required outside BufferArena::begin_collect");
         if self.enabled {
             let player = scheduler.arena_player.as_mut().expect("the buffer arena's player");
             player.queued.push_array(B::OP as u16, &body, array);
@@ -997,15 +1219,15 @@ impl BufferArena {
     #[track_caller]
     pub fn outside_render_pass(
         &mut self,
-        scheduler: &mut Scheduler,
-        _state_tracker: &mut StateTracker,
+        scheduler: Option<&mut Scheduler>,
+        _state_tracker: Option<&mut StateTracker>,
     ) {
         self.submit(scheduler, OutsideBody { location: Location::caller() }, &[]);
     }
 
     pub fn copy(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         src: vk::Buffer,
         dst: vk::Buffer,
         copies: &[vk::BufferCopy],
@@ -1015,13 +1237,13 @@ impl BufferArena {
         self.submit(scheduler, CopyBody { src, dst, mode, barrier }, copies);
     }
 
-    pub fn copy_barrier(&mut self, scheduler: &mut Scheduler, barrier: Barrier) {
+    pub fn copy_barrier(&mut self, scheduler: Option<&mut Scheduler>, barrier: Barrier) {
         self.submit(scheduler, BarrierBody { barrier }, &[]);
     }
 
     pub fn clear(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         buffer: vk::Buffer,
         offset: u32,
         size: usize,
@@ -1033,7 +1255,7 @@ impl BufferArena {
     /// Zeroes [offset, +size) and makes it visible to dst_access.
     pub fn fill(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         buffer: vk::Buffer,
         offset: vk::DeviceSize,
         size: vk::DeviceSize,
@@ -1045,7 +1267,7 @@ impl BufferArena {
     /// Copies a quad index table from staging and makes it visible to index reads.
     pub fn index_table(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         src: vk::Buffer,
         src_offset: vk::DeviceSize,
         dst: vk::Buffer,
@@ -1058,7 +1280,7 @@ impl BufferArena {
     /// tracked: skipped while the same buffer is still bound in the command buffer.
     pub fn bind_index(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         buffer: vk::Buffer,
         offset: vk::DeviceSize,
         index_type: vk::IndexType,
@@ -1070,7 +1292,7 @@ impl BufferArena {
     #[expect(clippy::too_many_arguments, reason = "those of the C++ function")]
     pub fn bind_vertex(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         index: u32,
         buffer: vk::Buffer,
         offset: vk::DeviceSize,
@@ -1086,7 +1308,7 @@ impl BufferArena {
     #[expect(clippy::too_many_arguments, reason = "those of the C++ function")]
     pub fn bind_vertices(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         first: u32,
         buffers: &[vk::Buffer],
         offsets: &[u64],
@@ -1095,6 +1317,7 @@ impl BufferArena {
         extended: bool,
     ) {
         if !self.enabled {
+            let scheduler = scheduler.expect("Scheduler required when arena is disabled");
             ArenaPlayer::with(scheduler, |player, scheduler| {
                 player.bind_vertices_now(
                     scheduler, first, buffers, offsets, sizes, strides, extended,
@@ -1112,7 +1335,7 @@ impl BufferArena {
 
     pub fn bind_transform_feedback(
         &mut self,
-        scheduler: &mut Scheduler,
+        scheduler: Option<&mut Scheduler>,
         first: u32,
         buffers: &[vk::Buffer],
         offsets: &[u64],
@@ -1134,22 +1357,22 @@ impl BufferArena {
         })
     }
 
-    pub fn check_vertex_reads(&mut self, scheduler: &mut Scheduler, reads: &VertexReads) {
+    pub fn check_vertex_reads(&mut self, scheduler: Option<&mut Scheduler>, reads: &VertexReads) {
         self.submit(scheduler, *reads, &[]);
     }
 
     /// The stamp of what is recorded now (buffer usage, the buffer staging pool).
     #[must_use]
-    pub fn now(&self, scheduler: &Scheduler) -> u64 {
-        if self.enabled { self.clock.now() } else { scheduler.current_tick() }
+    pub fn now(&self) -> u64 {
+        if self.enabled { self.clock.now() } else { self.master_semaphore.current_tick() }
     }
 
     #[must_use]
-    pub fn is_free(&self, scheduler: &Scheduler, stamp: u64) -> bool {
+    pub fn is_free(&self, stamp: u64) -> bool {
         if !self.enabled {
-            return scheduler.is_free(stamp);
+            return self.master_semaphore.is_free(stamp);
         }
-        self.clock.is_free(stamp, |tick| scheduler.is_free(tick))
+        self.clock.is_free(stamp, |tick| self.master_semaphore.is_free(tick))
     }
 
     /// Returns cached mapped cursor when fresh, or `!0` to force a slow check/refresh.
@@ -1170,7 +1393,7 @@ impl BufferArena {
     /// Conservative fast check for buffer usage tracking on the buffer cache's owner:
     /// caches the mapped cursor and known GPU tick every few stamps.
     #[must_use]
-    pub fn is_free_fast(&self, scheduler: &Scheduler, stamp: u64, now: u64) -> bool {
+    pub fn is_free_fast(&self, stamp: u64, now: u64) -> bool {
         if self.enabled && (now >> 6) == self.back_clock_stamp.get() {
             let mapped = self.back_mapped_cache.get();
             if stamp > mapped {
@@ -1178,16 +1401,16 @@ impl BufferArena {
             }
             return self.clock.tick_at(stamp, mapped) <= self.back_gpu_tick_cache.get();
         }
-        self.is_free_fast_slow(scheduler, stamp, now)
+        self.is_free_fast_slow(stamp, now)
     }
 
-    fn is_free_fast_slow(&self, scheduler: &Scheduler, stamp: u64, now: u64) -> bool {
+    fn is_free_fast_slow(&self, stamp: u64, now: u64) -> bool {
         if !self.enabled {
-            return scheduler.is_free(stamp);
+            return self.master_semaphore.is_free(stamp);
         }
         self.back_clock_stamp.set(now >> 6);
         self.back_mapped_cache.set(self.clock.mapped());
-        self.back_gpu_tick_cache.set(scheduler.known_gpu_tick());
+        self.back_gpu_tick_cache.set(self.master_semaphore.known_gpu_tick());
         let mapped = self.back_mapped_cache.get();
         if stamp > mapped {
             return false;
@@ -1197,7 +1420,7 @@ impl BufferArena {
 
     /// The tick a stamp went in, or a later one; none while it is not mapped.
     #[must_use]
-    pub fn tick_of(&self, _scheduler: &Scheduler, stamp: u64) -> Option<u64> {
+    pub fn tick_of(&self, stamp: u64) -> Option<u64> {
         if self.enabled { self.clock.tick_of(stamp) } else { Some(stamp) }
     }
 

@@ -588,6 +588,52 @@ struct WorkerData {
     trace_gpu_publish: bool,
 }
 
+/// Lightweight lock-free-from-`Inner` submission watcher shared with `Side` / `Pictures`.
+/// Holds zero Vulkan handles so `Pictures` outliving `VulkanRenderer` never keeps `VkDevice` alive.
+#[derive(Default)]
+pub struct SubmitWatch {
+    state: Mutex<(u64, bool)>,
+    cv: Condvar,
+}
+
+impl SubmitWatch {
+    pub fn note_submitted(&self, tick: u64) {
+        let mut guard = lock(&self.state);
+        if tick > guard.0 {
+            guard.0 = tick;
+            self.cv.notify_all();
+        }
+    }
+
+    pub fn close(&self) {
+        let mut guard = lock(&self.state);
+        guard.1 = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits without touching the renderer lock until `VulkanWorker` has actually invoked
+    /// `vkQueueSubmit` for `tick` (or the renderer closed, or 500 ms elapsed).
+    pub fn wait_queue_submitted(&self, tick: u64) {
+        if tick == 0 {
+            return;
+        }
+        let mut guard = lock(&self.state);
+        if guard.1 || guard.0 >= tick {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !guard.1 && guard.0 < tick {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) =
+                self.cv.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+    }
+}
+
 /// What recorded commands reach of the scheduler when the worker thread runs them.
 pub struct WorkerState {
     device: Arc<Device>,
@@ -603,6 +649,7 @@ pub struct WorkerState {
     trace_timestamp_period: f32,
     gpu_busy: Mutex<Option<GpuBusySample>>,
     on_submit: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    submit_watch: Arc<SubmitWatch>,
     data: Mutex<WorkerData>,
 }
 
@@ -637,6 +684,7 @@ impl WorkerState {
             trace_timestamp_period: physical.get_properties().limits.timestamp_period,
             gpu_busy: Mutex::new(None),
             on_submit: Mutex::new(None),
+            submit_watch: Arc::new(SubmitWatch::default()),
             data: Mutex::new(WorkerData {
                 command_pool: CommandPool::new(device),
                 current_cmdbuf: CommandBuffer::default(),
@@ -710,6 +758,16 @@ impl WorkerState {
     #[must_use]
     pub fn graphics_pipeline_missing(&self) -> bool {
         self.graphics_pipeline_missing.load(Ordering::Relaxed)
+    }
+
+    /// Returns the lightweight submission watcher (holds zero Vulkan handles).
+    #[must_use]
+    pub fn submit_watch(&self) -> Arc<SubmitWatch> {
+        Arc::clone(&self.submit_watch)
+    }
+
+    fn note_queue_submitted(&self, tick: u64) {
+        self.submit_watch.note_submitted(tick);
     }
 
     fn trace_gpu_recording(&self) -> bool {
@@ -1376,8 +1434,11 @@ impl WorkerState {
             wait_semaphore,
             signal_value,
         ) {
-            vk::Result::SUCCESS => {}
-            vk::Result::ERROR_DEVICE_LOST => self.device.report_loss(),
+            vk::Result::SUCCESS => self.note_queue_submitted(signal_value),
+            vk::Result::ERROR_DEVICE_LOST => {
+                self.note_queue_submitted(signal_value);
+                self.device.report_loss();
+            }
             result => panic!("vkQueueSubmit: {result}"),
         }
         let data = &mut *lock(&self.data);
@@ -2705,6 +2766,23 @@ impl Scheduler {
             std::thread::sleep(Duration::from_micros(100));
         }
         true
+    }
+
+    /// Plays an unlent packet's collected `BufferArena` commands on `GPURender` (`PlayCollected`).
+    pub fn play_collected_arena(
+        &mut self,
+        commands: &crate::buffer_cache::command_arena::CommandArena,
+        stamp: u64,
+        ensure_vertex_mask: u32,
+    ) {
+        self.join_recorders();
+        ArenaPlayer::play_collected(self, commands, stamp, ensure_vertex_mask);
+    }
+
+    /// Rebinds vertex/index geometry if a command buffer flush occurred after `play_collected_arena`.
+    pub fn rebind_collected_geometry(&mut self, ensure_vertex_mask: u32, is_indexed: bool) {
+        self.join_recorders();
+        ArenaPlayer::rebind_geometry_if_new_command_buffer(self, ensure_vertex_mask, is_indexed);
     }
 
     /// Returns the current command buffer tick.

@@ -21,15 +21,16 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crate::buffer_cache::nx2_async_readback::T_FINISHED_READS_ONLY;
 use crate::buffer_cache::nx2_fast_draw::{self, Reason};
 use crate::delayed_destruction_ring::DelayedDestructionRing;
 use crate::rasterizer_interface::{G_SIGNALING_QUERY_REPORT_FENCE, Operation, OperationList};
 use crate::renderer_vulkan::vk_fence_manager::Fence;
-use crate::renderer_vulkan::vk_master_semaphore::nx2_profile;
+use crate::renderer_vulkan::vk_master_semaphore::{MasterSemaphore, nx2_profile};
 use crate::renderer_vulkan::vk_query_cache::QueryContext;
 use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 use crate::renderer_vulkan::{vk_buffer_cache, vk_texture_cache};
@@ -96,12 +97,12 @@ macro_rules! buffers {
         $rasterizer.buffer_cache.$function(&mut vk_buffer_cache::Runtime {
             this: &mut $rasterizer.buffer_cache_runtime,
             memory_allocator: &$rasterizer.memory_allocator,
-            scheduler: &mut $rasterizer.scheduler,
-            state_tracker: &mut $rasterizer.state_tracker,
+            scheduler: Some(&mut $rasterizer.scheduler),
+            state_tracker: Some(&mut $rasterizer.state_tracker),
             staging_pool: &mut $rasterizer.staging_pool,
             guest_descriptor_queue: &mut $rasterizer.guest_descriptor_queue,
-            compute_pass_descriptor_queue: &mut $rasterizer.compute_pass_descriptor_queue,
-            descriptor_pool: &mut $rasterizer.descriptor_pool,
+            compute_pass_descriptor_queue: Some(&mut $rasterizer.compute_pass_descriptor_queue),
+            descriptor_pool: Some(&mut $rasterizer.descriptor_pool),
         })
     };
 }
@@ -132,8 +133,8 @@ macro_rules! queries {
             &mut $rasterizer.query_cache_runtime,
             &mut QueryContext {
                 device_memory: &$rasterizer.device_memory,
-                buffer_cache: &mut $rasterizer.buffer_cache,
-                buffer_cache_runtime: &mut $rasterizer.buffer_cache_runtime,
+                buffer_cache: Some(&mut $rasterizer.buffer_cache),
+                buffer_cache_runtime: Some(&mut $rasterizer.buffer_cache_runtime),
                 device: &$rasterizer.device,
                 memory_allocator: &$rasterizer.memory_allocator,
                 state_tracker: &mut $rasterizer.state_tracker,
@@ -174,6 +175,43 @@ struct FenceDecisions {
     since: Instant,
 }
 
+struct FenceWatcherState {
+    pending_ticks: VecDeque<u64>,
+    stop: bool,
+}
+
+struct FenceWatcher {
+    state: Mutex<FenceWatcherState>,
+    cv: Condvar,
+}
+
+impl FenceWatcher {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(FenceWatcherState { pending_ticks: VecDeque::new(), stop: false }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, tick: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.pending_ticks.push_back(tick);
+        self.cv.notify_one();
+    }
+
+    fn pop_n(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for _ in 0..count {
+            if guard.pending_ticks.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+}
+
 pub struct FenceManager {
     fences: VecDeque<Fence>,
     pub uncommitted_operations: OperationList,
@@ -187,6 +225,8 @@ pub struct FenceManager {
     skipped_fences: u32,
     decisions: Option<FenceDecisions>,
     delayed_destruction_ring: DelayedDestructionRing<Fence, 8>,
+    watcher: Arc<FenceWatcher>,
+    release_thread: Option<JoinHandle<()>>,
 }
 
 impl FenceManager {
@@ -201,7 +241,88 @@ impl FenceManager {
             skipped_fences: 0,
             decisions: None,
             delayed_destruction_ring: DelayedDestructionRing::default(),
+            watcher: Arc::new(FenceWatcher::new()),
+            release_thread: None,
         }
+    }
+
+    /// Starts the dedicated `GPUFencingThread` (`ReleaseThreadFunc`, `fence_manager.h:502-620`)
+    /// that waits on the host GPU timeline semaphore and runs `wake_release` to drain completed
+    /// fences even while the main GPU thread is idle (preventing guest syncpoint hangs).
+    pub fn start_release_thread(
+        &mut self,
+        master: Arc<MasterSemaphore>,
+        wake_release: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if self.release_thread.is_some() {
+            return;
+        }
+        let watcher = Arc::clone(&self.watcher);
+        let handle = std::thread::Builder::new()
+            .name("GPUFencingThread".to_owned())
+            .spawn(move || {
+                loop {
+                    let tick = {
+                        let mut guard =
+                            watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        while !guard.stop && guard.pending_ticks.is_empty() {
+                            guard = watcher.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if guard.stop {
+                            return;
+                        }
+                        guard.pending_ticks[0]
+                    };
+                    if tick != 0 {
+                        // If a fence tick was held back by a deferred flush and the GPU thread
+                        // went idle, give it a brief coalescing window and then wake `wake_release`
+                        // to flush deferred work so the fence submits instead of stalling.
+                        if tick >= master.current_tick() {
+                            let guard =
+                                watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            let (guard, _) = watcher
+                                .cv
+                                .wait_timeout(guard, Duration::from_millis(2))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            if guard.stop {
+                                return;
+                            }
+                            drop(guard);
+                            if tick >= master.current_tick() {
+                                wake_release();
+                                continue;
+                            }
+                        }
+                        master.wait(tick);
+                    }
+                    wake_release();
+                }
+            })
+            .expect("spawn GPUFencingThread");
+        self.release_thread = Some(handle);
+    }
+
+    /// Signals `GPUFencingThread` to exit and returns its join handle so the caller can join it
+    /// after dropping the renderer lock (avoiding lock-order deadlock during shutdown).
+    pub fn signal_stop_and_take_thread(&mut self) -> Option<JoinHandle<()>> {
+        {
+            let mut guard = self.watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.stop = true;
+            self.watcher.cv.notify_all();
+        }
+        self.release_thread.take()
+    }
+
+    /// Called by `GPUFencingThread`: submits any deferred flush holding back the front fence,
+    /// then drains every fence the host GPU has already signaled.
+    pub fn flush_unsubmitted_and_release(rasterizer: &mut RasterizerVulkan) {
+        if let Some(front) = rasterizer.fence_manager.fences.front()
+            && !front.is_stubbed()
+            && front.wait_tick() >= rasterizer.scheduler.current_tick()
+        {
+            Self::submit_deferred_work(rasterizer);
+        }
+        Self::release_signaled(rasterizer);
     }
 
     /// Notify the fence manager about a new frame
@@ -287,9 +408,11 @@ impl FenceManager {
         manager.pending_operations.push_back(operations);
         manager.pending_flushes.push_back(committed_flushes);
         new_fence.queue(&mut rasterizer.scheduler, &mut rasterizer.state_tracker);
+        let wait_tick = if new_fence.is_stubbed() { 0 } else { new_fence.wait_tick() };
         // Run after the fence is in the queue where C++ runs it before, under the lock: it gets the whole rasterizer here,
         // whose lists have to match.
         rasterizer.fence_manager.fences.push_back(new_fence);
+        rasterizer.fence_manager.watcher.push(wait_tick);
         if let Some(mut func) = func {
             func(rasterizer);
         }
@@ -426,6 +549,7 @@ impl FenceManager {
         {
             batch.extend(fence_manager.take_front());
         }
+        fence_manager.watcher.pop_n(batch.len());
         nx2_fast_draw::break_(Reason::Fence, 0);
         T_FINISHED_READS_ONLY.set(true);
         for _ in batch.iter().filter(|released| released.flushes & TEXTURE_FLUSHES != 0) {
