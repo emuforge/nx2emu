@@ -84,11 +84,13 @@ pub fn dynamic_state_mask() -> u8 {
 }
 
 #[must_use]
+#[inline]
 pub fn enabled() -> bool {
     G_ENABLED.load(Ordering::Relaxed)
 }
 
 #[must_use]
+#[inline]
 pub fn uniform_delta_enabled() -> bool {
     G_ENABLED.load(Ordering::Relaxed) || G_UNIFORM_DELTA.load(Ordering::Relaxed)
 }
@@ -116,6 +118,17 @@ static G_MEMORY_CHANGED: AtomicBool = AtomicBool::new(false);
 /// Changes begun and not yet flagged.
 static G_CHANGES_LANDING: AtomicU32 = AtomicU32::new(0);
 
+struct ThreadDelta {
+    delta: Delta,
+    ring: [(DAddr, DAddr); DEVICE_WRITE_RING_SIZE],
+    serial: u64,
+}
+
+impl ThreadDelta {
+    const NEW: Self =
+        Self { delta: Delta::ZERO, ring: [(0, 0); DEVICE_WRITE_RING_SIZE], serial: 1 };
+}
+
 thread_local! {
     static T_READS_SERIAL: Cell<bool> = const { Cell::new(false) };
     static T_SERIAL_BUMPED: Cell<bool> = const { Cell::new(false) };
@@ -123,12 +136,13 @@ thread_local! {
     static T_SYNC_SERIAL_BUMPED: Cell<bool> = const { Cell::new(false) };
     /// `sync_serial` at `note_handles_read`.
     static G_HANDLES_SYNC_SERIAL: Cell<u64> = const { Cell::new(0) };
-    static G_DELTA: RefCell<Delta> = RefCell::new(Delta::default());
-    static G_DEVICE_WRITE_RING: RefCell<[(DAddr, DAddr); DEVICE_WRITE_RING_SIZE]> =
-        const { RefCell::new([(0, 0); DEVICE_WRITE_RING_SIZE]) };
-    static G_DEVICE_WRITE_SERIAL: Cell<u64> = const { Cell::new(1) };
+    /// Single `const`-initialized TLS cell combining `Delta`, `device_write_ring`, and
+    /// `device_write_serial` (avoids Rust lazy TLS init and merges 3 TLS + 2 RefCell borrows into
+    /// 1 direct `%fs:offset` access on every constant-buffer write).
+    static G_THREAD_DELTA: RefCell<ThreadDelta> = const { RefCell::new(ThreadDelta::NEW) };
 }
 
+#[inline]
 pub fn note_sync() {
     if !(T_READS_SYNC_SERIAL.get() && T_SYNC_SERIAL_BUMPED.get()) {
         G_SYNC_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -137,6 +151,7 @@ pub fn note_sync() {
 }
 
 #[must_use]
+#[inline]
 pub fn sync_serial() -> u64 {
     T_READS_SYNC_SERIAL.set(true);
     T_SYNC_SERIAL_BUMPED.set(false);
@@ -221,6 +236,7 @@ pub fn break_unsplit(reason: Reason) {
 
 /// The thread that draws: what it compares fast draws with.
 #[must_use]
+#[inline]
 pub fn serial() -> u64 {
     T_READS_SERIAL.set(true);
     T_SERIAL_BUMPED.set(false);
@@ -322,6 +338,17 @@ pub struct Delta {
 impl Delta {
     pub const MAX_WRITES: usize = 16;
 
+    pub const ZERO: Self = Self {
+        binds: [0; 5],
+        write_begin: [0; Self::MAX_WRITES],
+        write_end: [0; Self::MAX_WRITES],
+        num_writes: 0,
+        device_begin: [0; Self::MAX_WRITES],
+        device_end: [0; Self::MAX_WRITES],
+        num_device_writes: 0,
+        no_uniform_keeps: false,
+    };
+
     #[must_use]
     pub fn empty(&self) -> bool {
         self.num_writes == 0 && self.binds.iter().all(|binds| *binds == 0)
@@ -375,13 +402,18 @@ impl Delta {
 }
 
 /// Moves the delta into `out` and clears it.
+#[inline]
 pub fn take_delta(out: &mut Delta) {
-    *out = G_DELTA.take();
+    G_THREAD_DELTA.with_borrow_mut(|state| {
+        *out = state.delta;
+        state.delta = Delta::ZERO;
+    });
 }
 
 /// Reads or changes `g_delta`.
+#[inline]
 pub fn with_delta<R>(f: impl FnOnce(&mut Delta) -> R) -> R {
-    G_DELTA.with_borrow_mut(f)
+    G_THREAD_DELTA.with_borrow_mut(|state| f(&mut state.delta))
 }
 
 /// Adds [begin, end) to a delta's range list: extends a range it touches or overlaps, else appends
@@ -431,6 +463,7 @@ fn append_range(
     true
 }
 
+#[inline]
 pub fn note_bind(stage: usize, slot: u32) {
     if uniform_delta_enabled() {
         with_delta(|delta| delta.binds[stage] |= 1 << slot);
@@ -441,29 +474,32 @@ pub const DEVICE_WRITE_RING_SIZE: usize = 64;
 
 /// Goes up with each inline constant buffer device write.
 #[must_use]
+#[inline]
 pub fn device_write_serial() -> u64 {
-    G_DEVICE_WRITE_SERIAL.get()
+    G_THREAD_DELTA.with_borrow(|state| state.serial)
 }
 
 #[must_use]
+#[inline]
 pub fn device_writes_clean_since(saved_serial: u64, begin: DAddr, end: DAddr) -> bool {
-    let cur = device_write_serial();
-    if saved_serial == cur {
-        return true;
-    }
-    let diff = cur.wrapping_sub(saved_serial);
-    if diff > DEVICE_WRITE_RING_SIZE as u64 {
-        return false;
-    }
-    G_DEVICE_WRITE_RING.with_borrow(|ring| {
+    G_THREAD_DELTA.with_borrow(|state| {
+        let cur = state.serial;
+        if saved_serial == cur {
+            return true;
+        }
+        let diff = cur.wrapping_sub(saved_serial);
+        if diff > DEVICE_WRITE_RING_SIZE as u64 {
+            return false;
+        }
         (saved_serial..cur).all(|serial| {
-            let write = ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)];
+            let write = state.ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)];
             !(write.0 < end && begin < write.1)
         })
     })
 }
 
 /// Inline constant buffer data written to GPU addresses [begin, end).
+#[inline]
 pub fn note_constant_data(begin: GPUVAddr, end: GPUVAddr) {
     if enabled() {
         with_delta(|delta| {
@@ -479,36 +515,37 @@ pub fn note_constant_data(begin: GPUVAddr, end: GPUVAddr) {
 }
 
 /// The device addresses [begin, end) that inline constant buffer data landed on.
+#[inline]
 pub fn note_device_data_unchecked(begin: DAddr, end: DAddr) {
-    let serial = G_DEVICE_WRITE_SERIAL.replace(G_DEVICE_WRITE_SERIAL.get() + 1);
-    G_DEVICE_WRITE_RING.with_borrow_mut(|ring| {
-        ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (begin, end);
-    });
-    with_delta(|delta| {
-        delta.no_uniform_keeps |= append_range(
-            &mut delta.device_begin,
-            &mut delta.device_end,
-            &mut delta.num_device_writes,
+    G_THREAD_DELTA.with_borrow_mut(|state| {
+        let serial = state.serial;
+        state.serial = serial + 1;
+        state.ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (begin, end);
+        state.delta.no_uniform_keeps |= append_range(
+            &mut state.delta.device_begin,
+            &mut state.delta.device_end,
+            &mut state.delta.num_device_writes,
             begin,
             end,
         );
     });
 }
 
-/// Records both GPU and device inline constant buffer write ranges in a single TLS borrow.
+/// Records both GPU and device inline constant buffer write ranges in a single `const` TLS borrow,
+/// using the caller's already-loaded `full` (`enabled()`) flag.
 #[inline]
-pub fn note_constant_and_device_data(
+pub fn note_constant_and_device_data_with(
+    full: bool,
     gpu_begin: GPUVAddr,
     gpu_end: GPUVAddr,
     dev_begin: DAddr,
     dev_end: DAddr,
 ) {
-    let serial = G_DEVICE_WRITE_SERIAL.replace(G_DEVICE_WRITE_SERIAL.get() + 1);
-    G_DEVICE_WRITE_RING.with_borrow_mut(|ring| {
-        ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (dev_begin, dev_end);
-    });
-    let full = enabled();
-    with_delta(|delta| {
+    G_THREAD_DELTA.with_borrow_mut(|state| {
+        let serial = state.serial;
+        state.serial = serial + 1;
+        state.ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (dev_begin, dev_end);
+        let delta = &mut state.delta;
         if full {
             delta.no_uniform_keeps |= append_range(
                 &mut delta.write_begin,
@@ -526,6 +563,17 @@ pub fn note_constant_and_device_data(
             dev_end,
         );
     });
+}
+
+/// Records both GPU and device inline constant buffer write ranges in a single TLS borrow.
+#[inline]
+pub fn note_constant_and_device_data(
+    gpu_begin: GPUVAddr,
+    gpu_end: GPUVAddr,
+    dev_begin: DAddr,
+    dev_end: DAddr,
+) {
+    note_constant_and_device_data_with(enabled(), gpu_begin, gpu_end, dev_begin, dev_end);
 }
 
 pub fn note_device_data(begin: DAddr, end: DAddr) {

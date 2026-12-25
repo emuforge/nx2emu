@@ -198,30 +198,61 @@ impl BackState {
                     if ring.waiting_target() <= pos {
                         ring.notify_mid_batch(pos);
                         last_progress = pos;
-                    } else if pos - last_progress >= 32 {
+                    } else if pos - last_progress >= 256 {
                         ring.publish_progress(pos);
                         last_progress = pos;
                     }
-                    while let Some(next) = entries.as_slice().first() {
-                        if matches!(
-                            next,
-                            Entry::Call(_)
-                                | Entry::Channel(_)
-                                | Entry::FastDrawBreak
-                                | Entry::FastDrawSync
-                                | Entry::NoteOwedListWord { .. }
-                                | Entry::ReleaseListSlot(_)
-                        ) {
-                            break;
-                        }
-                        let Some(next) = entries.next() else { break };
+                    // Single-match inner loop over channel-scoped entries (avoids re-matching
+                    // the discriminant 3x per entry and keeps `Context` live across bursts).
+                    for next in entries.by_ref() {
                         let next_step = next.positions();
-                        context.do_entry(&next, &mut words, state_writes, cb_words, is_ending);
+                        match next {
+                            Entry::Call(f) => {
+                                f(self);
+                                pos += next_step;
+                                if ring.waiting_target() <= pos {
+                                    ring.notify_mid_batch(pos);
+                                    last_progress = pos;
+                                }
+                                break;
+                            }
+                            Entry::Channel(id) => {
+                                self.current = id;
+                                self.context(|context| context.bind_channel());
+                                pos += next_step;
+                                if ring.waiting_target() <= pos {
+                                    ring.notify_mid_batch(pos);
+                                    last_progress = pos;
+                                }
+                                break;
+                            }
+                            Entry::FastDrawBreak => {
+                                nx2_fast_draw::break_unsplit(Reason::Call);
+                            }
+                            Entry::FastDrawSync => {
+                                nx2_fast_draw::note_sync();
+                            }
+                            Entry::NoteOwedListWord { device, value } => {
+                                context.shared.renderer.nx2_note_owed_list_word(device, value);
+                            }
+                            Entry::ReleaseListSlot(slot) => {
+                                context.shared.renderer.nx2_release_list_slot(slot);
+                            }
+                            other => {
+                                context.do_entry(
+                                    &other,
+                                    &mut words,
+                                    state_writes,
+                                    cb_words,
+                                    is_ending,
+                                );
+                            }
+                        }
                         pos += next_step;
                         if ring.waiting_target() <= pos {
                             ring.notify_mid_batch(pos);
                             last_progress = pos;
-                        } else if pos - last_progress >= 32 {
+                        } else if pos - last_progress >= 256 {
                             ring.publish_progress(pos);
                             last_progress = pos;
                         }
@@ -233,7 +264,7 @@ impl BackState {
             if ring.waiting_target() <= pos {
                 ring.notify_mid_batch(pos);
                 last_progress = pos;
-            } else if pos - last_progress >= 32 {
+            } else if pos - last_progress >= 256 {
                 ring.publish_progress(pos);
                 last_progress = pos;
             }

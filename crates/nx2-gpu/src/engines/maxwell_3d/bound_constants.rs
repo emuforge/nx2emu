@@ -112,11 +112,14 @@ fn translate(
 impl Context<'_> {
     /// `WriteBoundConstantBuffer`: writes constants to the buffer that is selected, from `offset` in it on. `false` when the
     /// general path has to, and nothing is written then.
+    #[inline]
     pub(super) fn write_bound_constant_buffer(&mut self, offset: u32, data: &[u8]) -> bool {
-        if !nx2_fast_draw::uniform_delta_enabled() || !self.shared.renderer.is_rasterizer() {
+        let full_fast_draw = nx2_fast_draw::enabled();
+        if !(full_fast_draw || nx2_fast_draw::uniform_delta_enabled())
+            || !self.shared.renderer.is_rasterizer()
+        {
             return false;
         }
-        let full_fast_draw = nx2_fast_draw::enabled();
         let number = self.channel.space;
         let Some(space) = self.shared.spaces.get(&number) else { return false };
         let memory = &self.shared.memory;
@@ -174,7 +177,8 @@ impl Context<'_> {
             && !renderer.may_be_gpu_written(device, size as u64)
             && renderer.is_range_cached(device, size);
         if !(cached_unchanged && full_fast_draw && nx2_fast_draw::handle_memory_unchanged()) {
-            nx2_fast_draw::note_constant_and_device_data(
+            nx2_fast_draw::note_constant_and_device_data_with(
+                full_fast_draw,
                 begin,
                 begin + size as u64,
                 device,

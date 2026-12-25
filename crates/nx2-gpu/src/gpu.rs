@@ -212,12 +212,62 @@ impl CachingMap {
     }
 }
 
+/// Fast direct-indexed map from address-space ID to [`Space`]: spaces `0..8` hit an O(1) inline
+/// array (eliminating `BTreeMap` lookups on every `write_bound_constant_buffer`, `front_threed`
+/// `CB_DATA`, and `gpu_memory()` call), while higher IDs spill to a `BTreeMap`.
+#[derive(Default)]
+pub struct SpaceMap {
+    inline: [Option<Space>; 8],
+    overflow: BTreeMap<u32, Space>,
+}
+
+impl SpaceMap {
+    /// Looks up address space `space`.
+    #[must_use]
+    #[inline]
+    pub fn get(&self, space: &u32) -> Option<&Space> {
+        if let Some(slot) = self.inline.get(*space as usize) {
+            slot.as_ref()
+        } else {
+            self.overflow.get(space)
+        }
+    }
+
+    /// Mutably looks up address space `space`.
+    #[inline]
+    pub fn get_mut(&mut self, space: &u32) -> Option<&mut Space> {
+        if let Some(slot) = self.inline.get_mut(*space as usize) {
+            slot.as_mut()
+        } else {
+            self.overflow.get_mut(space)
+        }
+    }
+
+    /// Inserts or replaces address space `space`.
+    pub fn insert(&mut self, space: u32, value: Space) -> Option<Space> {
+        if let Some(slot) = self.inline.get_mut(space as usize) {
+            slot.replace(value)
+        } else {
+            self.overflow.insert(space, value)
+        }
+    }
+
+    /// Removes address space `space`.
+    pub fn remove(&mut self, space: &u32) -> Option<Space> {
+        if let Some(slot) = self.inline.get_mut(*space as usize) {
+            slot.take()
+        } else {
+            self.overflow.remove(space)
+        }
+    }
+}
+
 /// What all channels share.
 pub struct Shared {
     /// Memory.
     pub memory: Memory,
     /// Address spaces by their number.
-    pub spaces: BTreeMap<u32, Space>,
+    pub spaces: SpaceMap,
     /// The syncpoints.
     pub syncpoints: Arc<dyn Syncpoints>,
     /// What draws.
@@ -619,7 +669,7 @@ impl Gpu {
         renderer.set_semaphores(semaphores.clone());
         let shared = Shared {
             memory,
-            spaces: BTreeMap::new(),
+            spaces: SpaceMap::default(),
             syncpoints,
             renderer,
             counts: Counts::default(),

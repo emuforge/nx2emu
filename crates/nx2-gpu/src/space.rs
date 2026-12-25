@@ -248,8 +248,9 @@ impl Space {
 
     /// What is at an address.
     #[must_use]
+    #[inline]
     pub fn find(&self, at: GpuVa) -> Option<Found> {
-        let near = &self.near.0[((at.0 >> 16) ^ (at.0 >> 28)) as usize & (NEAR - 1)];
+        let near = &self.near.0[((at.0 >> 12) ^ (at.0 >> 24)) as usize & (NEAR - 1)];
         let (mut changes, mut start, mut range) = near.get();
         if changes != self.changes || !(start..range.end).contains(&at.0) {
             let found = self.ranges.range(..=at.0).next_back()?;
@@ -326,12 +327,14 @@ impl Memory {
 
     /// Goes up with each change of the memory that a space leads to.
     #[must_use]
+    #[inline]
     pub fn changes(&self, space: &Space) -> u64 {
         self.mapping_changes(space) + self.ranges.generation()
     }
 
     /// Goes up with each change of the device addresses that a space leads to. Other memory behind a sparse region is none.
     #[must_use]
+    #[inline]
     pub fn mapping_changes(&self, space: &Space) -> u64 {
         space.changes + self.device.as_ref().map_or(0, |device| device.changes)
     }

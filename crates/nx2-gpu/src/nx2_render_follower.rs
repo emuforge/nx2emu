@@ -309,7 +309,6 @@ impl<P, L> Sender<P, L> {
             slot.kind = Kind::Packet;
             slot.number = number;
             slot.position = position;
-            slot.lent = None;
             init(&mut slot.packet);
         }
         self.commit(number, position);

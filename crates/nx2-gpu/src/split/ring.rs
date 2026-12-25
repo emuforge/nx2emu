@@ -17,16 +17,20 @@ use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
 /// `PublishEvery`: entries that go over together while the back has something to do.
-const TOGETHER: usize = 64;
+const TOGETHER: usize = 128;
 /// `PublishAfterWait`: the same for a back that waits for work.
 const AFTER_WAIT: usize = 8;
 /// Max state writes per batch before publishing.
-const STATE_WRITES_PUBLISH: usize = 256;
+const STATE_WRITES_PUBLISH: usize = 512;
 /// Max CB words per batch before publishing.
-const CB_WORDS_PUBLISH: usize = 256;
-/// Power-of-two number of batch slots in the SPSC ring.
-const RING_SLOTS: usize = 128;
+const CB_WORDS_PUBLISH: usize = 512;
+/// Power-of-two number of batch slots in the SPSC ring (1024 slots x 128..512 entries gives
+/// ample burst headroom so `graphics` does not stall in `hand_over` while `draws` catches up,
+/// matching Lichii's 8 MiB ring).
+const RING_SLOTS: usize = 1024;
 const RING_MASK: usize = RING_SLOTS - 1;
+/// Batches preallocated at startup; remaining ring slots allocate lazily on demand.
+const INITIAL_FREE_BATCHES: usize = 64;
 /// Max registers coalesced into one `StateBlock` entry (matches Lichii's 128-reg block).
 const MAX_STATE_BLOCK: u16 = 128;
 /// Max words coalesced into one `CbData` entry (matches Lichii's 64-word block).
@@ -175,18 +179,19 @@ struct Common<T> {
     /// The position up to which all queued GPU fence operations have landed in guest memory.
     fenced_landed: CachePadded<AtomicU64>,
     /// The back has nothing to do.
-    is_idle: AtomicBool,
+    is_idle: CachePadded<AtomicBool>,
     /// The front sleeps until there is something to do.
     front_sleeps: AtomicBool,
     /// The front end was dropped.
     front_gone: AtomicBool,
     /// The back's thread has ended.
     is_gone: AtomicBool,
-    /// The position that the front sleeps for, or `u64::MAX`.
-    target: AtomicU64,
+    /// The position that the front sleeps for, or `u64::MAX` (cache-line isolated from front
+    /// sleep/flag writes so `BackState::take` reads `waiting_target()` without false sharing).
+    target: CachePadded<AtomicU64>,
     /// Lightweight flush request from front (`GpuSplit::RequestIdleHook`), e.g. when a pending
     /// GPU command-list copy tick has not been submitted to Vulkan yet.
-    flush_requested: AtomicBool,
+    flush_requested: CachePadded<AtomicBool>,
     back_wake: Wake,
     front_wake: Wake,
 }
@@ -196,7 +201,9 @@ impl<T> Common<T> {
         let work_slots =
             (0..RING_SLOTS).map(|_| Mutex::new(None)).collect::<Vec<_>>().into_boxed_slice();
         let free_slots = (0..RING_SLOTS)
-            .map(|i| Mutex::new(if i < RING_SLOTS - 1 { Some(Batch::default()) } else { None }))
+            .map(|i| {
+                Mutex::new(if i < INITIAL_FREE_BATCHES { Some(Batch::default()) } else { None })
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
@@ -210,12 +217,12 @@ impl<T> Common<T> {
             has_urgent: AtomicBool::new(false),
             consumed: CachePadded(AtomicU64::new(0)),
             fenced_landed: CachePadded(AtomicU64::new(0)),
-            is_idle: AtomicBool::new(false),
+            is_idle: CachePadded(AtomicBool::new(false)),
             front_sleeps: AtomicBool::new(false),
             front_gone: AtomicBool::new(false),
             is_gone: AtomicBool::new(false),
-            target: AtomicU64::new(u64::MAX),
-            flush_requested: AtomicBool::new(false),
+            target: CachePadded(AtomicU64::new(u64::MAX)),
+            flush_requested: CachePadded(AtomicBool::new(false)),
             back_wake: Wake::default(),
             front_wake: Wake::default(),
         }
@@ -347,7 +354,7 @@ impl<T> Front<T> {
         if count >= TOGETHER
             || self.batch.state_writes.len() >= STATE_WRITES_PUBLISH
             || self.batch.cb_words.len() >= CB_WORDS_PUBLISH
-            || (count >= AFTER_WAIT && self.common.is_idle.load(Ordering::Relaxed))
+            || (count >= AFTER_WAIT && self.common.is_idle.0.load(Ordering::Relaxed))
         {
             self.publish();
         }
@@ -621,10 +628,10 @@ impl<T> Front<T> {
         }
         // Arm `target` BEFORE publishing and spinning so the back publishes `consumed` mid-batch
         // the instant it finishes `position` instead of waiting for the rest of a 256-entry batch.
-        self.common.target.store(position, Ordering::SeqCst);
+        self.common.target.0.store(position, Ordering::SeqCst);
         self.publish();
         let common = &self.common;
-        let _reset = ResetTarget(&common.target);
+        let _reset = ResetTarget(&common.target.0);
         for _ in 0..FAST_SPIN_ITERS {
             if common.consumed.0.load(Ordering::Acquire) >= position
                 || common.is_gone.load(Ordering::Acquire)
@@ -698,7 +705,7 @@ impl<T> Front<T> {
     /// (`GpuSplit::RequestIdleHook`), without queueing an urgent callback or suspending `front`.
     #[inline]
     pub fn request_flush(&self) {
-        if !self.common.flush_requested.swap(true, Ordering::SeqCst) {
+        if !self.common.flush_requested.0.swap(true, Ordering::SeqCst) {
             self.common.wake_back();
         }
     }
@@ -749,14 +756,14 @@ impl<T> Back<T> {
         if let Some(next) = self.try_next() {
             return next;
         }
-        self.common.is_idle.store(true, Ordering::Relaxed);
+        self.common.is_idle.0.store(true, Ordering::Relaxed);
         for _ in 0..FAST_SPIN_ITERS {
             if let Some(next) = self.try_next() {
-                self.common.is_idle.store(false, Ordering::Relaxed);
+                self.common.is_idle.0.store(false, Ordering::Relaxed);
                 return next;
             }
-            if self.common.flush_requested.load(Ordering::Acquire) {
-                self.common.is_idle.store(false, Ordering::Relaxed);
+            if self.common.flush_requested.0.load(Ordering::Acquire) {
+                self.common.is_idle.0.store(false, Ordering::Relaxed);
                 return Next::Nothing;
             }
             std::hint::spin_loop();
@@ -770,11 +777,11 @@ impl<T> Back<T> {
         loop {
             for _ in 0..128 {
                 if let Some(next) = self.try_next() {
-                    self.common.is_idle.store(false, Ordering::Relaxed);
+                    self.common.is_idle.0.store(false, Ordering::Relaxed);
                     return next;
                 }
-                if self.common.flush_requested.load(Ordering::Acquire) {
-                    self.common.is_idle.store(false, Ordering::Relaxed);
+                if self.common.flush_requested.0.load(Ordering::Acquire) {
+                    self.common.is_idle.0.store(false, Ordering::Relaxed);
                     return Next::Nothing;
                 }
                 std::hint::spin_loop();
@@ -791,7 +798,7 @@ impl<T> Back<T> {
             loop {
                 if read_seq < common.published.0.load(Ordering::SeqCst)
                     || common.front_gone.load(Ordering::SeqCst)
-                    || common.flush_requested.load(Ordering::SeqCst)
+                    || common.flush_requested.0.load(Ordering::SeqCst)
                 {
                     break;
                 }
@@ -818,7 +825,7 @@ impl<T> Back<T> {
             }
             common.back_wake.sleeping.store(false, Ordering::Relaxed);
         }
-        self.common.is_idle.store(false, Ordering::Relaxed);
+        self.common.is_idle.0.store(false, Ordering::Relaxed);
         self.try_next().unwrap_or(Next::Nothing)
     }
 
@@ -839,14 +846,14 @@ impl<T> Back<T> {
     /// the flag.
     #[inline]
     pub fn take_flush_request(&self) -> bool {
-        self.common.flush_requested.load(Ordering::Relaxed)
-            && self.common.flush_requested.swap(false, Ordering::AcqRel)
+        self.common.flush_requested.0.load(Ordering::Relaxed)
+            && self.common.flush_requested.0.swap(false, Ordering::AcqRel)
     }
 
     /// Position the front is currently waiting for (`u64::MAX` when no wait is active).
     #[inline]
     pub fn waiting_target(&self) -> u64 {
-        self.common.target.load(Ordering::Relaxed)
+        self.common.target.0.load(Ordering::Relaxed)
     }
 
     /// Publishes periodic in-batch `consumed` progress with a cheap `Release` store so the front's
@@ -879,7 +886,7 @@ impl<T> Back<T> {
         *self.common.free_slots[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
         self.free_write_seq += 1;
         self.common.free_head.0.store(self.free_write_seq, Ordering::SeqCst);
-        if self.common.target.load(Ordering::SeqCst) <= end
+        if self.common.target.0.load(Ordering::SeqCst) <= end
             || self.common.front_wake.sleeping.load(Ordering::SeqCst)
         {
             self.common.wake_front();

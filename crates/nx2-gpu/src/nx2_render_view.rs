@@ -206,6 +206,20 @@ pub struct EngineValues {
     pub native: bool,
 }
 
+/// Consumed and cleared dirty flags, allocated only in non-`events` (verify) mode so steady-state
+/// unlent `Packet`s stay 504 bytes smaller in `RenderSlot`.
+#[derive(Clone, Debug)]
+struct DiffFlags {
+    consumed: Flags,
+    cleared: Flags,
+}
+
+impl Default for DiffFlags {
+    fn default() -> Self {
+        Self { consumed: [false; 256], cleared: [false; 256] }
+    }
+}
+
 /// One draw's update of the render view, by value. Reused across ring slots via [`Packet::clear`]
 /// and [`Writes::pack_into`] so steady-state draws allocate nothing.
 #[derive(Clone, Debug)]
@@ -214,15 +228,12 @@ pub struct Packet {
     pub seed: Vec<u32>,
     pub words: Vec<RegPair>,
     pub binds: Vec<BindValue>,
-    /// Forwarded flags the previous draw cleared.
-    pub consumed: Flags,
     pub raised: Flags,
-    pub cleared: Flags,
     pub draw: DrawValues,
     pub values: EngineValues,
     pub has_values: bool,
-    /// True when packed in `events` (unlend) mode where `consumed` and `cleared` are unused.
-    events_only: bool,
+    /// `None` in `events` (unlend) mode where `consumed` and `cleared` are unused.
+    diff: Option<Box<DiffFlags>>,
 }
 
 impl Default for Packet {
@@ -231,42 +242,36 @@ impl Default for Packet {
             seed: Vec::new(),
             words: Vec::with_capacity(32),
             binds: Vec::with_capacity(8),
-            consumed: [false; 256],
             raised: [false; 256],
-            cleared: [false; 256],
             draw: DrawValues::default(),
             values: EngineValues::default(),
             has_values: false,
-            events_only: false,
+            diff: None,
         }
     }
 }
 
 impl Packet {
     /// Resets the packet while keeping its vector capacities for slot reuse.
+    #[inline]
     pub fn clear(&mut self) {
         self.seed.clear();
         self.words.clear();
         self.binds.clear();
-        if !self.events_only {
-            self.consumed = [false; 256];
-            self.cleared = [false; 256];
-        }
         self.raised = [false; 256];
         self.draw = DrawValues::default();
         self.values = EngineValues::default();
         self.has_values = false;
-        self.events_only = false;
+        self.diff = None;
     }
 
-    /// Lean reset used by [`Writes::pack_into`] where flag arrays and `draw` are overwritten.
+    /// Lean reset used by [`Writes::pack_into`] where `raised` and `draw` are overwritten.
     #[inline]
     fn reset_for_pack(&mut self) {
         self.seed.clear();
         self.words.clear();
         self.binds.clear();
         self.has_values = false;
-        self.events_only = false;
     }
 }
 
@@ -321,17 +326,17 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
         }
         let flags = &mut view.dirty.flags;
         let raised = &packet.raised;
-        if packet.events_only {
+        if let Some(diff) = packet.diff.as_deref() {
+            let consumed = &diff.consumed;
+            let cleared = &diff.cleared;
+            for i in 0..256 {
+                flags[i] = ((flags[i] & !consumed[i]) | raised[i]) & !cleared[i];
+            }
+        } else {
             // Unlend fast path: `consumed` and `cleared` are always empty, so OR `raised`
             // directly (auto-vectorizes to 8 AVX2 `vpor` instructions).
             for (dst, &src) in flags.iter_mut().zip(raised.iter()) {
                 *dst |= src;
-            }
-        } else {
-            let consumed = &packet.consumed;
-            let cleared = &packet.cleared;
-            for i in 0..256 {
-                flags[i] = ((flags[i] & !consumed[i]) | raised[i]) & !cleared[i];
             }
         }
     }
@@ -505,9 +510,8 @@ impl Writes {
                     packet.binds.push(bind_of(engine, stage, slot));
                 }
             }
-            packet.consumed = [false; 256];
             packet.raised = now;
-            packet.cleared = [false; 256];
+            packet.diff = None;
             packet.values = values;
             packet.has_values = true;
             self.key_words_written = true;
@@ -597,8 +601,8 @@ impl Writes {
         if events {
             // Unlend fast path: copy `src_flags` directly into `packet.raised` (single 256-byte
             // SIMD memcpy) and clear the 34 non-forwarded entries, without touching `consumed` or
-            // `cleared` (saves 768 B/draw).
-            packet.events_only = true;
+            // `cleared`.
+            packet.diff = None;
             packet.raised.copy_from_slice(src_flags);
             packet.raised[dirty_flags::NullEntry as usize] = false;
             packet.raised[dirty_flags::IndexBuffer as usize] = false;
@@ -607,11 +611,12 @@ impl Writes {
                 .fill(false);
             return;
         }
-        packet.consumed = self.consumed;
+        let diff = packet.diff.get_or_insert_with(|| Box::new(DiffFlags::default()));
+        diff.consumed = self.consumed;
         self.consumed = [false; 256];
         let after = &mut self.after;
         let raised = &mut packet.raised;
-        let cleared = &mut packet.cleared;
+        let cleared = &mut diff.cleared;
         for i in 0..256 {
             let n = src_flags[i] & FORWARDED[i];
             let a = after[i];

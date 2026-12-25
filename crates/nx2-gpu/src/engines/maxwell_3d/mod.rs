@@ -479,6 +479,7 @@ impl Context<'_> {
     }
 
     /// Coalesced back-side constant buffer block write (`WriteConstBufferBlock`).
+    #[inline]
     pub(crate) fn maxwell_3d_write_cb_block(
         &mut self,
         base_offset: u32,
@@ -493,6 +494,7 @@ impl Context<'_> {
     }
 
     /// Coalesced back-side constant buffer bind (`BindConstBufferFast`).
+    #[inline]
     pub(crate) fn maxwell_3d_bind_cb_fast(
         &mut self,
         stage: usize,
@@ -886,6 +888,7 @@ impl Context<'_> {
     }
 
     /// `ProcessCBMultiData`.
+    #[inline]
     fn process_cb_multi_data(&mut self, words: &[u32]) {
         // Write the input value to the current const buffer at the current position.
         let const_buffer = self.channel.engines.maxwell_3d.regs.const_buffer;
