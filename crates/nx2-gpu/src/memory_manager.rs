@@ -87,8 +87,25 @@ impl Shared {
     pub(crate) fn change_space(&mut self, number: u32, mapping: Mapping) -> bool {
         let Some(space) = self.spaces.get_mut(&number) else { return false };
         if let Some(split) = &mut self.split {
-            mapping.apply(space);
+            // Defer the mapping change on the back (where `modify_gpu_memory` / `unmap_memory`
+            // downloads run against the old mappings), record the mapping-change epoch, invalidate
+            // the front QMD table (`QmdLoss::Mappings`), and drain the split before exposing the
+            // new mapping to later front reads (`DrainSite::Map`, gpu_thread.cpp:208-213).
             split.ring.defer(move |back| _ = back.gpu.shared.change_space(number, mapping));
+            let pos = split.ring.position();
+            split.writes.note_mapping_change(pos);
+            split.lose_launches();
+            let before_later_reads = matches!(
+                mapping,
+                Mapping::Map { .. } | Mapping::MapSparse { .. } | Mapping::Unmap { .. }
+            );
+            if before_later_reads {
+                let start = std::time::Instant::now();
+                if split.ring.wait_until(pos) {
+                    split.waits.add("a mapping change", start.elapsed());
+                }
+            }
+            mapping.apply(space);
             return true;
         }
         let space = &*space;

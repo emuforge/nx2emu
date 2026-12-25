@@ -16,6 +16,7 @@ use crate::formats::RenderTargetFormat;
 use crate::gpu::Context;
 use crate::log;
 use crate::memory_manager::GPUVAddr;
+use crate::textures::decoders::calculate_size;
 
 macro_rules! register_enum {
     ($(#[$doc:meta])* $name:ident { $($(#[$value_doc:meta])* $value:ident = $number:expr,)* }) => {
@@ -151,8 +152,37 @@ const _: () = {
     assert!(std::mem::offset_of!(Regs, pixels_from_memory) == 0x880);
 };
 
+/// `FERMI2D_REG_INDEX(dst)`: first word of the destination surface registers.
+pub(crate) const DST_FIRST: usize = 0x80;
+/// Number of 32-bit registers in `Surface`.
+pub(crate) const DST_WORDS: usize = size_of::<Surface>() / size_of::<u32>();
 /// `FERMI2D_REG_INDEX(pixels_from_memory.src_y0) + 1`: this register starts the copy.
-const SRC_Y0_HIGH: usize = 0x237;
+pub(crate) const SRC_Y0_HIGH: usize = 0x237;
+
+/// Computes the exact destination range written by a Fermi2D blit (`dma_pusher.cpp:1363-1384`).
+/// Returns `None` when the format is unknown and `dst.address() != 0` (caller falls back to unplaced).
+#[must_use]
+pub(crate) fn dst_write_range(dst: &Surface) -> Option<(GPUVAddr, u64)> {
+    let addr = dst.address();
+    if addr == 0 {
+        return Some((0, 0));
+    }
+    let bpp = bytes_per_pixel(dst.format)?;
+    let size = if dst.linear == MemoryLayout::Pitch {
+        u64::from(dst.pitch) * u64::from(dst.height)
+    } else {
+        calculate_size(
+            true,
+            bpp,
+            dst.width,
+            dst.height,
+            dst.depth.max(1),
+            dst.block_height(),
+            dst.block_depth(),
+        ) as u64
+    };
+    Some((addr, size))
+}
 
 /// `Fermi2D::Config`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

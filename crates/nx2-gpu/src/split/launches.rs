@@ -1,21 +1,20 @@
-//! The compute launches that the back will start, so that the front knows where they write before the back comes to them
-//! (`FrontQmdView` in `video_core/front_qmd.h` and `FrontNoteUpload` in `engines/kepler_compute.cpp` of Lichii).
+//! The compute launches that the back will start, so that the front knows where they write and
+//! what semaphore values they release before the back comes to them (`FrontQmdView` in
+//! `video_core/front_qmd.h` and `FrontNoteUpload` in `engines/kepler_compute.cpp` of Lichii).
 //!
-//! The front does the scheduling of the launches ([`NativeQmdScheduler`]) a second time on a table of its own. It reads a QMD
-//! where the back will find it: in memory, once the back did all writes there, and else in what it sent to be written there.
+//! Includes `BeginAttempt`/`RollbackAttempt`/`CommitAttempt`, a `waiting`/`ValuedLate` retry
+//! queue, chained `ReadPatched` (up to 8 queued inline uploads over a QMD), and full QMD release
+//! value/reduction-base tracking (`NoteRelease` / `WordAt`).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
-//
-// Different from the C++: a signal is looked at before it is sent, so nothing has to be held back meanwhile. One whose QMD the
-// front cannot read is not tried again later: the table is lost, and the back's is taken over once it did everything. The
-// values of releases are not noted, as the back promises them.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
-use super::writes::Writes;
+use super::writes::{Landing, SemaphoreWrite, Writes};
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
-use crate::native_qmd::{Descriptor, Host, NativeQmdScheduler};
+use crate::native_qmd::{Descriptor, Host, NativeQmdScheduler, reduce_semaphore};
+use crate::nx2::Semaphores;
 use crate::renderer::View;
 
 /// `MaxUploadBytes`.
@@ -23,6 +22,8 @@ const LARGEST_UPLOAD: u64 = 2048;
 /// How many inline QMDs and uploads are kept.
 const INLINE: usize = 256;
 const UPLOADS: usize = 128;
+/// Maximum queued waiting signals before falling back to next takeover.
+const MAX_WAITING: usize = 4096;
 /// Uploads that are put together for one read, at most.
 const CHAIN: usize = 8;
 const QMD_BYTES: usize = 256;
@@ -34,6 +35,7 @@ struct Inline {
     device: DAddr,
     position: u64,
     qmd: Descriptor,
+    overwritten: bool,
 }
 
 /// `KeptUpload`: data in a list, which the back writes to memory.
@@ -44,6 +46,29 @@ struct Upload {
     position: u64,
     /// The last write to its places before it.
     before: u64,
+}
+
+/// A QMD release recorded during a front attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Release {
+    pub address: GPUVAddr,
+    pub payload: u32,
+    pub flags: u32,
+}
+
+impl Release {
+    pub const fn size(self) -> u64 {
+        if self.flags >> 30 == 0 { 16 } else { 4 }
+    }
+}
+
+/// A signal queued to be valued late once `retry_after` has been executed by the back.
+struct WaitingSignal {
+    position: u64,
+    space: u32,
+    address: GPUVAddr,
+    argument: u32,
+    inline_qmd: Option<Descriptor>,
 }
 
 /// What the front needs for reading memory as the back will.
@@ -67,13 +92,46 @@ impl Eye<'_> {
     }
 }
 
-/// What a signal does.
+/// What a valued signal does.
 #[derive(Default)]
 pub(super) struct Signalled {
-    /// Where launches release, and how many bytes.
-    pub releases: Vec<(GPUVAddr, u64)>,
+    /// Releases triggered by launches in this signal (with payload & flags for `NoteRelease`).
+    pub releases: Vec<Release>,
     /// Where launches write. `None` when that is not known.
     pub places: Option<Vec<(DAddr, u64)>>,
+}
+
+/// Outcome of `Launches::signal`.
+pub(super) enum SignalResult {
+    /// Valued immediately; caller notes releases and places.
+    Valued(Signalled),
+    /// Delayed into the `waiting` queue (table preserved!); caller calls `note_unnoted_releases`
+    /// and treats writer as unplaced.
+    Waiting,
+    /// Table lost; caller calls `note_unnoted_releases` and treats writer as unplaced.
+    Lost,
+}
+
+/// `QmdBase`: how accurately the front knows the word a QMD reduction or maximum combines with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseKind {
+    ExactNote,
+    ExactMemory,
+    LowerBound,
+    Diverted,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct Base {
+    value: u32,
+    kind: BaseKind,
+}
+
+impl Base {
+    const fn exact(self) -> bool {
+        matches!(self.kind, BaseKind::ExactNote | BaseKind::ExactMemory)
+    }
 }
 
 /// `FrontQmdView`: one for all channels, as they share the back's table.
@@ -84,21 +142,45 @@ pub(super) struct Launches {
     is_known: bool,
     inline: VecDeque<Inline>,
     uploads: VecDeque<Upload>,
+    waiting: VecDeque<WaitingSignal>,
+    retry_after: u64,
+    late_reads: HashSet<u64>,
+    /// Late releases collected during `catch_up` for the caller to place into `Writes`.
+    late_writes: Vec<(GPUVAddr, u64, u64)>,
 }
 
 impl Launches {
+    #[cfg(test)]
     pub const fn is_known(&self) -> bool {
         self.is_known
     }
 
+    pub fn is_current(&self) -> bool {
+        self.is_known && self.waiting.is_empty()
+    }
+
     /// `TakeOver`: the back did everything that was sent, and this is its table.
     pub fn take_over(&mut self, table: NativeQmdScheduler) {
-        (self.table, self.is_known) = (table, true);
+        self.table = table;
+        self.is_known = true;
+        self.clear_waiting();
     }
 
     /// `Lose`.
-    pub const fn lose(&mut self) {
+    pub fn lose(&mut self) {
         self.is_known = false;
+        self.clear_waiting();
+    }
+
+    fn clear_waiting(&mut self) {
+        self.waiting.clear();
+        self.late_reads.clear();
+        self.retry_after = 0;
+    }
+
+    /// Drains any late-valued release ranges so the caller can place them into `Writes`.
+    pub fn take_late_writes(&mut self) -> Vec<(GPUVAddr, u64, u64)> {
+        std::mem::take(&mut self.late_writes)
     }
 
     /// `NoteInlineWrite`. `releases` are those of the launches that the same method starts, which come after.
@@ -108,36 +190,63 @@ impl Launches {
         device: DAddr,
         qmd: Descriptor,
         position: u64,
-        releases: &[(GPUVAddr, u64)],
+        releases: &[Release],
     ) {
-        if releases.iter().any(|&release| overlaps(memory, release, device)) {
+        if releases
+            .iter()
+            .any(|&release| overlaps(memory, (release.address, release.size()), device))
+        {
             return;
         }
         if self.inline.len() == INLINE {
             self.inline.pop_front();
         }
-        self.inline.push_back(Inline { device, position, qmd });
+        self.inline.push_back(Inline { device, position, qmd, overwritten: false });
+    }
+
+    /// Marks any inline QMD written at `position` that overlaps `[device, device + size)` as overwritten.
+    pub fn mark_inline_overwritten(&mut self, position: u64, device: DAddr, size: u64) {
+        for written in self.inline.iter_mut().rev() {
+            if written.position != position {
+                break;
+            }
+            if written.device < device + size && device < written.device + QMD_BYTES as u64 {
+                written.overwritten = true;
+            }
+        }
     }
 
     /// `ReadPatched`: reads memory as the back will find it. `false` when the front cannot tell.
-    fn read(&self, eye: &Eye<'_>, at: GPUVAddr, out: &mut [u8]) -> bool {
+    /// Returns `Ok(())` on success, `Err(Some(target))` when retryable after `target`, or
+    /// `Err(None)` on hard loss (GPU-written / unmapped / written after `position`).
+    fn read_checked(
+        &self,
+        eye: &Eye<'_>,
+        at: GPUVAddr,
+        position: u64,
+        out: &mut [u8],
+    ) -> Result<(), Option<u64>> {
         let size = out.len();
-        let Some(device) = eye.memory.runs(at, size).0.whole(size) else { return false };
+        let Some(device) = eye.memory.runs(at, size).0.whole(size) else { return Err(None) };
         if eye.view.may_be_gpu_written(device, size as u64) {
-            return false;
+            return Err(None);
         }
-        let mut last = eye.writes.memory_target(device, size as u64);
+        let target = eye.writes.memory_target(device, size as u64);
+        if target > position {
+            // Written after the signal was sent: memory may hold a newer value than the back saw.
+            return Err(None);
+        }
+        let mut last = target;
         let granule = at & !(GRANULE - 1);
         let (mut chain, mut base) = (Vec::new(), None);
         while last > eye.ran {
             if at + size as u64 > granule + GRANULE || chain.len() == CHAIN {
-                return false;
+                return Err(Some(target));
             }
             let place = device & !(GRANULE - 1);
-            // Both are in the order of their positions, and no position comes twice.
             let write = self.inline.binary_search_by_key(&last, |write| write.position);
             let write = write.ok().map(|i| &self.inline[i]);
-            if let Some(write) = write.filter(|write| write.device == place) {
+            if let Some(write) = write.filter(|write| write.device == place && !write.overwritten) {
                 base = Some(&write.qmd);
                 break;
             }
@@ -148,7 +257,7 @@ impl Launches {
             };
             let upload = self.uploads.binary_search_by_key(&last, |upload| upload.position);
             let upload = upload.ok().map(|i| &self.uploads[i]).filter(is_there);
-            let Some(upload) = upload else { return false };
+            let Some(upload) = upload else { return Err(Some(target)) };
             chain.push(upload);
             last = upload.before;
         }
@@ -158,7 +267,7 @@ impl Launches {
                 let bytes: Vec<u8> = qmd.iter().flat_map(|word| word.to_le_bytes()).collect();
                 out.copy_from_slice(&bytes[from..from + size]);
             }
-            None if !eye.memory.read_block_unsafe(at, out) => return false,
+            None if !eye.memory.read_block_unsafe(at, out) => return Err(None),
             None => {}
         }
         for upload in chain.into_iter().rev() {
@@ -169,31 +278,288 @@ impl Launches {
                 out[(first - at) as usize..(end - at) as usize].copy_from_slice(bytes);
             }
         }
-        true
+        Ok(())
     }
 
-    /// `Signal`: what the back will do for an action on the QMD at `address`. `inline` is the QMD that it writes there right
-    /// before. `None` when the front does not know it.
-    pub fn signal(
+    fn read(&self, eye: &Eye<'_>, at: GPUVAddr, out: &mut [u8]) -> bool {
+        self.read_checked(eye, at, u64::MAX, out).is_ok()
+    }
+
+    /// Retries any waiting signals in order once the back has reached `retry_after`.
+    fn catch_up(&mut self, eye: &Eye<'_>) {
+        while let Some(first) = self.waiting.front() {
+            if first.space != eye.space || eye.ran < self.retry_after {
+                return;
+            }
+            let pos = first.position;
+            let addr = first.address;
+            let arg = first.argument;
+            let inline = first.inline_qmd;
+            match self.attempt(eye, pos, addr, arg, inline.as_ref(), true) {
+                AttemptOutcome::Valued { done, reads } => {
+                    for read_addr in reads {
+                        if let Some(dev) = eye.memory.gpu_to_cpu_address(read_addr) {
+                            self.late_reads.insert(dev >> 8);
+                        }
+                    }
+                    for rel in done.releases {
+                        self.late_writes.push((rel.address, rel.size(), pos));
+                    }
+                    self.waiting.pop_front();
+                    self.retry_after = 0;
+                }
+                AttemptOutcome::RetryAfter(target) => {
+                    self.retry_after = target;
+                    return;
+                }
+                AttemptOutcome::Lost => {
+                    self.lose();
+                    return;
+                }
+            }
+        }
+        self.late_reads.clear();
+    }
+
+    fn enqueue_wait(
         &mut self,
-        eye: &Eye<'_>,
+        position: u64,
+        space: u32,
         address: GPUVAddr,
         argument: u32,
         inline: Option<&Descriptor>,
-    ) -> Option<Signalled> {
+    ) -> SignalResult {
+        if self.waiting.len() >= MAX_WAITING {
+            self.lose();
+            return SignalResult::Lost;
+        }
+        self.waiting.push_back(WaitingSignal {
+            position,
+            space,
+            address,
+            argument,
+            inline_qmd: inline.copied(),
+        });
+        SignalResult::Waiting
+    }
+
+    /// `FrontQmdView::Signal`: values the signal at `position` on the front table, or queues it in
+    /// `waiting` (preserving the table via `rollback_attempt`) when an earlier write hasn't landed.
+    pub fn signal(
+        &mut self,
+        eye: &Eye<'_>,
+        position: u64,
+        address: GPUVAddr,
+        argument: u32,
+        inline: Option<&Descriptor>,
+    ) -> SignalResult {
+        if self.is_known {
+            self.catch_up(eye);
+        }
         if !self.is_known {
-            return None;
+            return SignalResult::Lost;
+        }
+        if !self.waiting.is_empty() {
+            return self.enqueue_wait(position, eye.space, address, argument, inline);
+        }
+        match self.attempt(eye, position, address, argument, inline, false) {
+            AttemptOutcome::Valued { done, .. } => SignalResult::Valued(done),
+            AttemptOutcome::RetryAfter(target) => {
+                self.retry_after = target;
+                self.enqueue_wait(position, eye.space, address, argument, inline)
+            }
+            AttemptOutcome::Lost => {
+                self.lose();
+                SignalResult::Lost
+            }
+        }
+    }
+
+    fn attempt(
+        &mut self,
+        eye: &Eye<'_>,
+        position: u64,
+        address: GPUVAddr,
+        argument: u32,
+        inline: Option<&Descriptor>,
+        late: bool,
+    ) -> AttemptOutcome {
+        let mapping_change = eye.writes.last_mapping_change();
+        if mapping_change > position {
+            return AttemptOutcome::Lost;
+        }
+        if eye.ran < mapping_change {
+            return AttemptOutcome::RetryAfter(mapping_change);
         }
         let mut table = std::mem::take(&mut self.table);
-        let done = Signalled { releases: Vec::new(), places: Some(Vec::new()) };
-        let inline = inline.map(|qmd| (address, qmd));
-        let mut attempt = Attempt { launches: self, eye, inline, done, is_lost: false };
-        // The back says what is wrong with it.
+        table.begin_attempt();
+        let done =
+            Signalled { releases: Vec::new(), places: if late { None } else { Some(Vec::new()) } };
+        let inline_pair = inline.map(|qmd| (address, qmd));
+        let mut attempt = Attempt {
+            launches: self,
+            eye,
+            position,
+            inline: inline_pair,
+            done,
+            reads: Vec::new(),
+            late,
+            failure: None,
+        };
         let _ = table.signal(address, argument, &mut attempt);
-        let Attempt { done, is_lost, .. } = attempt;
-        (self.table, self.is_known) = (table, !is_lost);
-        (!is_lost).then_some(done)
+        let Attempt { done, reads, mut failure, .. } = attempt;
+        if failure.is_none() && late {
+            // Check whether any release of this late signal writes into a QMD read by this or
+            // an earlier late signal.
+            let clashes = reads.iter().any(|&qmd_addr| {
+                eye.memory.gpu_to_cpu_address(qmd_addr).is_some_and(|dev| {
+                    done.releases.iter().any(|r| overlaps(eye.memory, (r.address, r.size()), dev))
+                })
+            }) || done.releases.iter().any(|r| {
+                eye.memory.runs(r.address, r.size() as usize).0.into_iter().any(|(dev, part)| {
+                    let end = dev + part.len() as u64 - 1;
+                    self.late_reads.contains(&(dev >> 8)) || self.late_reads.contains(&(end >> 8))
+                })
+            });
+            if clashes {
+                failure = Some(AttemptFailure::Lost);
+            }
+        }
+        let outcome = match failure {
+            None => {
+                table.commit_attempt();
+                AttemptOutcome::Valued { done, reads }
+            }
+            Some(AttemptFailure::RetryAfter(target)) => {
+                table.rollback_attempt();
+                AttemptOutcome::RetryAfter(target)
+            }
+            Some(AttemptFailure::Lost) => {
+                table.rollback_attempt();
+                AttemptOutcome::Lost
+            }
+        };
+        self.table = table;
+        outcome
     }
+}
+
+/// Context for noting QMD semaphore releases into `Writes`.
+pub(super) struct ReleaseContext<'a> {
+    pub writes: &'a mut Writes,
+    pub launches: &'a mut Launches,
+    pub semaphores: &'a Semaphores,
+    pub view: &'a dyn View,
+    pub memory: MemoryManager<'a>,
+    pub position: u64,
+    pub ran: u64,
+}
+
+/// `FrontQmdView::NoteRelease` + `WordAt`: notes a QMD launch's semaphore release with exact
+/// payload/reduction/maximum/4-word tracking into `Writes`.
+pub(super) fn note_release(ctx: &mut ReleaseContext<'_>, release: Release) {
+    let flags = release.flags;
+    let four_words = (flags >> 30) == 0;
+    let reduction = (flags & (1 << 26)) != 0;
+    let maximum = !reduction && !four_words && (flags & (1 << 19)) != 0;
+    let size = if four_words { 16 } else { 4 };
+    let device = ctx.memory.gpu_to_cpu_address(release.address);
+    let landing = Landing::Fenced;
+    let base = match device {
+        Some(dev) if reduction || maximum => word_at(ctx, release.address, dev, true),
+        _ => Base { value: 0, kind: BaseKind::Unknown },
+    };
+    ctx.memory.for_each_submapped_device_range(release.address, size as usize, |place, len| {
+        ctx.writes.note_semaphore_range(place, len as u64, ctx.position);
+    });
+    let Some(device) = device else { return };
+    ctx.launches.mark_inline_overwritten(ctx.position, device, size);
+    let position = ctx.position;
+    let ran = ctx.ran;
+    let mut note = |word: DAddr, payload: u32, known: bool, at_least: bool| {
+        ctx.writes.note_semaphore(
+            word,
+            SemaphoreWrite {
+                position,
+                payload,
+                known,
+                at_least,
+                fenced: landing == Landing::Fenced,
+            },
+            ran,
+        );
+    };
+    if reduction {
+        let op = (flags >> 20) & 7;
+        let is_signed = ((flags >> 24) & 1) != 0;
+        let keeps_bound = !is_signed && (op == 1 || op == 2);
+        if base.exact() || (keeps_bound && base.kind == BaseKind::LowerBound) {
+            note(
+                device,
+                reduce_semaphore(op, is_signed, base.value, release.payload),
+                true,
+                !base.exact(),
+            );
+        } else {
+            note(device, 0, false, false);
+        }
+    } else if four_words {
+        note(device, release.payload, true, false);
+        note(device + 4, 0, true, false);
+        ctx.writes.note_unknown_writes(device + 8, 8, position, landing, false, ran);
+    } else if maximum {
+        let bound = base.exact() || base.kind == BaseKind::LowerBound;
+        let val = if bound { base.value.max(release.payload) } else { release.payload };
+        note(device, val, true, !base.exact());
+    } else {
+        note(device, release.payload, true, false);
+    }
+}
+
+/// `FrontQmdView::WordAt`: determines the base word the back will find before combining a QMD
+/// reduction or maximum release.
+fn word_at(ctx: &ReleaseContext<'_>, address: GPUVAddr, device: DAddr, fenced: bool) -> Base {
+    if ctx
+        .memory
+        .space
+        .and_then(|s| s.syncpoints())
+        .is_some_and(|p| address >= p.0 && address < p.0 + 0x1000)
+        || ctx.semaphores.diverts(device)
+    {
+        return Base { value: 0, kind: BaseKind::Diverted };
+    }
+    let target = ctx.writes.other_target(device, 4);
+    let queued = ctx.writes.semaphore(device);
+    if let Some(q) = queued
+        && !(q.fenced && ctx.ran >= q.position)
+    {
+        if q.known && q.position >= target && (!q.fenced || fenced) {
+            return Base {
+                value: q.payload,
+                kind: if q.at_least { BaseKind::LowerBound } else { BaseKind::ExactNote },
+            };
+        }
+        return Base { value: 0, kind: BaseKind::Unknown };
+    }
+    if ctx.view.may_be_gpu_written(device, 4) || ctx.ran < target {
+        return Base { value: 0, kind: BaseKind::Unknown };
+    }
+    let exact = queued.is_none() && ctx.writes.unnoted_releases_landed(ctx.ran);
+    Base {
+        value: ctx.memory.read_u32(address),
+        kind: if exact { BaseKind::ExactMemory } else { BaseKind::LowerBound },
+    }
+}
+
+enum AttemptFailure {
+    RetryAfter(u64),
+    Lost,
+}
+
+enum AttemptOutcome {
+    Valued { done: Signalled, reads: Vec<GPUVAddr> },
+    RetryAfter(u64),
+    Lost,
 }
 
 /// `ReleasedInto`, for one release: whether it writes into the QMD at `device`.
@@ -208,35 +574,58 @@ fn overlaps(memory: MemoryManager<'_>, (at, size): (GPUVAddr, u64), device: DAdd
 struct Attempt<'a> {
     launches: &'a Launches,
     eye: &'a Eye<'a>,
+    position: u64,
     inline: Option<(GPUVAddr, &'a Descriptor)>,
     done: Signalled,
-    is_lost: bool,
+    reads: Vec<GPUVAddr>,
+    late: bool,
+    failure: Option<AttemptFailure>,
 }
 
 impl Host for Attempt<'_> {
     fn read(&mut self, address: u64) -> Option<Descriptor> {
         let memory = self.eye.memory;
-        if self.is_lost || !memory.is_fully_mapped_range(address, QMD_BYTES) {
+        if self.failure.is_some() || !memory.is_fully_mapped_range(address, QMD_BYTES) {
             return None;
         }
         let device = memory.gpu_to_cpu_address(address)?;
-        let is_released =
-            self.done.releases.iter().any(|&release| overlaps(memory, release, device));
-        let known = match self.inline {
-            _ if is_released => None,
-            Some((place, qmd)) if place == address => Some(*qmd),
+        let is_released = self
+            .done
+            .releases
+            .iter()
+            .any(|&release| overlaps(memory, (release.address, release.size()), device));
+        if is_released {
+            self.failure = Some(AttemptFailure::Lost);
+            return None;
+        }
+        let qmd = match self.inline {
+            Some((place, qmd)) if place == address => *qmd,
             _ => {
                 let mut bytes = [0; QMD_BYTES];
-                let is_read = self.launches.read(self.eye, address, &mut bytes);
-                let word = |at: usize| u32::from_le_bytes(bytes.as_chunks::<4>().0[at]);
-                is_read.then(|| std::array::from_fn(word))
+                match self.launches.read_checked(self.eye, address, self.position, &mut bytes) {
+                    Ok(()) => {
+                        let word = |at: usize| u32::from_le_bytes(bytes.as_chunks::<4>().0[at]);
+                        std::array::from_fn(word)
+                    }
+                    Err(Some(target)) => {
+                        self.failure = Some(AttemptFailure::RetryAfter(target));
+                        return None;
+                    }
+                    Err(None) => {
+                        self.failure = Some(AttemptFailure::Lost);
+                        return None;
+                    }
+                }
             }
         };
-        self.is_lost = known.is_none();
-        known
+        self.reads.push(address);
+        Some(qmd)
     }
 
     fn dispatch(&mut self, qmd: &Descriptor) -> bool {
+        if self.late {
+            return true;
+        }
         let Eye { memory, space, view, .. } = *self.eye;
         let read = |at: GPUVAddr, out: &mut [u8]| self.launches.read(self.eye, at, out);
         let places = view.launch_writes(memory, space, qmd, &read);
@@ -247,12 +636,12 @@ impl Host for Attempt<'_> {
         true
     }
 
-    fn release(&mut self, address: u64, _payload: u32, flags: u32) -> bool {
+    fn release(&mut self, address: u64, payload: u32, flags: u32) -> bool {
         let size = if flags >> 30 == 0 { 16 } else { 4 };
         if !self.eye.memory.is_fully_mapped_range(address, size) {
             return false;
         }
-        self.done.releases.push((address, size as u64));
+        self.done.releases.push(Release { address, payload, flags });
         true
     }
 }
@@ -379,11 +768,13 @@ mod tests {
                 Eye { memory, space: 0, writes: &writes, view: &Caches, ran: $ran }
             };
         }
-        let places = |done: Option<Signalled>| done.and_then(|done| done.places);
-        // The table is not known yet, and then it is.
-        assert!(launches.signal(&eye!(0), first, 3, None).is_none());
+        let places = |res: SignalResult| match res {
+            SignalResult::Valued(done) => done.places,
+            _ => None,
+        };
+        assert!(matches!(launches.signal(&eye!(0), 1, first, 3, None), SignalResult::Lost));
         launches.take_over(NativeQmdScheduler::default());
-        let done = launches.signal(&eye!(0), first, 3, None);
+        let done = launches.signal(&eye!(0), 2, first, 3, None);
         assert_eq!(places(done), Some(vec![(0x5000, 0x40)]));
 
         // Two uploads that the back did not do: the address, and half of it again.
@@ -395,25 +786,28 @@ mod tests {
             writes.note(at - AT, size, position);
             kept.sent(&mut launches, &eye!(0), words, true);
         }
-        let done = launches.signal(&eye!(0), first, 3, None);
+        let done = launches.signal(&eye!(0), 10, first, 3, None);
         assert_eq!(places(done), Some(vec![(0x6000, 0x40)]));
         // Behind both, memory has it, whatever it is.
-        let done = launches.signal(&eye!(9), first, 3, None);
+        let done = launches.signal(&eye!(9), 11, first, 3, None);
         assert_eq!(places(done), Some(vec![(0x5000, 0x40)]));
 
         // A QMD in a list, to which an upload adds. It waits for another launch.
         let second = AT + 0x1100;
-        writes.note(second - AT, 256, 10);
-        launches.note_inline(memory, second - AT, qmd(0, 1), 10, &[]);
+        writes.note(second - AT, 256, 12);
+        launches.note_inline(memory, second - AT, qmd(0, 1), 12, &[]);
         kept.begin(&eye!(0), second + 32 * 4, 4);
-        writes.note(second - AT + 32 * 4, 4, 11);
+        writes.note(second - AT + 32 * 4, 4, 13);
         kept.sent(&mut launches, &eye!(0), &[constants as u32], true);
-        assert_eq!(places(launches.signal(&eye!(0), second, 3, None)), Some(vec![]));
-        assert_eq!(places(launches.signal(&eye!(0), second, 7, None)), Some(vec![(0x6000, 0x40)]));
+        assert_eq!(places(launches.signal(&eye!(0), 14, second, 3, None)), Some(vec![]));
+        assert_eq!(
+            places(launches.signal(&eye!(0), 15, second, 7, None)),
+            Some(vec![(0x6000, 0x40)])
+        );
     }
 
     #[test]
-    fn what_the_front_cannot_know_loses_the_table() {
+    fn what_the_front_cannot_know_loses_the_table_and_unplaced_waits_retry_late() {
         let memory = Memory::new(PhysicalMemory::new(0x1_0000));
         let mut space = Space::default();
         space.map(GpuVa(AT), 0, 0x8000, 6);
@@ -424,15 +818,29 @@ mod tests {
         // The place of the constants was written by the card: only where it writes is not known.
         launches.take_over(NativeQmdScheduler::default());
         let eye = Eye { memory, space: 0, writes: &writes, view: &Caches, ran: 0 };
-        let done = launches.signal(&eye, AT + 0x1000, 3, Some(&launch));
-        assert!(done.is_some_and(|done| done.places.is_none()) && launches.is_known());
-        // The QMD itself is there.
-        assert!(launches.signal(&eye, AT + 0x3000, 3, None).is_none() && !launches.is_known());
-        // A write to anywhere is still to be done.
+        let done = launches.signal(&eye, 1, AT + 0x1000, 3, Some(&launch));
+        assert!(
+            matches!(done, SignalResult::Valued(d) if d.places.is_none()) && launches.is_known()
+        );
+        // The QMD itself is on a GPU-written page: hard loss.
+        assert!(
+            matches!(launches.signal(&eye, 2, AT + 0x3000, 3, None), SignalResult::Lost)
+                && !launches.is_known()
+        );
+
+        // A write to anywhere is still to be done: signal queues into `waiting` (table NOT lost!)
+        // and values late once `ran` catches up.
+        memory.write_block_unsafe(AT + 0x1000, &bytes(&qmd(AT + 0x2000, 0)));
+        memory.write_block_unsafe(AT + 0x2000, &0x5000_u64.to_le_bytes());
         launches.take_over(NativeQmdScheduler::default());
         writes.note_anywhere(5);
         let eye = Eye { memory, space: 0, writes: &writes, view: &Caches, ran: 4 };
-        assert!(launches.signal(&eye, AT + 0x1000, 3, None).is_none() && !launches.is_known());
+        assert!(matches!(launches.signal(&eye, 6, AT + 0x1000, 3, None), SignalResult::Waiting));
+        assert!(launches.is_known() && !launches.is_current());
+        // Once back runs past 5, next signal catches up the waiting signal cleanly!
+        let eye = Eye { memory, space: 0, writes: &writes, view: &Caches, ran: 5 };
+        assert!(matches!(launches.signal(&eye, 7, AT + 0x1000, 3, None), SignalResult::Valued(_)));
+        assert!(launches.is_current());
     }
 
     #[test]

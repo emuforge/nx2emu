@@ -76,6 +76,8 @@ pub struct State {
     write_offset: usize,
     copy_size: usize,
     inner_buffer: Vec<u8>,
+    /// Persistent scratch buffer reused across flushes so uploads do not allocate per call.
+    flush_scratch: Vec<u8>,
     is_linear: bool,
 }
 
@@ -84,6 +86,31 @@ fn swizzle_bpp_shift(regs: &Registers) -> u32 {
     [regs.dest.width, regs.line_length_in, regs.dest.x, regs.dest.address() as u32]
         .into_iter()
         .fold(4, |shift, value| shift.min(value.trailing_zeros()))
+}
+
+/// `UploadedRange` (engine_upload.cpp:31-45): exact destination range written by an upload,
+/// covering both linear and block-linear layouts.
+#[must_use]
+pub(crate) fn uploaded_range(regs: &Registers, is_linear: bool) -> (GPUVAddr, u64) {
+    let address = regs.dest.address();
+    if is_linear {
+        if regs.line_count == 0 || regs.line_length_in == 0 {
+            return (0, 0);
+        }
+        let before = u64::from(regs.dest.pitch) * u64::from(regs.line_count - 1);
+        return (address, before + u64::from(regs.line_length_in));
+    }
+    let bpp_shift = swizzle_bpp_shift(regs);
+    let size = calculate_size(
+        true,
+        1 << bpp_shift,
+        regs.dest.width >> bpp_shift,
+        regs.dest.height,
+        regs.dest.depth,
+        regs.dest.block_height(),
+        regs.dest.block_depth(),
+    ) as u64;
+    (address, size)
 }
 
 impl State {
@@ -145,14 +172,20 @@ impl Context<'_> {
         state.flushed_offset = write_offset;
         if state.is_linear && regs.line_count == 1 {
             if write_offset > flushed_offset {
-                let data = state.inner_buffer[flushed_offset..write_offset].to_vec();
+                let mut scratch = std::mem::take(&mut state.flush_scratch);
+                scratch.clear();
+                scratch.extend_from_slice(&state.inner_buffer[flushed_offset..write_offset]);
                 let address = regs.dest.address() + flushed_offset as u64;
-                self.accelerate_inline_to_memory(class, address, &data);
+                self.accelerate_inline_to_memory(class, address, &scratch);
+                self.upload(class).0.flush_scratch = scratch;
             }
             return;
         }
-        let read_buffer = state.inner_buffer[..write_offset].to_vec();
-        self.upload_process_bytes(class, &read_buffer);
+        let mut scratch = std::mem::take(&mut state.flush_scratch);
+        scratch.clear();
+        scratch.extend_from_slice(&state.inner_buffer[..write_offset]);
+        self.upload_process_bytes(class, &scratch);
+        self.upload(class).0.flush_scratch = scratch;
     }
 
     /// `State::ProcessData` of several words.
@@ -162,7 +195,8 @@ impl Context<'_> {
     /// writes from it cover only [0, `write_offset`): a later call that writes from it (a switch of mode
     /// between calls, or a final single word) never writes bytes that were not received.
     pub(crate) fn upload_process_data_words(&mut self, class: Class, data: &[u32]) {
-        let read_buffer: Vec<u8> = data.iter().flat_map(|word| word.to_le_bytes()).collect();
+        const { assert!(cfg!(target_endian = "little"), "the console's order of bytes") };
+        let read_buffer: &[u8] = bytemuck::cast_slice(data);
         let (state, regs) = self.upload(class);
         let (flushed_offset, write_offset) = (state.flushed_offset, state.write_offset);
         let copy_size = state.copy_size;
@@ -170,13 +204,22 @@ impl Context<'_> {
         if state.is_linear && regs.line_count == 1 {
             // Words that earlier single-word calls left in inner_buffer go first, so a bulk call never
             // moves flushed_offset past bytes that were not written.
-            let pending = state.inner_buffer[flushed_offset..write_offset].to_vec();
+            let has_pending = write_offset > flushed_offset;
+            let mut pending = if has_pending {
+                let mut scratch = std::mem::take(&mut state.flush_scratch);
+                scratch.clear();
+                scratch.extend_from_slice(&state.inner_buffer[flushed_offset..write_offset]);
+                Some(scratch)
+            } else {
+                None
+            };
             state.inner_buffer[write_offset..][..count].copy_from_slice(&read_buffer[..count]);
             state.write_offset += count;
             state.flushed_offset = state.write_offset;
             let address = regs.dest.address();
-            if !pending.is_empty() {
-                self.accelerate_inline_to_memory(class, address + flushed_offset as u64, &pending);
+            if let Some(scratch) = pending.take() {
+                self.accelerate_inline_to_memory(class, address + flushed_offset as u64, &scratch);
+                self.upload(class).0.flush_scratch = scratch;
             }
             if count != 0 {
                 let address = address + write_offset as u64;
@@ -199,8 +242,11 @@ impl Context<'_> {
         // and this call brings nothing more it can use.
         if state.write_offset == copy_size && flushed_offset != copy_size {
             state.flushed_offset = copy_size;
-            let read_buffer = state.inner_buffer.clone();
-            self.upload_process_bytes(class, &read_buffer);
+            let mut scratch = std::mem::take(&mut state.flush_scratch);
+            scratch.clear();
+            scratch.extend_from_slice(&state.inner_buffer[..copy_size]);
+            self.upload_process_bytes(class, &scratch);
+            self.upload(class).0.flush_scratch = scratch;
         }
     }
 

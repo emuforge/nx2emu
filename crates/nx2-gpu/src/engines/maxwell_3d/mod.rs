@@ -15,7 +15,7 @@
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 mod bound_constants;
-mod fast_draw;
+pub(crate) mod fast_draw;
 pub mod regs;
 
 pub use super::draw_manager;
@@ -36,6 +36,7 @@ use crate::engines::engine_upload;
 use crate::gpu::{Context, MACRO_REGISTERS_START};
 use crate::memory_manager::Order;
 use crate::nx2_fast_draw::{self, DeviceSpans, Reason};
+use crate::nx2_render_view;
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
 use crate::renderer::Dirty;
 
@@ -131,6 +132,8 @@ pub struct Maxwell3D {
     pub(crate) macro_params: Vec<u32>,
     /// What changed, in the groups of a renderer that is not written after Lichii's.
     pub(crate) groups: Dirty,
+    /// `render_view_writes`: back-side delta tracker for GPURender's view of this engine.
+    pub render_view_writes: Option<Box<nx2_render_view::Writes>>,
 }
 
 impl Default for Maxwell3D {
@@ -155,11 +158,39 @@ impl Default for Maxwell3D {
             executing_macro: 0,
             macro_params: Vec::new(),
             groups: Dirty::ALL,
+            render_view_writes: None,
         }
     }
 }
 
 impl Maxwell3D {
+    /// Lazily initializes and returns the GPURender delta tracker for this 3D engine.
+    pub fn render_view_writes_mut(&mut self) -> &mut nx2_render_view::Writes {
+        self.render_view_writes.get_or_insert_with(|| Box::new(nx2_render_view::Writes::new()))
+    }
+
+    /// Checks whether a constant buffer bind matches the current state without mutating it.
+    #[must_use]
+    pub(crate) fn is_same_bind(
+        &self,
+        stage: usize,
+        slot: usize,
+        buffer: ConstBufferInfo,
+        map_serial: u64,
+    ) -> bool {
+        let old = self.state.shader_stages[stage].const_buffers[slot];
+        let token = self.bind_tokens[stage][slot];
+        let is_same = old.enabled == buffer.enabled && (!buffer.enabled || old == buffer);
+        is_same && token == map_serial
+    }
+
+    /// Invalidates cached bind-group tokens for `stage` (when a back-executed macro wrote its bind group).
+    pub(crate) fn invalidate_bind_stage(&mut self, stage: usize) {
+        if let Some(tokens) = self.bind_tokens.get_mut(stage) {
+            tokens.fill(u64::MAX);
+        }
+    }
+
     /// Keeps a bind. `false` when it was the same with the same mappings.
     pub(crate) fn is_new_bind(
         &mut self,
@@ -363,6 +394,86 @@ impl Context<'_> {
         for table in tables.iter() {
             flags[usize::from(table[method])] = true;
         }
+        if let Some(writes) = &mut maxwell_3d.render_view_writes {
+            writes.note(method as u32);
+        }
+    }
+
+    /// Coalesced back-side state register block write (`Maxwell3D::StoreStateRegisters`).
+    /// Each packed word holds `(method as u64) | ((value as u64) << 32)`.
+    pub(crate) fn maxwell_3d_store_state_registers(
+        &mut self,
+        writes: &[u64],
+        dirty_bits: [u64; 4],
+        has_fast_draw_break: bool,
+        first_break_method: u32,
+        groups: Dirty,
+    ) {
+        if self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw() {
+            self.draw_deferred(true);
+        }
+        if has_fast_draw_break && nx2_fast_draw::enabled() {
+            nx2_fast_draw::break_(Reason::Register, first_break_method);
+        }
+        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        maxwell_3d.groups = maxwell_3d.groups | groups;
+        let regs = maxwell_3d.regs.reg_array_mut();
+        let shadow = maxwell_3d.shadow_state.reg_array_mut();
+        let track_shadow = matches!(
+            ShadowRamControl(shadow[reg_index::SHADOW_RAM_CONTROL]),
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
+        );
+        for &entry in writes {
+            let method = (entry as u32) as usize;
+            let value = (entry >> 32) as u32;
+            regs[method] = value;
+            if track_shadow {
+                shadow[method] = value;
+            }
+        }
+        let flags = &mut maxwell_3d.dirty.flags;
+        for (word_idx, mut bits) in dirty_bits.into_iter().enumerate() {
+            let base = word_idx * 64;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                flags[base + bit] = true;
+            }
+        }
+        if let Some(rv) = &mut maxwell_3d.render_view_writes {
+            rv.note_batch(writes);
+        }
+    }
+
+    /// Coalesced back-side constant buffer block write (`WriteConstBufferBlock`).
+    pub(crate) fn maxwell_3d_write_cb_block(
+        &mut self,
+        base_offset: u32,
+        words: &[u32],
+        draw_pending: bool,
+    ) {
+        if draw_pending && self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw() {
+            self.draw_deferred(true);
+        }
+        self.channel.engines.maxwell_3d.regs.const_buffer.offset = base_offset;
+        self.process_cb_multi_data(words);
+    }
+
+    /// Coalesced back-side constant buffer bind (`BindConstBufferFast`).
+    pub(crate) fn maxwell_3d_bind_cb_fast(
+        &mut self,
+        stage: usize,
+        raw_config: u32,
+        draw_pending: bool,
+    ) {
+        if draw_pending && self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw() {
+            self.draw_deferred(true);
+        }
+        let method = 0x904 + stage * 8;
+        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        let argument = maxwell_3d.process_shadow_ram(method, raw_config);
+        self.maxwell_3d_process_dirty_registers(method, argument);
+        self.process_cb_bind(stage);
     }
 
     /// `Maxwell3D::CallMethod`.
@@ -687,6 +798,9 @@ impl Context<'_> {
         }
         if old != buffer {
             nx2_fast_draw::note_bind(stage_index, slot as u32);
+        }
+        if let Some(writes) = &mut maxwell_3d.render_view_writes {
+            writes.note_bind(stage_index, slot as u32);
         }
         if old.enabled != buffer.enabled || buffer.enabled && old != buffer {
             maxwell_3d.groups = maxwell_3d.groups | Dirty::CONSTANTS;

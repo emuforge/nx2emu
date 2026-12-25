@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::Notes;
 use super::ring::{Back, Batch, Entry, Next};
 use crate::classes::Class;
+use crate::engines::maxwell_3d::PrimitiveTopology;
 use crate::gpu::{Context, Gpu};
 use crate::gpu_written_lists::ListWords;
 use crate::memory_manager::{DAddr, GPUVAddr};
@@ -94,9 +95,7 @@ impl BackState {
                     let time = start.elapsed();
                     if time > Duration::from_micros(2) {
                         let what = match (ring.front_sleeps(), has_waits) {
-                            (true, true) => {
-                                "both sleep, and the card has work somebody waits for"
-                            }
+                            (true, true) => "both sleep, and the card has work somebody waits for",
                             (true, false) => "both sleep",
                             (false, true) => {
                                 "the front works, and the card has work somebody waits for"
@@ -152,10 +151,20 @@ impl BackState {
     fn take(&mut self, batch: &mut Batch<Self>) {
         let is_ending = self.ending.load(Ordering::Relaxed);
         let mut words = &batch.words[..];
+        let state_writes = &batch.state_writes[..];
+        let cb_words = &batch.cb_words[..];
         let mut entries = batch.entries.drain(..);
         while let Some(entry) = entries.next() {
             match entry {
                 Entry::Call(f) => f(self),
+                Entry::FastDrawBreak => nx2_fast_draw::break_unsplit(Reason::Call),
+                Entry::FastDrawSync => nx2_fast_draw::note_sync(),
+                Entry::NoteOwedListWord { device, value } => {
+                    self.gpu.shared.renderer.nx2_note_owed_list_word(device, value);
+                }
+                Entry::ReleaseListSlot(slot) => {
+                    self.gpu.shared.renderer.nx2_release_list_slot(slot);
+                }
                 Entry::Channel(id) => {
                     self.current = id;
                     self.context(|context| context.bind_channel());
@@ -168,14 +177,20 @@ impl BackState {
                         continue;
                     };
                     let mut context = Context { shared: &mut self.gpu.shared, channel };
-                    context.do_entry(&first, &mut words, is_ending);
-                    while entries
-                        .as_slice()
-                        .first()
-                        .is_some_and(|e| !matches!(e, Entry::Call(_) | Entry::Channel(_)))
-                    {
+                    context.do_entry(&first, &mut words, state_writes, cb_words, is_ending);
+                    while entries.as_slice().first().is_some_and(|e| {
+                        !matches!(
+                            e,
+                            Entry::Call(_)
+                                | Entry::Channel(_)
+                                | Entry::FastDrawBreak
+                                | Entry::FastDrawSync
+                                | Entry::NoteOwedListWord { .. }
+                                | Entry::ReleaseListSlot(_)
+                        )
+                    }) {
                         if let Some(next) = entries.next() {
-                            context.do_entry(&next, &mut words, is_ending);
+                            context.do_entry(&next, &mut words, state_writes, cb_words, is_ending);
                         }
                     }
                 }
@@ -269,7 +284,14 @@ impl BackState {
 }
 
 impl Context<'_> {
-    fn do_entry(&mut self, entry: &Entry<BackState>, words: &mut &[u32], is_ending: bool) {
+    fn do_entry(
+        &mut self,
+        entry: &Entry<BackState>,
+        words: &mut &[u32],
+        state_writes: &[u64],
+        cb_words: &[u32],
+        is_ending: bool,
+    ) {
         match *entry {
             Entry::Multi { class, method, count, pending } => {
                 let (these, rest) = words.split_at(count as usize);
@@ -282,8 +304,43 @@ impl Context<'_> {
             Entry::Method { class, method, argument, is_last_call } => {
                 self.do_method(class, method.into(), argument, is_last_call);
             }
+            Entry::StateBlock {
+                start,
+                count,
+                dirty_bits,
+                has_fast_draw_break,
+                first_break_method,
+                groups,
+            } => {
+                let slice = &state_writes[start as usize..start as usize + count as usize];
+                self.maxwell_3d_store_state_registers(
+                    slice,
+                    dirty_bits,
+                    has_fast_draw_break,
+                    first_break_method,
+                    groups,
+                );
+            }
+            Entry::CbData { base_offset, start, count, draw_pending } => {
+                let slice = &cb_words[start as usize..start as usize + count as usize];
+                self.maxwell_3d_write_cb_block(base_offset, slice, draw_pending);
+            }
+            Entry::CbBind { stage, raw_config, draw_pending } => {
+                self.maxwell_3d_bind_cb_fast(usize::from(stage), raw_config, draw_pending);
+            }
+            Entry::AddInstances { count, topology } => {
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                maxwell_3d.regs.draw.begin =
+                    (maxwell_3d.regs.draw.begin & !0xffff) | (topology & 0xffff) | (1 << 26);
+                maxwell_3d.draw_manager.add_deferred_instances(PrimitiveTopology(topology), count);
+            }
             Entry::EndOfMacro => self.draw_deferred(false),
-            Entry::Call(_) | Entry::Channel(_) => {}
+            Entry::Call(_)
+            | Entry::Channel(_)
+            | Entry::FastDrawBreak
+            | Entry::FastDrawSync
+            | Entry::NoteOwedListWord { .. }
+            | Entry::ReleaseListSlot(_) => {}
         }
     }
 

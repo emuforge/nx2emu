@@ -864,7 +864,10 @@ impl Context<'_> {
     /// `SignalSyncPoint`: the syncpoint goes up once the work before is done.
     pub(crate) fn signal_sync_point(&mut self, id: u32) {
         if let Some(split) = &mut self.shared.split {
-            return split.defer(move |context| context.signal_sync_point(id));
+            split.defer(move |context| context.signal_sync_point(id));
+            let pos = split.ring.position();
+            split.writes.note_syncpoint_increment(id, pos);
+            return;
         }
         self.shared.counts.increments += 1;
         if id >= SYNCPOINTS {
@@ -935,7 +938,7 @@ impl Context<'_> {
         if method == REPORT_SEMAPHORE_EXECUTE && matches!(class, Class::Threed | Class::Compute) {
             self.shared.missing("semaphores that the methods 0x56 to 0x5a release");
         }
-        if class.names().get(method as u16).is_none() {
+        if !class.is_known(method) {
             self.shared.unknown(format!("{class:?} method {method:#05x} without a name"));
         }
     }

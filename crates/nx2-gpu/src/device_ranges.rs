@@ -138,6 +138,12 @@ pub struct DeviceRanges {
     end: AtomicU64,
     parts: Box<[OnceLock<Part>]>,
     allocator: Mutex<Allocator>,
+    /// Physical memory handle attached once so `map()` can replay `kept_pages` automatically.
+    physical: OnceLock<PhysicalMemory>,
+    /// Taken before `device_pages`. Pages retained by `keep_writes`, by page index; `None` reads zero.
+    kept_pages: Mutex<HashMap<usize, Option<Box<[u8; PAGE_SIZE as usize]>>>>,
+    /// Fast atomic count of entries in `kept_pages` so the mapped fast path takes no lock.
+    kept_count: AtomicUsize,
     /// `compressed_device_addr`: the device pages of a page of memory. Its lock is `mapping_guard`.
     device_pages: Mutex<HashMap<u32, Vec<u32>>>,
     /// How many pages of memory are in `device_pages`.
@@ -172,10 +178,19 @@ impl DeviceRanges {
             end: AtomicU64::new(first),
             parts: (0..pages.div_ceil(PART as u64)).map(|_| OnceLock::new()).collect(),
             allocator: Mutex::new(Allocator::new(first)),
+            physical: OnceLock::new(),
+            kept_pages: Mutex::default(),
+            kept_count: AtomicUsize::new(0),
             device_pages: Mutex::default(),
             backed: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the console's [`PhysicalMemory`] so [`Self::map`] replays writes retained by
+    /// [`Self::keep_writes`] into newly backed pages automatically.
+    pub fn attach_physical(&self, physical: PhysicalMemory) {
+        let _ = self.physical.set(physical);
     }
 
     /// `Allocate`: a range without memory, or `None` when the device's address space is full.
@@ -229,21 +244,144 @@ impl DeviceRanges {
         }
     }
 
-    fn change(&self, address: u64, size: u64, entry: impl Fn(u32) -> u32) {
-        let pages = size.div_ceil(PAGE_SIZE) as u32;
-        let first = self.page_index(address);
-        let mut device_pages = lock(&self.device_pages);
-        for n in 0..pages {
-            self.set(&mut device_pages, first + n as usize, entry(n));
+    /// `KeepWrites`: retain GPU writes to unbacked pages in `[address, address + size)` until
+    /// [`Self::map`] backs them with physical memory.
+    pub fn keep_writes(&self, address: u64, size: u64) {
+        if size == 0 || address >= DEVICE_SPACE {
+            return;
         }
-        self.backed.store(device_pages.len(), Ordering::Release);
-        self.generation.fetch_add(1, Ordering::Release);
+        let start = address.max(self.first);
+        let end = address.saturating_add(size).min(DEVICE_SPACE);
+        if start >= end {
+            return;
+        }
+        let first = self.page_index(start);
+        let last = self.page_index(end - 1);
+        let mut kept = lock(&self.kept_pages);
+        for page in first..=last {
+            if self.entry(page) == 0 {
+                kept.entry(page).or_insert(None);
+            }
+        }
+        self.kept_count.store(kept.len(), Ordering::Release);
+    }
+
+    /// `ReadKept`: reads bytes from pages retained by [`Self::keep_writes`] (or physical memory if
+    /// mapped concurrently). Returns `true` if any page in the range was handled.
+    pub fn read_kept(&self, physical: &PhysicalMemory, mut address: u64, dest: &mut [u8]) -> bool {
+        if self.kept_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let kept = lock(&self.kept_pages);
+        let mut handled = false;
+        let mut done = 0;
+        while done < dest.len() {
+            let offset = (address % PAGE_SIZE) as usize;
+            let amount = ((PAGE_SIZE as usize) - offset).min(dest.len() - done);
+            let dst = &mut dest[done..done + amount];
+            if address < self.memory {
+                handled = true;
+                physical.copy_out(PAddr(address), dst);
+            } else if address >= self.first && address < DEVICE_SPACE {
+                let page = self.page_index(address);
+                if let Some(phys_page) = self.entry(page).checked_sub(1) {
+                    handled = true;
+                    physical.copy_out(PAddr(u64::from(phys_page) * PAGE_SIZE + offset as u64), dst);
+                } else if let Some(slot) = kept.get(&page) {
+                    handled = true;
+                    match slot {
+                        Some(bytes) => dst.copy_from_slice(&bytes[offset..offset + amount]),
+                        None => dst.fill(0),
+                    }
+                } else {
+                    dst.fill(0);
+                }
+            } else {
+                dst.fill(0);
+            }
+            address += amount as u64;
+            done += amount;
+        }
+        handled
+    }
+
+    /// `WriteKept`: writes bytes into pages retained by [`Self::keep_writes`] (or physical memory
+    /// if mapped concurrently). Returns `true` if any page in the range was handled.
+    pub fn write_kept(&self, physical: &PhysicalMemory, mut address: u64, src: &[u8]) -> bool {
+        if self.kept_count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let mut kept = lock(&self.kept_pages);
+        let mut handled = false;
+        let mut done = 0;
+        while done < src.len() {
+            let offset = (address % PAGE_SIZE) as usize;
+            let amount = ((PAGE_SIZE as usize) - offset).min(src.len() - done);
+            let slice = &src[done..done + amount];
+            if address < self.memory {
+                handled = true;
+                physical.copy_in(PAddr(address), slice);
+            } else if address >= self.first && address < DEVICE_SPACE {
+                let page = self.page_index(address);
+                if let Some(phys_page) = self.entry(page).checked_sub(1) {
+                    handled = true;
+                    physical
+                        .copy_in(PAddr(u64::from(phys_page) * PAGE_SIZE + offset as u64), slice);
+                } else if let Some(slot) = kept.get_mut(&page) {
+                    handled = true;
+                    let buf = slot.get_or_insert_with(|| Box::new([0_u8; PAGE_SIZE as usize]));
+                    buf[offset..offset + amount].copy_from_slice(slice);
+                }
+            }
+            address += amount as u64;
+            done += amount;
+        }
+        handled
     }
 
     /// `Map`: puts memory behind a part of a range, from now on and for every thread. Whole pages.
+    /// Any writes retained by [`Self::keep_writes`] are replayed into physical memory before the
+    /// mapping becomes visible.
     pub fn map(&self, address: u64, memory: PAddr, size: u64) {
-        let first = (memory.0 / PAGE_SIZE) as u32;
-        self.change(address, size, |n| first + n + 1);
+        self.map_inner(self.physical.get(), address, memory, size);
+    }
+
+    /// Like [`Self::map`], using an explicit [`PhysicalMemory`] for kept-write replay.
+    pub fn map_with_physical(
+        &self,
+        physical: &PhysicalMemory,
+        address: u64,
+        memory: PAddr,
+        size: u64,
+    ) {
+        self.map_inner(Some(physical), address, memory, size);
+    }
+
+    fn map_inner(&self, physical: Option<&PhysicalMemory>, address: u64, memory: PAddr, size: u64) {
+        let pages = size.div_ceil(PAGE_SIZE) as u32;
+        let first = self.page_index(address);
+        let first_phys = (memory.0 / PAGE_SIZE) as u32;
+        // Lock order: kept_pages before device_pages (same as kept_mutex before mapping_guard).
+        let mut kept = lock(&self.kept_pages);
+        let mut device_pages = lock(&self.device_pages);
+        let mut erased = false;
+        for n in 0..pages {
+            let page = first + n as usize;
+            if let Some(slot) = kept.remove(&page) {
+                erased = true;
+                if let (Some(bytes), Some(physical)) = (slot, physical) {
+                    let target = PAddr(u64::from(first_phys + n) * PAGE_SIZE);
+                    physical.copy_in(target, &*bytes);
+                    std::sync::atomic::fence(Ordering::Release);
+                }
+            }
+            self.set(&mut device_pages, page, first_phys + n + 1);
+        }
+        if erased {
+            self.kept_count.store(kept.len(), Ordering::Release);
+        }
+        self.backed.store(device_pages.len(), Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// `AllocateFixed` and `Map`, for a device address of a recording. Gives the address that it has here.
@@ -257,7 +395,21 @@ impl DeviceRanges {
 
     /// `Unmap`, without what C++ first tells the rasterizer: that is for the caller.
     pub fn unmap(&self, address: u64, size: u64) {
-        self.change(address, size, |_| 0);
+        let pages = size.div_ceil(PAGE_SIZE) as u32;
+        let first = self.page_index(address);
+        let mut kept = lock(&self.kept_pages);
+        let mut device_pages = lock(&self.device_pages);
+        if !kept.is_empty() {
+            for n in 0..pages {
+                kept.remove(&(first + n as usize));
+            }
+            self.kept_count.store(kept.len(), Ordering::Release);
+        }
+        for n in 0..pages {
+            self.set(&mut device_pages, first + n as usize, 0);
+        }
+        self.backed.store(device_pages.len(), Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// `TranslationGeneration`: changes whenever [`DeviceRanges::map`] or [`DeviceRanges::unmap`] ran.
@@ -320,7 +472,7 @@ impl DeviceRanges {
         Some(PAddr(u64::from(page) * PAGE_SIZE + address % PAGE_SIZE))
     }
 
-    /// Whether no page of the range has memory.
+    /// Whether no page of the range has memory or retained unbacked writes.
     #[must_use]
     pub fn is_unbacked(&self, address: u64, size: u64) -> bool {
         let mut done = 0;
@@ -330,6 +482,20 @@ impl DeviceRanges {
                 return false;
             }
             done += bytes;
+        }
+        if self.kept_count.load(Ordering::Acquire) == 0 || size == 0 || address >= DEVICE_SPACE {
+            return true;
+        }
+        let start = address.max(self.first);
+        let end = address.saturating_add(size).min(DEVICE_SPACE);
+        if start >= end {
+            return true;
+        }
+        let kept = lock(&self.kept_pages);
+        for page in self.page_index(start)..=self.page_index(end - 1) {
+            if kept.get(&page).is_some_and(Option::is_some) {
+                return false;
+            }
         }
         true
     }
@@ -388,8 +554,11 @@ impl DeviceMemory {
             match place {
                 Some(place) => self.physical.copy_out(place, part),
                 None => {
-                    part.fill(0);
-                    unmapped = unmapped.or(Some(address + done as u64));
+                    let at = address + done as u64;
+                    if !self.ranges.read_kept(&self.physical, at, part) {
+                        part.fill(0);
+                        unmapped = unmapped.or(Some(at));
+                    }
                 }
             }
             done += bytes as usize;
@@ -432,8 +601,11 @@ impl DeviceRanges {
             match place {
                 Some(place) => physical.copy_in(place, &src[done..done + bytes as usize]),
                 None => {
-                    static REPORTED: AtomicU32 = AtomicU32::new(0);
-                    report(&REPORTED, "WriteBlock", address + done as u64, address, src.len());
+                    let at = address + done as u64;
+                    if !self.write_kept(physical, at, &src[done..done + bytes as usize]) {
+                        static REPORTED: AtomicU32 = AtomicU32::new(0);
+                        report(&REPORTED, "WriteBlock", at, address, src.len());
+                    }
                 }
             }
             done += bytes as usize;
@@ -527,5 +699,33 @@ mod tests {
         assert_eq!(ranges.allocate(0x80_0000), Some(second + 0x200_0000));
         assert_eq!(ranges.allocate(0x100_0000), Some(first));
         assert_eq!(ranges.allocate(DEVICE_SPACE), None);
+    }
+
+    #[test]
+    fn unbacked_writes_are_retained_and_replayed_on_map() {
+        let physical = PhysicalMemory::new(MEMORY);
+        let ranges = Arc::new(DeviceRanges::new(MEMORY));
+        ranges.attach_physical(physical.clone());
+        let memory = DeviceMemory { physical: physical.clone(), ranges: ranges.clone() };
+        let at = ranges.allocate(0x2_0000).expect("room");
+
+        ranges.keep_writes(at, 0x2000);
+        assert!(ranges.is_unbacked(at, 0x2000));
+        memory.write_block_unsafe(at + 0x100, &[0xde, 0xad, 0xbe, 0xef]);
+        assert!(!ranges.is_unbacked(at, 0x1000));
+        assert!(ranges.is_unbacked(at + 0x1000, 0x1000));
+
+        let mut out = [0_u8; 8];
+        memory.read_block_unsafe(at + 0x100, &mut out);
+        assert_eq!(out, [0xde, 0xad, 0xbe, 0xef, 0, 0, 0, 0]);
+
+        // Mapping physical backing replays the kept page before exposing the mapping.
+        ranges.map(at, PAddr(0x5000), 0x1000);
+        assert_eq!(physical.read::<u32>(PAddr(0x5100)), 0xefbe_adde);
+        assert_eq!(ranges.kept_count.load(Ordering::Acquire), 1);
+
+        // Unmapping clears remaining kept pages in the unmapped span.
+        ranges.unmap(at, 0x2000);
+        assert_eq!(ranges.kept_count.load(Ordering::Acquire), 0);
     }
 }

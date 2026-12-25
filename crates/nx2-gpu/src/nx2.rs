@@ -113,7 +113,7 @@ impl Semaphores {
         *lock(&self.shadow) = MirrorShadow::default();
     }
 
-    fn in_semaphore_first_page(&self, address: GPUVAddr) -> bool {
+    pub(crate) fn in_semaphore_first_page(&self, address: GPUVAddr) -> bool {
         lock(&self.regions).contains(&(address & !0xfff))
     }
 
@@ -202,6 +202,29 @@ impl Semaphores {
     #[must_use]
     pub fn latched(&self, owner: i32) -> bool {
         lock(&self.waiters).iter().any(|slot| slot.owner == owner && slot.latched)
+    }
+
+    /// `Nx2SemaphoreWaiters::HasWaiters`: whether any channel is suspended on a semaphore word.
+    #[must_use]
+    pub fn has_waiters(&self) -> bool {
+        !lock(&self.waiters).is_empty()
+    }
+
+    /// `Nx2SemaphoreWaiters::WordStored`: checks whether guest memory at any watched waiter's
+    /// device word now satisfies its acquire condition (used by the GPU front's 2 us polling loop).
+    #[must_use]
+    pub fn word_stored(&self, memory: &DeviceMemory) -> bool {
+        let waiters = lock(&self.waiters);
+        for slot in waiters.iter() {
+            if slot.latched {
+                return true;
+            }
+            let guest: u32 = memory.read_in_page(slot.address);
+            if matches(slot.operation, slot.value, guest) {
+                return true;
+            }
+        }
+        false
     }
 
     /// `Nx2SemaphoreWaiters::OnWrite`: a GPU write of `value` to the word at `device_address`.

@@ -358,6 +358,95 @@ const _: () = {
 /// `LaunchDmaMethod`.
 pub(crate) const LAUNCH_DMA: usize = 0x300 / 4;
 const DST_ORIGIN_PACKED: usize = (0x70c + 20) / 4;
+
+/// Ranges written by a `MaxwellDMA` launch (`MaxwellDMA::LaunchWrites`, maxwell_dma.cpp:106-192).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LaunchWrites {
+    pub destination: (GPUVAddr, u64),
+    pub semaphore: (GPUVAddr, u64),
+}
+
+/// Computes exact destination and semaphore byte ranges written by `LaunchDMA`
+/// (`MaxwellDMA::WritesOfLaunch`, maxwell_dma.cpp:106-192).
+#[must_use]
+pub(crate) fn writes_of_launch(regs: &Regs) -> LaunchWrites {
+    let mut writes = LaunchWrites::default();
+    let launch = regs.launch_dma;
+    match launch.semaphore_type() {
+        SemaphoreType::RELEASE_ONE_WORD_SEMAPHORE => {
+            writes.semaphore = (regs.semaphore.address.address(), 4);
+        }
+        SemaphoreType::RELEASE_FOUR_WORD_SEMAPHORE => {
+            writes.semaphore = (regs.semaphore.address.address(), 16);
+        }
+        SemaphoreType::NONE | SemaphoreType::Other => {}
+    }
+    let in_addr = regs.offset_in.address();
+    let out_addr = regs.offset_out.address();
+    let pitch_out = regs.pitch_out;
+    let length = regs.line_length_in;
+    let lines = regs.line_count;
+    let remap = regs.remap_const;
+    let dst = regs.dst_params;
+    let src = regs.src_params;
+    let effective_src_x = if regs.src_origin_x != 0 { regs.src_origin_x } else { src.origin.x() };
+    let effective_dst_x = if regs.dst_origin_x != 0 { regs.dst_origin_x } else { dst.origin.x() };
+    let remapping = launch.remap_enable();
+    let base_bpp = if !remapping { 1 } else { remap.bytes_per_pixel() };
+    let bpp_shift =
+        |values: &[u32]| values.iter().fold(4_u32, |shift, &v| shift.min(v.trailing_zeros()));
+    if launch.multi_line_enable() {
+        let src_pitch = launch.is_src_pitch();
+        let dst_pitch = launch.is_dst_pitch();
+        if !dst_pitch {
+            let shift = if !remapping {
+                if src_pitch {
+                    bpp_shift(&[dst.width, length, effective_dst_x, out_addr as u32])
+                } else {
+                    bpp_shift(&[
+                        src.width,
+                        dst.width,
+                        length,
+                        effective_src_x,
+                        effective_dst_x,
+                        in_addr as u32,
+                        out_addr as u32,
+                    ])
+                }
+            } else {
+                0
+            };
+            let size = calculate_size(
+                true,
+                base_bpp << shift,
+                dst.width >> shift,
+                dst.height,
+                dst.depth,
+                dst.block_size.height(),
+                dst.block_size.depth(),
+            ) as u64;
+            writes.destination = (out_addr, size);
+        } else if !src_pitch {
+            let pitch = i64::from(pitch_out).unsigned_abs();
+            let row = pitch.max(u64::from(length) * u64::from(base_bpp));
+            writes.destination = (out_addr, row * u64::from(lines));
+        } else if lines != 0 && length != 0 {
+            let last = i64::from(lines - 1) * i64::from(pitch_out);
+            let span = last.unsigned_abs();
+            let start = if last < 0 { out_addr.wrapping_sub(span) } else { out_addr };
+            writes.destination = (start, span + u64::from(length));
+        }
+    } else if length != 0 {
+        if remapping && remap.dst()[0] == Swizzle::CONST_A {
+            writes.destination = (out_addr, u64::from(length) * 4);
+        } else {
+            let begin = out_addr & !0x1ff;
+            let end = (out_addr + u64::from(length)).next_multiple_of(0x200);
+            writes.destination = (begin, end - begin);
+        }
+    }
+    writes
+}
 const SRC_ORIGIN_PACKED: usize = (0x728 + 20) / 4;
 const SRC_X: usize = 0x744 / 4;
 const SRC_Y: usize = 0x748 / 4;
@@ -639,29 +728,36 @@ impl Context<'_> {
         let overwrite_whole = x_elements.wrapping_mul(bytes_per_pixel) == dst_operand.pitch
             && regs.line_count <= height.saturating_sub(y_offset)
             && src_params.depth <= 1;
-        self.cached_write_overwrite(dst_operand.address, dst_size, false, overwrite_whole, WHO, |to| {
-            unswizzle_subrect(
-                to,
-                &source[..src_size],
-                bytes_per_pixel,
-                width,
-                height,
-                src_params.depth,
-                x_offset,
-                y_offset,
-                x_elements,
-                regs.line_count,
-                block_size.height(),
-                block_size.depth(),
-                dst_operand.pitch,
-                src_native,
-            );
-            if let Some(remap) = remap_info {
-                let remap_lines = regs.line_count.min(height - y_offset);
-                let pitch = dst_operand.pitch;
-                apply_accelerated_remap_rows(to, x_elements, remap_lines, pitch, remap.kind);
-            }
-        });
+        self.cached_write_overwrite(
+            dst_operand.address,
+            dst_size,
+            false,
+            overwrite_whole,
+            WHO,
+            |to| {
+                unswizzle_subrect(
+                    to,
+                    &source[..src_size],
+                    bytes_per_pixel,
+                    width,
+                    height,
+                    src_params.depth,
+                    x_offset,
+                    y_offset,
+                    x_elements,
+                    regs.line_count,
+                    block_size.height(),
+                    block_size.depth(),
+                    dst_operand.pitch,
+                    src_native,
+                );
+                if let Some(remap) = remap_info {
+                    let remap_lines = regs.line_count.min(height - y_offset);
+                    let pitch = dst_operand.pitch;
+                    apply_accelerated_remap_rows(to, x_elements, remap_lines, pitch, remap.kind);
+                }
+            },
+        );
         if source.capacity() <= 32 << 20 {
             self.shared.dma_src_scratch = source;
         }

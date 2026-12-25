@@ -8,14 +8,17 @@
 // Left out are the macros of the first Switch. With the graphics thread split, macros run on its front, whose masks of writes
 // that change nothing are here for both ways (`FrontState::fast_skip_mask`).
 
+use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::LazyLock;
 
-use nx2_jit::macros::{LONGEST, Program, Unchanged};
+use nx2_jit::macros::{Instruction, LONGEST, Program, Unchanged};
 
 use crate::cache_types::CacheType;
 use crate::classes::Class;
-use crate::engines::maxwell_3d::{ShadowRamControl, is_method_executable};
+use crate::engines::maxwell_3d::{
+    RootTables, ShadowRamControl, bind_group, is_method_executable, reg_index,
+};
 use crate::gpu::{Context, MACRO_REGISTERS_START, REPORT_SEMAPHORE_EXECUTE, Shared};
 use crate::macro_memo::Memo;
 use crate::memory_manager::{GPUVAddr, Order};
@@ -43,6 +46,11 @@ pub(crate) struct Macros {
     /// The word of the code that is loaded next.
     pub next: usize,
     pub positions: Vec<u32>,
+    /// Cached `FrontRunOnBack` classification per macro start (valid for `effects_generation`).
+    effects_generation: u64,
+    back_eligible: HashMap<u32, Option<Vec<u32>>>,
+    /// Last `generation` synced to the split back's `macros[0]`.
+    pub(crate) back_code_generation: u64,
     #[cfg(test)]
     is_never_compiled: bool,
 }
@@ -58,6 +66,9 @@ impl Default for Macros {
             later: None,
             next: 0,
             positions: vec![0; STARTS],
+            effects_generation: u64::MAX,
+            back_eligible: HashMap::new(),
+            back_code_generation: u64::MAX,
             #[cfg(test)]
             is_never_compiled: false,
         }
@@ -65,6 +76,39 @@ impl Default for Macros {
 }
 
 impl Macros {
+    /// Replaces all macro code and positions (used when syncing front macros to split back).
+    pub(crate) fn copy_from(&mut self, words: &[u32], positions: &[u32]) {
+        for (i, &w) in words.iter().enumerate() {
+            let _ = self.code.set(i, w);
+        }
+        self.positions.clear();
+        self.positions.extend_from_slice(positions);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Returns the list of written registers if the 3D macro at `start` reads memory via
+    /// `DMA_READ_FIFOED` and is safe to offload to the split back (`FrontRunOnBack`).
+    pub(crate) fn back_macro_writes(&mut self, start: u32) -> Option<Vec<u32>> {
+        if self.effects_generation != self.generation {
+            self.back_eligible.clear();
+            self.effects_generation = self.generation;
+        }
+        if let Some(cached) = self.back_eligible.get(&start) {
+            return cached.clone();
+        }
+        let effects = analyze_effects(self.code.words(), start);
+        let eligible = if effects.methods_known
+            && !effects.data_ram
+            && effects.methods.binary_search(&(DMA_READ_FIFOED as u32)).is_ok()
+            && effects.methods.iter().all(|&m| is_back_writable(m as usize))
+        {
+            Some(effects.methods)
+        } else {
+            None
+        };
+        self.back_eligible.insert(start, eligible.clone());
+        eligible
+    }
     /// `ClearCode`: an instruction has three words, and the pointer counts instructions.
     pub fn clear_code(&mut self, instruction: u32) {
         self.next = (instruction as usize).saturating_mul(3).min(CODE_WORDS);
@@ -127,6 +171,7 @@ impl Shared {
         let position = self.macros[which].positions.get_mut(index);
         if let Some(position) = position {
             *position = start;
+            self.macros[which].back_code_generation = u64::MAX;
             return true;
         }
         self.unknown("a macro is loaded behind the macro memory".into());
@@ -158,6 +203,281 @@ static UNCHANGED: LazyLock<Vec<u8>> = LazyLock::new(|| {
     (0..MACRO_REGISTERS_START).map(|method| u8::from(is_plain(method))).collect()
 });
 
+/// Whether a 3D macro run on the split back may write `method` (`BackWritable`, maxwell_3d.cpp:2108-2142).
+fn is_back_writable(method: usize) -> bool {
+    if (reg_index::CONST_BUFFER..reg_index::CONST_BUFFER + 4).contains(&method)
+        || (reg_index::REPORT_SEMAPHORE..reg_index::REPORT_SEMAPHORE + 4).contains(&method)
+        || (reg_index::UPLOAD..reg_index::LAUNCH_DMA).contains(&method)
+    {
+        return false;
+    }
+    if matches!(
+        method,
+        0x48 // load_mme.start_address_ptr
+            | reg_index::SHADOW_SCRATCH
+            | reg_index::LOGIC_OP // logic_op.enable
+            | DMA_READ
+            | DMA_WRITE
+            | DMA_REDUCTION
+            | DMA_SYNC
+    ) {
+        return false;
+    }
+    if bind_group(method).is_some()
+        || matches!(
+            method,
+            DMA_READ_FIFOED
+                | RootTables::SELECT_METHOD
+                | RootTables::LOAD_METHOD
+                | reg_index::WAIT_FOR_IDLE
+                | crate::engines::maxwell_3d::RENDER_ENABLE_MODE
+                | reg_index::CLEAR_REPORT_VALUE
+                | reg_index::FRAGMENT_BARRIER
+                | reg_index::INVALIDATE_TEXTURE_DATA_CACHE
+                | reg_index::TILED_CACHE_BARRIER
+        )
+    {
+        return true;
+    }
+    method < MACRO_REGISTERS_START && !is_method_executable(method)
+}
+
+/// Static effect summary of a Turing MME macro (`TuringMacroInterpreter::AnalyzeEffects`).
+pub(crate) struct MacroEffects {
+    pub methods: Vec<u32>,
+    pub methods_known: bool,
+    pub data_ram: bool,
+}
+
+/// Abstract-interprets a macro starting at `start` to determine all statically emitted method
+/// numbers and whether it touches data RAM (`macro_turing.h:270-550`).
+pub(crate) fn analyze_effects(code: &[u32], start: u32) -> MacroEffects {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Val(Option<u32>);
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct State {
+        regs: [Val; 24],
+        carry: Val,
+        method: Val,
+        inc: Val,
+    }
+    let insts = code.as_chunks::<3>().0;
+    let count = insts.len() as u32;
+    let mut effects = MacroEffects { methods: Vec::new(), methods_known: true, data_ram: false };
+    let mut states: HashMap<u32, State> = HashMap::new();
+    let mut loop_starts: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut work: Vec<u32> = Vec::new();
+    let reach =
+        |pc: u32, last: bool, st: State, states: &mut HashMap<u32, State>, work: &mut Vec<u32>| {
+            if pc >= count {
+                return;
+            }
+            let idx = pc * 2 + u32::from(last);
+            if let Some(existing) = states.get_mut(&idx) {
+                let mut changed = false;
+                for (a, b) in existing.regs.iter_mut().zip(st.regs) {
+                    if *a != b && a.0.is_some() {
+                        *a = Val(None);
+                        changed = true;
+                    }
+                }
+                for (a, b) in [
+                    (&mut existing.carry, st.carry),
+                    (&mut existing.method, st.method),
+                    (&mut existing.inc, st.inc),
+                ] {
+                    if *a != b && a.0.is_some() {
+                        *a = Val(None);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return;
+                }
+            } else {
+                states.insert(idx, st);
+            }
+            work.push(idx);
+        };
+    let entry = State {
+        regs: [Val(None); 24],
+        carry: Val(Some(0)),
+        method: Val(Some(0)),
+        inc: Val(Some(0)),
+    };
+    reach(start, false, entry, &mut states, &mut work);
+    let mut steps = 0_u32;
+    while let Some(idx) = work.pop() {
+        steps += 1;
+        if steps > 4096 {
+            effects.methods_known = false;
+            return effects;
+        }
+        let pc = idx / 2;
+        let last = (idx & 1) != 0;
+        let before = states[&idx];
+        let it = Instruction::new(insts[pc as usize]);
+        let get = |st: &State, reg: u32, lane: usize| -> Val {
+            match reg {
+                0..24 => st.regs[reg as usize],
+                24 => Val(Some(0)),
+                25 => Val(Some(it.imm[lane] as u16 as i16 as u32)),
+                26 => Val(Some(it.imm[1 - lane] as u16 as i16 as u32)),
+                27 => Val(Some((it.imm[0] << 16) | it.imm[1])),
+                _ => Val(None),
+            }
+        };
+        let (masks, mask_count) = if it.mode == 0 {
+            ([15, 0], 1)
+        } else {
+            let pred = get(&before, it.predicate, 0);
+            match pred.0 {
+                Some(v) => ([it.mask(v != 0), 0], 1),
+                None => ([it.mask(true), it.mask(false)], 2),
+            }
+        };
+        for &mask in &masks[..mask_count] {
+            let mut st = before;
+            let mut alu = [Val(Some(0)); 2];
+            let mut targets: Vec<(u32, bool)> = Vec::new();
+            let mut falls_through = true;
+            for lane in 0..2 {
+                if (mask >> lane) & 1 == 0 {
+                    continue;
+                }
+                let x = get(&before, it.a[lane], lane);
+                let y = get(&before, it.b[lane], lane);
+                let imm = it.imm[lane];
+                let op = it.op[lane];
+                let val = match op {
+                    0 => match (x.0, y.0) {
+                        (Some(a), Some(b)) => {
+                            let (r, c) = a.overflowing_add(b);
+                            st.carry = Val(Some(u32::from(c)));
+                            Val(Some(r))
+                        }
+                        _ => {
+                            st.carry = Val(None);
+                            Val(None)
+                        }
+                    },
+                    2 => match (x.0, y.0) {
+                        (Some(a), Some(b)) => {
+                            let (r, c) = a.overflowing_sub(b);
+                            st.carry = Val(Some(u32::from(c)));
+                            Val(Some(r))
+                        }
+                        _ => {
+                            st.carry = Val(None);
+                            Val(None)
+                        }
+                    },
+                    5 => st.carry,
+                    8 => Val(x.0.map(u32::leading_zeros)),
+                    9 => Val(x.0.zip(y.0).map(|(a, b)| a << (b & 31))),
+                    10 => Val(x.0.zip(y.0).map(|(a, b)| a >> (b & 31))),
+                    11 => Val(x.0.zip(y.0).map(|(a, b)| ((a as i32) >> (b & 31)) as u32)),
+                    12 => Val(x.0.zip(y.0).map(|(a, b)| a & b)),
+                    13 => Val(x.0.zip(y.0).map(|(a, b)| !(a & b))),
+                    14 => Val(x.0.zip(y.0).map(|(a, b)| a | b)),
+                    15 => Val(x.0.zip(y.0).map(|(a, b)| a ^ b)),
+                    16 => {
+                        let (to, bits, from) = (imm >> 10 & 63, imm >> 5 & 31, imm & 31);
+                        Val(x.0.zip(y.0).and_then(|(a, b)| {
+                            (to < 32).then(|| {
+                                let bm = if bits == 32 { u32::MAX } else { (1_u32 << bits) - 1 };
+                                (a & !(bm << to)) | (((b >> from) & bm) << to)
+                            })
+                        }))
+                    }
+                    23 => {
+                        // Loop instruction.
+                        if imm >= 2 {
+                            let end_pc = pc.wrapping_add(imm - 1);
+                            let starts = loop_starts.entry(end_pc).or_default();
+                            if !starts.contains(&(pc + 1)) {
+                                starts.push(pc + 1);
+                            }
+                            targets.push((pc.wrapping_add(imm), false));
+                        }
+                        Val(Some(0))
+                    }
+                    24 => {
+                        falls_through = false;
+                        targets.push((pc.wrapping_add(imm & 0x7fff), false));
+                        Val(Some(0))
+                    }
+                    25..=29 => {
+                        if let Some(off) = it.branch(lane) {
+                            let cancel = (imm >> 14) & 1 != 0;
+                            targets.push((pc.wrapping_add_signed(off), cancel));
+                        }
+                        Val(Some(0))
+                    }
+                    30 | 31 => {
+                        effects.data_ram = true;
+                        Val(None)
+                    }
+                    _ => Val(None),
+                };
+                alu[lane] = val;
+                if it.to[lane] < 24 {
+                    st.regs[it.to[lane] as usize] = val;
+                }
+            }
+            let output = |from: u32| -> Val {
+                match from {
+                    1 | 2 => alu[from as usize - 1],
+                    5 | 6 => Val(Some(it.imm[from as usize - 5])),
+                    8 | 9 => Val(Some(it.imm[from as usize - 8] >> 12)),
+                    10 => Val(Some((it.imm[0] << 16) | it.imm[1])),
+                    _ => Val(None),
+                }
+            };
+            for lane in 0..2 {
+                if (mask >> (2 + lane)) & 1 == 0 {
+                    continue;
+                }
+                if it.method[lane] != 0 {
+                    let v = output(it.method[lane]);
+                    st.method = Val(v.0.map(|m| m & 0xfff));
+                    st.inc = Val(v.0.map(|m| (m >> 12) & 0x3f));
+                }
+                if it.emit[lane] != 0 {
+                    match st.method.0 {
+                        Some(m) => effects.methods.push(m),
+                        None => effects.methods_known = false,
+                    }
+                    st.method = Val(st.method.0.zip(st.inc.0).map(|(m, i)| m.wrapping_add(i)));
+                }
+            }
+            let next_last = it.end;
+            if falls_through && !last {
+                if let Some(starts) = loop_starts.get(&pc) {
+                    for &loop_start in starts {
+                        reach(loop_start, false, st, &mut states, &mut work);
+                    }
+                }
+                reach(pc.wrapping_add(1), next_last, st, &mut states, &mut work);
+            }
+            for (target, cancel) in targets {
+                if !last || cancel {
+                    reach(
+                        target,
+                        if cancel { false } else { next_last },
+                        st,
+                        &mut states,
+                        &mut work,
+                    );
+                }
+            }
+        }
+    }
+    effects.methods.sort_unstable();
+    effects.methods.dedup();
+    effects
+}
+
 /// What a macro reaches.
 struct Host<'a, 'b> {
     context: &'a mut Context<'b>,
@@ -187,6 +507,12 @@ impl Context<'_> {
         self.shared.counts.macros += 1;
         if self.is_front() && self.run_with_list_words(class, method, parameters, data_ram) {
             return;
+        }
+        if self.is_front() && class == Class::Threed {
+            if self.front_try_run_on_back(method, parameters) {
+                return;
+            }
+            self.front_sync_all_back_owned();
         }
         let (code, start) = self.macro_entry(class, method);
         let macros = &mut self.shared.macros[code];

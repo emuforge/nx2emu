@@ -3,13 +3,11 @@
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
-//
-// Different from the C++: when a release of a fence has reached memory is not followed (`TrackFencedWrite`). A front that has
-// to know waits for the back, and then asks its caches.
 
 use std::collections::HashMap;
 
 use crate::memory_manager::DAddr;
+use crate::port::SYNCPOINTS;
 
 /// `WriteGranuleBits`, `WriteSlotBits`, `MaxNotedBytes`.
 const FINE: (u32, u32, u64) = (8, 14, 0x4000);
@@ -17,10 +15,10 @@ const FINE: (u32, u32, u64) = (8, 14, 0x4000);
 const COARSE: (u32, u32, u64) = (16, 12, 16 << 20);
 /// The same for the places of launches ([`Writes::note_place`]) that are too large for [`FINE`].
 const PAGES: (u32, u32, u64) = (12, 12, 1 << 20);
+/// Huge places (> 1 MiB, up to 256 MiB) tracked in an O(1) 1 MiB granule table instead of an O(N) scan.
+const HUGE_PLACES: (u32, u32, u64) = (20, 10, 256 << 20);
 /// `WriteWays`.
 const WAYS: usize = 4;
-/// `NotePlacedWriter`: places of launches and of large writes there are, at most.
-const PLACES: usize = 1024;
 /// Notes of semaphores are cleared of what is done when there are more.
 const SEMAPHORES: usize = 4096;
 
@@ -71,6 +69,9 @@ impl Table {
     }
 
     fn note(&mut self, at: DAddr, size: u64, position: u64) {
+        if size == 0 {
+            return;
+        }
         for granule in at >> self.granule_bits..=(at + size - 1) >> self.granule_bits {
             let slot = self.slot(granule);
             self.sets[slot].note(granule, position);
@@ -78,9 +79,21 @@ impl Table {
     }
 
     fn target(&self, at: DAddr, size: u64) -> u64 {
+        if size == 0 {
+            return 0;
+        }
         let granules = at >> self.granule_bits..=(at + size - 1) >> self.granule_bits;
         granules.map(|granule| self.sets[self.slot(granule)].target(granule)).max().unwrap_or(0)
     }
+}
+
+/// When a semaphore release lands in guest memory (`GpuSplit::Landing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Landing {
+    /// Lands when the back runs the release entry.
+    Back,
+    /// Lands only after a host GPU fence / query completes.
+    Fenced,
 }
 
 /// `QueuedSemaphoreWrite`.
@@ -88,23 +101,39 @@ impl Table {
 pub(crate) struct SemaphoreWrite {
     /// The word has the value, or memory has a newer one, at the earliest when the back ran this.
     pub position: u64,
-    /// `None` when the front cannot tell.
-    pub payload: Option<u32>,
+    /// Payload written (valid when `known` is true).
+    pub payload: u32,
+    /// Whether `payload` is known by the front.
+    pub known: bool,
+    /// Whether the final word is at least `payload` (e.g. QMD max reduction) rather than exact.
+    pub at_least: bool,
+    /// Whether the release is fenced (`Landing::Fenced`).
+    pub fenced: bool,
 }
 
 /// Positions are those of [`super::ring::Front`], behind the entry that writes.
 pub(crate) struct Writes {
     fine: Table,
     coarse: Table,
+    /// Separate table for semaphore releases (`NoteSemaphoreRelease`) so one release leaves
+    /// neighboring words in the same granule clear for `other_target`.
+    semaphore_granules: Table,
     /// `last_any_write`: the last work that can write anywhere, through the caches or not.
     anywhere: u64,
     /// `last_unplaced_write`: the last that can write memory anywhere, and not through the caches.
     unplaced: u64,
-    /// `placed_writers`: ranges that launches write through the caches, by their sizes. The last are those that no table takes,
-    /// with large writes.
+    /// `last_mapping_change`: the last entry that may change GPU address mappings (`NoteAnyWrite`).
+    last_mapping_change: u64,
+    /// `unnoted_releases_landed`: entry position after the last entry that may release words the
+    /// front did not note (e.g. an unreadable QMD signal).
+    unnoted_releases: u64,
+    /// `syncpoint_writes`: last entry position that incremented each syncpoint.
+    syncpoint_writes: [u64; SYNCPOINTS as usize],
+    /// `placed_writers`: ranges that launches/copies write through the caches, O(1) across three
+    /// granule tiers (256 B, 4 KiB, 1 MiB) so `launch_target` never scans a HashMap.
     fine_places: Table,
     page_places: Table,
-    places: HashMap<(DAddr, DAddr), u64>,
+    huge_places: Table,
     /// `last_writer_position`, `synced_writer_position`: compute work and copies whose place is not known, and those of them
     /// that came before the last wait.
     writer: u64,
@@ -112,6 +141,7 @@ pub(crate) struct Writes {
     /// `last_sync_position`.
     sync: u64,
     semaphores: HashMap<DAddr, SemaphoreWrite>,
+    mirror_semaphores: HashMap<DAddr, SemaphoreWrite>,
 }
 
 impl Default for Writes {
@@ -119,15 +149,20 @@ impl Default for Writes {
         Self {
             fine: Table::new(FINE),
             coarse: Table::new(COARSE),
+            semaphore_granules: Table::new(FINE),
             anywhere: 0,
             unplaced: 0,
+            last_mapping_change: 0,
+            unnoted_releases: 0,
+            syncpoint_writes: [0; SYNCPOINTS as usize],
             fine_places: Table::new(FINE),
             page_places: Table::new(PAGES),
-            places: HashMap::new(),
+            huge_places: Table::new(HUGE_PLACES),
             writer: 0,
             synced_writer: 0,
             sync: 0,
             semaphores: HashMap::new(),
+            mirror_semaphores: HashMap::new(),
         }
     }
 }
@@ -146,15 +181,63 @@ impl Writes {
         }
     }
 
+    /// `NoteSemaphoreRelease`: placed apart from general writes so neighboring words in the same
+    /// 256-byte granule stay clear for [`Self::other_target`].
+    pub fn note_semaphore_range(&mut self, at: DAddr, size: u64, position: u64) {
+        match size {
+            0 => {}
+            _ if size <= FINE.2 => self.semaphore_granules.note(at, size, position),
+            _ => self.note(at, size, position),
+        }
+    }
+
     /// `NoteCacheWrite`: draws and launches.
     pub fn note_caches(&mut self, position: u64) {
         self.anywhere = self.anywhere.max(position);
     }
 
-    /// `NoteAnyWrite`, `NoteUnplacedWrite`.
+    /// `NoteUnplacedWrite`.
     pub fn note_anywhere(&mut self, position: u64) {
         self.unplaced = self.unplaced.max(position);
         self.note_caches(position);
+    }
+
+    /// `NoteAnyWrite`: mapping changes that may also write anywhere.
+    pub fn note_mapping_change(&mut self, position: u64) {
+        self.note_anywhere(position);
+        self.last_mapping_change = self.last_mapping_change.max(position);
+    }
+
+    /// `LastMappingChange`.
+    pub const fn last_mapping_change(&self) -> u64 {
+        self.last_mapping_change
+    }
+
+    /// `LastAnyWrite`.
+    pub const fn last_any_write(&self) -> u64 {
+        self.anywhere
+    }
+
+    /// `NoteUnnotedReleases`.
+    pub fn note_unnoted_releases(&mut self, position: u64) {
+        self.unnoted_releases = self.unnoted_releases.max(position);
+    }
+
+    /// `UnnotedReleasesLanded`.
+    pub const fn unnoted_releases_landed(&self, ran: u64) -> bool {
+        ran >= self.unnoted_releases
+    }
+
+    /// `NoteSyncpointIncrement`.
+    pub fn note_syncpoint_increment(&mut self, id: u32, position: u64) {
+        if let Some(slot) = self.syncpoint_writes.get_mut(id as usize) {
+            *slot = (*slot).max(position);
+        }
+    }
+
+    /// `SyncpointIncrementLanded`.
+    pub fn syncpoint_increment_landed(&self, id: u32, ran: u64) -> bool {
+        self.syncpoint_writes.get(id as usize).is_some_and(|&pos| ran >= pos)
     }
 
     /// `NoteWriter`: compute work or a copy, which can write command lists.
@@ -162,25 +245,15 @@ impl Writes {
         self.writer = self.writer.max(position);
     }
 
-    /// `NotePlacedWriter`: what can write command lists in one range. `ran` says how far the back is.
-    pub fn note_place(&mut self, at: DAddr, size: u64, position: u64, ran: u64) {
+    /// `NotePlacedWriter`: what can write command lists in one range. O(1) across three granule
+    /// tiers (256 B, 4 KiB, 1 MiB); writes larger than 256 MiB fall back to [`Self::note_writer`].
+    pub fn note_place(&mut self, at: DAddr, size: u64, position: u64, _ran: u64) {
         match size {
-            0 => return,
-            _ if size <= FINE.2 => return self.fine_places.note(at, size, position),
-            _ if size <= PAGES.2 => return self.page_places.note(at, size, position),
-            _ => {}
-        }
-        let range = (at, at + size);
-        if let Some(known) = self.places.get_mut(&range) {
-            *known = position;
-            return;
-        }
-        if self.places.len() >= PLACES {
-            self.places.retain(|_, position| *position > ran);
-        }
-        match self.places.len() < PLACES {
-            true => _ = self.places.insert(range, position),
-            false => self.note_writer(position),
+            0 => {}
+            _ if size <= FINE.2 => self.fine_places.note(at, size, position),
+            _ if size <= PAGES.2 => self.page_places.note(at, size, position),
+            _ if size <= HUGE_PLACES.2 => self.huge_places.note(at, size, position),
+            _ => self.note_writer(position),
         }
     }
 
@@ -198,7 +271,19 @@ impl Writes {
     }
 
     fn placed(&self, at: DAddr, size: u64) -> u64 {
-        self.fine.target(at, size).max(self.coarse.target(at, size))
+        self.fine
+            .target(at, size)
+            .max(self.coarse.target(at, size))
+            .max(self.semaphore_granules.target(at, size))
+    }
+
+    /// `OtherWritesTarget`: memory writes to `[at, at + size)` excluding semaphore releases placed
+    /// by [`Self::note_semaphore_range`].
+    pub fn other_target(&self, at: DAddr, size: u64) -> u64 {
+        if size == 0 {
+            return 0;
+        }
+        self.unplaced.max(self.fine.target(at, size)).max(self.coarse.target(at, size))
     }
 
     /// `MemoryWritesTarget`: the same without what goes through the caches.
@@ -218,11 +303,12 @@ impl Writes {
         self.synced_writer.max(placed.min(self.sync))
     }
 
-    /// The last launch or large write that has the range among its places.
+    /// The last launch or large write that has the range among its places. O(1).
     fn launch_target(&self, at: DAddr, size: u64) -> u64 {
-        let places = self.places.iter().filter(|((begin, end), _)| *begin < at + size && at < *end);
-        let small = self.fine_places.target(at, size).max(self.page_places.target(at, size));
-        places.map(|(_, &position)| position).fold(small, u64::max)
+        self.fine_places
+            .target(at, size)
+            .max(self.page_places.target(at, size))
+            .max(self.huge_places.target(at, size))
     }
 
     /// Whether launches that came before the last wait, and that the back did not all do, are all that a list still waits for.
@@ -231,18 +317,84 @@ impl Writes {
         other <= ran && self.launch_target(at, size).min(self.sync) > ran
     }
 
-    /// `NoteSemaphoreWrite`. `ran` says how far the back is.
-    pub fn note_semaphore(&mut self, at: DAddr, write: SemaphoreWrite, ran: u64) {
-        if self.semaphores.len() >= SEMAPHORES {
-            self.semaphores.retain(|_, write| write.position > ran);
+    fn insert_semaphore(
+        map: &mut HashMap<DAddr, SemaphoreWrite>,
+        at: DAddr,
+        write: SemaphoreWrite,
+        ran: u64,
+    ) {
+        if map.len() >= SEMAPHORES {
+            map.retain(|_, w| w.position > ran);
         }
-        self.semaphores.insert(at, write);
-        self.note(at, 4, write.position);
+        if let Some(prev) = map.get(&at).copied()
+            && !write.fenced
+            && prev.fenced
+            && prev.position > ran
+        {
+            // An earlier fenced release may land after an immediate write: mark unknown/fenced.
+            map.insert(
+                at,
+                SemaphoreWrite {
+                    position: write.position,
+                    payload: write.payload,
+                    known: false,
+                    at_least: false,
+                    fenced: true,
+                },
+            );
+            return;
+        }
+        map.insert(at, write);
     }
 
-    /// `QueuedSemaphoreWriteAt`: the last release of a word that the front knows of.
+    /// `NoteSemaphoreWrite`. `ran` says how far the back is.
+    pub fn note_semaphore(&mut self, at: DAddr, write: SemaphoreWrite, ran: u64) {
+        Self::insert_semaphore(&mut self.semaphores, at, write, ran);
+        self.note_semaphore_range(at, 4, write.position);
+    }
+
+    /// `NoteMirrorSemaphoreWrite`.
+    pub fn note_mirror_semaphore(&mut self, at: DAddr, write: SemaphoreWrite, ran: u64) {
+        Self::insert_semaphore(&mut self.mirror_semaphores, at, write, ran);
+        self.note_semaphore_range(at, 4, write.position);
+    }
+
+    /// `NoteUnknownWrites`: notes each 4-byte word in `[at, at + size)` as unknown.
+    pub fn note_unknown_writes(
+        &mut self,
+        at: DAddr,
+        size: u64,
+        position: u64,
+        landing: Landing,
+        mirror: bool,
+        ran: u64,
+    ) {
+        let write = SemaphoreWrite {
+            position,
+            payload: 0,
+            known: false,
+            at_least: false,
+            fenced: landing == Landing::Fenced,
+        };
+        let mut offset = 0;
+        while offset < size {
+            if mirror {
+                self.note_mirror_semaphore(at + offset, write, ran);
+            } else {
+                self.note_semaphore(at + offset, write, ran);
+            }
+            offset += 4;
+        }
+    }
+
+    /// `QueuedSemaphoreWriteAt`: the last direct release of a word that the front knows of.
     pub fn semaphore(&self, at: DAddr) -> Option<SemaphoreWrite> {
         self.semaphores.get(&at).copied()
+    }
+
+    /// `QueuedMirrorSemaphoreWriteAt`: the last mirror release of a word that the front knows of.
+    pub fn mirror_semaphore(&self, at: DAddr) -> Option<SemaphoreWrite> {
+        self.mirror_semaphores.get(&at).copied()
     }
 }
 
@@ -304,13 +456,9 @@ mod tests {
         assert_eq!((is_launch(&writes, 2), is_launch(&writes, 3)), (true, false));
         writes.note(0x1000, 4, 4);
         assert!(!is_launch(&writes, 2));
+        // Huge range (> 256 MiB) falls back to unplaced writer.
         let mut writes = Writes::default();
-        // Those with no room for their places hold up all.
-        let large = PAGES.2 + 0x100;
-        (0..PLACES as u64).for_each(|n| writes.note_place(0x10_0000 + n * large, large, 5 + n, 3));
-        writes.note_sync(9999);
-        assert_eq!((writes.list_target(0x1000, 4), writes.list_target(0x10_0000, 4)), (0, 5));
-        writes.note_place(0, large, 7000, 0);
+        writes.note_place(0, HUGE_PLACES.2 + 0x1000, 7000, 0);
         writes.note_sync(9999);
         assert_eq!(writes.list_target(0x9000_0000, 4), 7000);
     }
@@ -325,5 +473,20 @@ mod tests {
         assert_eq!(writes.list_target(0x1000, 4), 3);
         writes.note(0x1000, 4, 10);
         assert_eq!(writes.list_target(0x1000, 4), 4);
+    }
+
+    #[test]
+    fn semaphore_release_does_not_clobber_other_writes_target_in_same_granule() {
+        let mut writes = Writes::default();
+        let w = SemaphoreWrite {
+            position: 10,
+            payload: 5,
+            known: true,
+            at_least: false,
+            fenced: false,
+        };
+        writes.note_semaphore(0x1000, w, 0);
+        assert_eq!(writes.memory_target(0x1004, 4), 10);
+        assert_eq!(writes.other_target(0x1004, 4), 0);
     }
 }

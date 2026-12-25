@@ -30,7 +30,7 @@ use std::time::Duration;
 pub(crate) use back::{BackState, ListSlot};
 use back::{LIST_PAGE, ListPages};
 pub(crate) use elsewhere::Elsewhere;
-pub(crate) use front::{ChannelFront, FrontList};
+pub(crate) use front::{AcquireCheck, ChannelFront, FrontList};
 
 use crate::gpu::{Context, Counts, Gpu};
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
@@ -40,8 +40,9 @@ use crate::port::Syncpoints;
 use crate::queued::Queue;
 use crate::renderer::View;
 use crate::space::Memory;
-use launches::{Eye, Launches, Signalled};
+use launches::{Eye, Launches, SignalResult, Signalled};
 use ring::Front;
+pub(crate) use writes::Landing;
 use writes::{SemaphoreWrite, Writes};
 
 /// What the back counted, and what it did not understand or does not do yet, with how often.
@@ -89,8 +90,16 @@ impl Drop for Joined {
 pub(crate) enum Wrote {
     /// A place, and how many bytes.
     At(GPUVAddr, u64),
-    /// A release: where, its size, and its payload when it is known.
-    Semaphore(GPUVAddr, u64, Option<u32>),
+    /// A release: where, its size (4 or 16), its payload when known, its landing mode, whether
+    /// it is a lower-bound (`at_least`), and whether it is a mirror release.
+    Semaphore {
+        at: GPUVAddr,
+        size: u64,
+        payload: Option<u32>,
+        landing: Landing,
+        at_least: bool,
+        mirror: bool,
+    },
     /// Anywhere through the caches, as a draw does.
     Caches,
     /// Anywhere in memory.
@@ -190,33 +199,61 @@ impl Split {
         address: GPUVAddr,
         argument: u32,
         inline: Option<&Descriptor>,
-    ) -> Option<Signalled> {
+    ) -> SignalResult {
         // `MaybeTakeOver`.
-        if !self.launches.is_known()
+        if !self.launches.is_current()
             && self.ring.ran(self.ring.position())
             && let Some(table) = self.ring.run(|back| back.gpu.shared.native_qmd.clone())
         {
             self.launches.take_over(table);
         }
+        let position = self.ring.position() + 1;
         let mut launches = std::mem::take(&mut self.launches);
-        let signalled = launches.signal(&self.eye(memory, space), address, argument, inline);
+        let result = launches.signal(&self.eye(memory, space), position, address, argument, inline);
+        for (at, size, late_pos) in launches.take_late_writes() {
+            let writes = &mut self.writes;
+            memory.for_each_submapped_device_range(at, size as usize, |place, len| {
+                writes.note(place, len as u64, late_pos);
+            });
+        }
         self.launches = launches;
-        signalled
+        result
     }
 
     /// Notes what it does, which was sent.
-    fn note_signalled(&mut self, memory: MemoryManager<'_>, signalled: Option<Signalled>) {
+    fn note_signalled(
+        &mut self,
+        memory: MemoryManager<'_>,
+        semaphores: &Semaphores,
+        signalled: SignalResult,
+    ) {
         self.note(memory, Wrote::Caches);
         let (position, ran) = (self.ring.position(), self.ring.last_run());
-        let Signalled { releases, places } = signalled.unwrap_or_default();
-        for (at, size) in releases {
-            self.note(memory, Wrote::At(at, size));
-        }
-        match places {
-            Some(places) => places.into_iter().for_each(|(place, size)| {
-                self.writes.note_place(place, size, position, ran);
-            }),
-            None => self.writes.note_writer(position),
+        match signalled {
+            SignalResult::Valued(Signalled { releases, places }) => {
+                let mut ctx = launches::ReleaseContext {
+                    writes: &mut self.writes,
+                    launches: &mut self.launches,
+                    semaphores,
+                    view: &*self.view,
+                    memory,
+                    position,
+                    ran,
+                };
+                for release in releases {
+                    launches::note_release(&mut ctx, release);
+                }
+                match places {
+                    Some(places) => places.into_iter().for_each(|(place, size)| {
+                        self.writes.note_place(place, size, position, ran);
+                    }),
+                    None => self.writes.note_writer(position),
+                }
+            }
+            SignalResult::Waiting | SignalResult::Lost => {
+                self.writes.note_unnoted_releases(position);
+                self.writes.note_writer(position);
+            }
         }
     }
 
@@ -236,11 +273,50 @@ impl Split {
                     writes.note(place, size as u64, position);
                 });
             }
-            Wrote::Semaphore(at, size, payload) => {
-                self.note(memory, Wrote::At(at, size));
+            Wrote::Semaphore { at, size, payload, landing, at_least, mirror } => {
+                let ran = self.ring.last_run();
                 if let Some(device) = memory.gpu_to_cpu_address(at) {
-                    let write = SemaphoreWrite { position, payload };
-                    self.writes.note_semaphore(device, write, self.ring.last_run());
+                    let write = SemaphoreWrite {
+                        position,
+                        payload: payload.unwrap_or(0),
+                        known: payload.is_some(),
+                        at_least,
+                        fenced: landing == Landing::Fenced,
+                    };
+                    if mirror {
+                        self.writes.note_mirror_semaphore(device, write, ran);
+                    } else {
+                        self.writes.note_semaphore(device, write, ran);
+                    }
+                    if size >= 16 {
+                        // 16-byte report: +4 is upper 32-bit payload (0 when payload known),
+                        // +8..+16 is the 64-bit GPU timestamp (unknown).
+                        let hi = SemaphoreWrite {
+                            position,
+                            payload: 0,
+                            known: payload.is_some(),
+                            at_least: false,
+                            fenced: landing == Landing::Fenced,
+                        };
+                        if mirror {
+                            self.writes.note_mirror_semaphore(device + 4, hi, ran);
+                        } else {
+                            self.writes.note_semaphore(device + 4, hi, ran);
+                        }
+                        self.writes.note_unknown_writes(
+                            device + 8,
+                            8,
+                            position,
+                            landing,
+                            mirror,
+                            ran,
+                        );
+                    }
+                } else {
+                    let writes = &mut self.writes;
+                    memory.for_each_submapped_device_range(at, size as usize, |place, size| {
+                        writes.note_semaphore_range(place, size as u64, position);
+                    });
                 }
             }
         }

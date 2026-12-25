@@ -314,6 +314,7 @@ impl Memory {
     #[must_use]
     pub fn new(physical: PhysicalMemory) -> Self {
         let ranges = Arc::new(DeviceRanges::new(physical.size()));
+        ranges.attach_physical(physical.clone());
         Self { physical, device: None, ranges, sparse_regions: Arc::default() }
     }
 
@@ -396,17 +397,29 @@ impl Memory {
         while done < out.len() {
             let rest = &mut out[done..];
             let size = rest.len() as u64;
-            let (place, left) = match self.find_part(space, at.add(done as u64), size) {
-                Some((place, left, _)) => (place, left),
+            let current = at.add(done as u64);
+            let (device_addr, place, left) = match self.find_device(space, current) {
+                Some((Some(device), left, _)) => {
+                    let (place, bytes) = self.ranges.find(device, left.min(size));
+                    (Some(device), place, bytes)
+                }
+                Some((None, left, _)) => (None, None, left),
                 None => {
                     all = false;
-                    (None, 4096 - at.add(done as u64).page_offset())
+                    (None, None, 4096 - current.page_offset())
                 }
             };
             let count = usize::try_from(left).map_or(rest.len(), |left| left.min(rest.len()));
             match place {
                 Some(place) => self.physical.copy_out(place, &mut rest[..count]),
-                None => rest[..count].fill(0),
+                None => {
+                    let handled = device_addr.is_some_and(|device| {
+                        self.ranges.read_kept(&self.physical, device, &mut rest[..count])
+                    });
+                    if !handled {
+                        rest[..count].fill(0);
+                    }
+                }
             }
             done += count;
         }

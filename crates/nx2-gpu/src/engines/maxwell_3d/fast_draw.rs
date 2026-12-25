@@ -169,7 +169,7 @@ fn make_fast_draw_param_table() -> Box<[u8; NUM_REGS]> {
 }
 
 /// `IsFastDrawParameter`.
-pub(super) fn is_fast_draw_parameter(method: usize) -> bool {
+pub(crate) fn is_fast_draw_parameter(method: usize) -> bool {
     FAST_DRAW_PARAM_TABLE
         .get(method)
         .is_some_and(|bits| bits & nx2_fast_draw::dynamic_state_mask() != 0)

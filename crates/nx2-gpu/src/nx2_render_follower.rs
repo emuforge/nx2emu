@@ -1,0 +1,585 @@
+//! `video_core/nx2_render_follower.h` of Lichii: lock-free SPSC packet ring from GPU back (E) to
+//! GPURender (R), with preallocated slots, cache-line isolated atomics, spin-then-park wakeups,
+//! and synchronous `lend` execution in `#![forbid(unsafe_code)]` Rust.
+//
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Default engine-side spin before parking (`30 us`).
+pub const DEFAULT_SPIN: Duration = Duration::from_micros(30);
+/// Default render-side spin before parking (`40 us`).
+pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(40);
+/// Default ring slot count (power of two).
+pub const DEFAULT_SLOTS: usize = 4096;
+
+/// Entry passed to [`Receiver::play_next`]'s handler callback.
+pub enum Entry<'a, P, L> {
+    /// An asynchronous posted packet (mutable reference to the reusable ring slot).
+    Packet(&'a mut P),
+    /// A synchronous lent operation.
+    Lent(L),
+}
+
+/// Kind of entry played by [`Receiver::play_next`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A posted asynchronous packet.
+    Packet,
+    /// A synchronous lent operation.
+    Lent,
+    /// Shutdown sentinel posted by [`Sender::stop`].
+    Stop,
+    /// External wake flag fired while idle.
+    Wake,
+}
+
+/// Cache-line padded wrapper so producer/consumer atomics never false-share.
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+/// External wake signal that can outlive [`Sender::stop`] so any thread can wake GPURender safely.
+#[repr(align(128))]
+pub struct WakeSignal {
+    wake: AtomicU32,
+    sleeping: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Default for WakeSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeSignal {
+    /// Creates a new wake signal.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            wake: AtomicU32::new(0),
+            sleeping: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Wakes a parked sleeper if it is currently sleeping. Zero mutex overhead on the hot path.
+    #[inline]
+    pub fn notify_if_sleeping(&self) {
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.wake.fetch_add(1, Ordering::SeqCst);
+            self.cv.notify_one();
+        }
+    }
+
+    /// Parks until `ready()` becomes true.
+    fn park_until(&self, mut ready: impl FnMut() -> bool) {
+        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sleeping.store(true, Ordering::SeqCst);
+        while !ready() {
+            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+        self.sleeping.store(false, Ordering::Relaxed);
+    }
+
+    /// Parks once if `ready()` is still false after marking sleeping.
+    fn park_once_unless(&self, mut ready: impl FnMut() -> bool) {
+        let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sleeping.store(true, Ordering::SeqCst);
+        if !ready() {
+            let _guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        }
+        self.sleeping.store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    No,
+    Polled,
+    Parked,
+}
+
+struct Slot<P, L> {
+    kind: Kind,
+    number: u64,
+    position: u64,
+    packet: P,
+    lent: Option<L>,
+}
+
+struct Shared<P, L> {
+    capacity: usize,
+    mask: usize,
+    engine_spin: Duration,
+    render_spin: Duration,
+    ahead: bool,
+    slots: Box<[Mutex<Slot<P, L>>]>,
+    /// Ring position of packet `n` at `n & mask`: lock-free read by [`Sender::floor`] / [`Receiver::floor`].
+    positions: Box<[AtomicU64]>,
+    /// Producer-side published write count (slots).
+    sent: CachePadded<AtomicU64>,
+    /// Producer-side published packet count (for `floor()`).
+    sent_packets: CachePadded<AtomicU64>,
+    /// Consumer-side freed slot count.
+    freed: CachePadded<AtomicU64>,
+    /// Consumer-side completed packet number.
+    played: CachePadded<AtomicU64>,
+    /// Wake signal for GPURender (either internal or bound externally).
+    r_wake: Arc<WakeSignal>,
+    /// Wake signal for GPUBack (engine).
+    e_wake: WakeSignal,
+}
+
+impl<P, L> Shared<P, L> {
+    #[inline]
+    fn floor(&self) -> u64 {
+        let done = self.played.0.load(Ordering::Acquire);
+        let count = self.sent_packets.0.load(Ordering::Acquire);
+        if done < count {
+            self.positions[((done + 1) as usize) & self.mask].load(Ordering::Acquire)
+        } else {
+            u64::MAX
+        }
+    }
+
+    #[inline]
+    fn played(&self) -> u64 {
+        self.played.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn wake_render(&self) {
+        self.r_wake.notify_if_sleeping();
+    }
+
+    #[inline]
+    fn wake_engine(&self) {
+        self.e_wake.notify_if_sleeping();
+    }
+}
+
+/// Configuration for [`follower`].
+#[derive(Clone)]
+pub struct Config {
+    /// Engine spin duration before parking.
+    pub engine_spin: Duration,
+    /// Render spin duration before parking.
+    pub render_spin: Duration,
+    /// Whether E may post while earlier packets are still unplayed.
+    pub ahead: bool,
+    /// Number of ring slots (rounded up to a power of two, at least 4).
+    pub slots: usize,
+    /// Optional external wake signal that outlives `stop()`.
+    pub render_wake: Option<Arc<WakeSignal>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            engine_spin: DEFAULT_SPIN,
+            render_spin: DEFAULT_RENDER_SPIN,
+            ahead: true,
+            slots: DEFAULT_SLOTS,
+            render_wake: None,
+        }
+    }
+}
+
+/// Creates a connected `(`[`Sender`]`, `[`Receiver`]`)` SPSC render follower pair.
+#[must_use]
+pub fn follower<P: Default + Send, L: Send>(config: Config) -> (Sender<P, L>, Receiver<P, L>) {
+    let capacity = config.slots.max(4).next_power_of_two();
+    let slots = (0..capacity)
+        .map(|_| {
+            Mutex::new(Slot {
+                kind: Kind::Packet,
+                number: 0,
+                position: u64::MAX,
+                packet: P::default(),
+                lent: None,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let positions =
+        (0..capacity).map(|_| AtomicU64::new(u64::MAX)).collect::<Vec<_>>().into_boxed_slice();
+    let r_wake = config.render_wake.unwrap_or_else(|| Arc::new(WakeSignal::new()));
+    let shared = Arc::new(Shared {
+        capacity,
+        mask: capacity - 1,
+        engine_spin: config.engine_spin,
+        render_spin: config.render_spin,
+        ahead: config.ahead,
+        slots,
+        positions,
+        sent: CachePadded(AtomicU64::new(0)),
+        sent_packets: CachePadded(AtomicU64::new(0)),
+        freed: CachePadded(AtomicU64::new(0)),
+        played: CachePadded(AtomicU64::new(0)),
+        r_wake,
+        e_wake: WakeSignal::new(),
+    });
+    let sender = Sender {
+        shared: shared.clone(),
+        write: 0,
+        freed_cache: 0,
+        pushed: 0,
+        max_depth: 0,
+        room_waits: 0,
+    };
+    let receiver = Receiver { shared, read_at: 0, lent: 0, out_of_order: 0 };
+    (sender, receiver)
+}
+
+/// GPU back (E) end of the render follower ring.
+pub struct Sender<P, L> {
+    shared: Arc<Shared<P, L>>,
+    write: u64,
+    freed_cache: u64,
+    pushed: u64,
+    max_depth: u64,
+    room_waits: u64,
+}
+
+/// GPURender (R) end of the render follower ring.
+pub struct Receiver<P, L> {
+    shared: Arc<Shared<P, L>>,
+    read_at: u64,
+    lent: u64,
+    out_of_order: u64,
+}
+
+#[inline]
+fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
+    if duration.is_zero() {
+        return ready();
+    }
+    let deadline = Instant::now() + duration;
+    loop {
+        for _ in 0..64 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if Instant::now() >= deadline {
+            return ready();
+        }
+    }
+}
+
+impl<P, L> Sender<P, L> {
+    /// Whether GPURender still has unplayed packets.
+    #[must_use]
+    #[inline]
+    pub fn pending(&self) -> bool {
+        self.pushed != self.shared.played.0.load(Ordering::Acquire)
+    }
+
+    /// Waits until GPURender played every posted packet. Returns whether E parked.
+    pub fn wait(&self) -> bool {
+        self.engine_wait(|| self.shared.played.0.load(Ordering::Acquire) == self.pushed)
+            == Waited::Parked
+    }
+
+    /// Populates the next preallocated slot in-place via `init` and commits it at `position`.
+    /// Returns whether E had to wait for room or for an earlier packet.
+    pub fn emplace(&mut self, position: u64, init: impl FnOnce(&mut P)) -> bool {
+        let waited = self.reserve();
+        let idx = (self.write as usize) & self.shared.mask;
+        let number = self.pushed + 1;
+        {
+            let mut slot = self.shared.slots[idx].lock().unwrap_or_else(PoisonError::into_inner);
+            slot.kind = Kind::Packet;
+            slot.number = number;
+            slot.position = position;
+            slot.lent = None;
+            init(&mut slot.packet);
+        }
+        self.commit(number, position);
+        waited
+    }
+
+    /// Posts a packet value at `position`. Returns whether E had to wait.
+    pub fn post(&mut self, position: u64, packet: P) -> bool {
+        self.emplace(position, move |slot| *slot = packet)
+    }
+
+    /// Runs `lent` synchronously on GPURender once all earlier packets are played, waiting until
+    /// `on_lent(lent)` completes and drops `lent`. Returns whether E parked.
+    pub fn lend(&mut self, position: u64, lent: L) -> bool {
+        let _ = self.reserve();
+        let idx = (self.write as usize) & self.shared.mask;
+        let number = self.pushed + 1;
+        {
+            let mut slot = self.shared.slots[idx].lock().unwrap_or_else(PoisonError::into_inner);
+            slot.kind = Kind::Lent;
+            slot.number = number;
+            slot.position = position;
+            slot.lent = Some(lent);
+        }
+        self.commit(number, position);
+        self.engine_wait(|| self.shared.played.0.load(Ordering::Acquire) >= number)
+            == Waited::Parked
+    }
+
+    /// Posts the stop sentinel so [`Receiver::play_next`] returns [`Kind::Stop`].
+    pub fn stop(&mut self) {
+        let _ = self.reserve();
+        let idx = (self.write as usize) & self.shared.mask;
+        let number = self.pushed + 1;
+        {
+            let mut slot = self.shared.slots[idx].lock().unwrap_or_else(PoisonError::into_inner);
+            slot.kind = Kind::Stop;
+            slot.number = number;
+            slot.position = u64::MAX;
+            slot.lent = None;
+        }
+        self.commit(number, u64::MAX);
+    }
+
+    /// The ring position of the oldest packet R has not finished, or `u64::MAX` when idle.
+    #[must_use]
+    #[inline]
+    pub fn floor(&self) -> u64 {
+        self.shared.floor()
+    }
+
+    /// Number of the last packet posted.
+    #[must_use]
+    #[inline]
+    pub const fn pushed(&self) -> u64 {
+        self.pushed
+    }
+
+    /// Number of the last packet finished by R.
+    #[must_use]
+    #[inline]
+    pub fn played(&self) -> u64 {
+        self.shared.played()
+    }
+
+    /// Maximum observed queue depth.
+    #[must_use]
+    #[inline]
+    pub const fn max_depth(&self) -> u64 {
+        self.max_depth
+    }
+
+    /// Number of times E waited for ring space.
+    #[must_use]
+    #[inline]
+    pub const fn room_waits(&self) -> u64 {
+        self.room_waits
+    }
+
+    /// Accesses the render wake signal.
+    #[must_use]
+    pub fn render_wake(&self) -> &Arc<WakeSignal> {
+        &self.shared.r_wake
+    }
+
+    fn reserve(&mut self) -> bool {
+        let mut waited = false;
+        if !self.shared.ahead {
+            waited |= self
+                .engine_wait(|| self.shared.played.0.load(Ordering::Acquire) == self.pushed)
+                != Waited::No;
+        }
+        if self.write - self.freed_cache >= self.shared.capacity as u64 {
+            let shared = &self.shared;
+            let write = self.write;
+            let capacity = shared.capacity as u64;
+            let mut freed_cache = self.freed_cache;
+            let wait_result = self.engine_wait(|| {
+                freed_cache = shared.freed.0.load(Ordering::Acquire);
+                write - freed_cache < capacity
+            });
+            self.freed_cache = freed_cache;
+            if wait_result != Waited::No {
+                self.room_waits += 1;
+                waited = true;
+            }
+        }
+        waited
+    }
+
+    fn commit(&mut self, number: u64, position: u64) {
+        self.pushed = number;
+        self.shared.positions[(number as usize) & self.shared.mask]
+            .store(position, Ordering::Release);
+        self.write += 1;
+        if (number & 63) == 0 {
+            let depth = number - self.shared.played.0.load(Ordering::Relaxed);
+            if depth > self.max_depth {
+                self.max_depth = depth;
+            }
+        }
+        // Position before count: `floor()` reads it after an Acquire of `sent_packets`.
+        self.shared.sent_packets.0.store(number, Ordering::Release);
+        self.shared.sent.0.store(self.write, Ordering::SeqCst);
+        self.shared.wake_render();
+    }
+
+    fn engine_wait(&self, mut ready: impl FnMut() -> bool) -> Waited {
+        if ready() {
+            return Waited::No;
+        }
+        if poll_until(&mut ready, self.shared.engine_spin) {
+            return Waited::Polled;
+        }
+        self.shared.e_wake.park_until(ready);
+        Waited::Parked
+    }
+}
+
+impl<P, L> Receiver<P, L> {
+    /// Takes the next entry (waiting for one), plays it with `on_entry`, and retires it.
+    /// Returns its [`Kind`].
+    pub fn play_next(
+        &mut self,
+        wake_flag: Option<&AtomicBool>,
+        mut before_sleep: impl FnMut(),
+        mut on_entry: impl FnMut(Entry<'_, P, L>),
+    ) -> Kind {
+        loop {
+            if wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Kind::Wake;
+            }
+            if self.shared.sent.0.load(Ordering::Acquire) == self.read_at {
+                if self.render_wait(wake_flag, &mut before_sleep) {
+                    return Kind::Wake;
+                }
+                continue;
+            }
+            let idx = (self.read_at as usize) & self.shared.mask;
+            let (kind, number) = {
+                let mut slot =
+                    self.shared.slots[idx].lock().unwrap_or_else(PoisonError::into_inner);
+                let kind = slot.kind;
+                let number = slot.number;
+                if number != self.shared.played.0.load(Ordering::Relaxed) + 1 {
+                    self.out_of_order += 1;
+                }
+                match kind {
+                    Kind::Packet => on_entry(Entry::Packet(&mut slot.packet)),
+                    Kind::Lent => {
+                        self.lent += 1;
+                        if let Some(lent) = slot.lent.take() {
+                            on_entry(Entry::Lent(lent));
+                        }
+                    }
+                    Kind::Stop | Kind::Wake => {}
+                }
+                (kind, number)
+            };
+            self.read_at += 1;
+            self.shared.freed.0.store(self.read_at, Ordering::Release);
+            self.shared.played.0.store(number, Ordering::SeqCst);
+            self.shared.wake_engine();
+            return kind;
+        }
+    }
+
+    /// Ring position of the oldest unfinished packet, or `u64::MAX` when idle.
+    #[must_use]
+    #[inline]
+    pub fn floor(&self) -> u64 {
+        self.shared.floor()
+    }
+
+    /// Number of the last packet finished.
+    #[must_use]
+    #[inline]
+    pub fn played(&self) -> u64 {
+        self.shared.played()
+    }
+
+    /// Count of lent operations executed.
+    #[must_use]
+    #[inline]
+    pub const fn lent_count(&self) -> u64 {
+        self.lent
+    }
+
+    /// Must be 0: count of packets received out of sequence.
+    #[must_use]
+    #[inline]
+    pub const fn out_of_order(&self) -> u64 {
+        self.out_of_order
+    }
+
+    fn render_wait(&self, wake_flag: Option<&AtomicBool>, before_sleep: &mut impl FnMut()) -> bool {
+        let is_ready = || {
+            self.shared.sent.0.load(Ordering::Acquire) != self.read_at
+                || wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        if poll_until(is_ready, self.shared.render_spin) {
+            return wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+                && self.shared.sent.0.load(Ordering::Acquire) == self.read_at;
+        }
+        before_sleep();
+        self.shared.r_wake.park_once_unless(|| {
+            self.shared.sent.0.load(Ordering::SeqCst) != self.read_at
+                || wake_flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
+        });
+        wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+            && self.shared.sent.0.load(Ordering::Acquire) == self.read_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn follower_plays_packets_and_lent_calls_in_order() {
+        let (mut tx, mut rx) =
+            follower::<Vec<u32>, u32>(Config { slots: 16, ahead: true, ..Config::default() });
+        let worker = std::thread::spawn(move || {
+            let mut log = Vec::new();
+            loop {
+                let kind = rx.play_next(
+                    None,
+                    || {},
+                    |entry| match entry {
+                        Entry::Packet(pkt) => log.extend_from_slice(pkt),
+                        Entry::Lent(val) => log.push(val),
+                    },
+                );
+                if kind == Kind::Stop {
+                    break;
+                }
+            }
+            assert_eq!(rx.out_of_order(), 0);
+            assert_eq!(rx.lent_count(), 2);
+            log
+        });
+
+        let mut expected = Vec::new();
+        for i in 0..100_u32 {
+            tx.emplace(u64::from(i) + 1, |slot| {
+                slot.clear();
+                slot.push(i);
+            });
+            expected.push(i);
+            if i == 30 || i == 75 {
+                let marker = 10_000 + i;
+                tx.lend(u64::from(i) + 1, marker);
+                expected.push(marker);
+                assert!(!tx.pending());
+            }
+        }
+        tx.wait();
+        assert_eq!(tx.floor(), u64::MAX);
+        tx.stop();
+        assert_eq!(worker.join().unwrap(), expected);
+    }
+}

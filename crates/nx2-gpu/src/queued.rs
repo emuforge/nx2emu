@@ -703,6 +703,13 @@ impl Queue {
         }
     }
 
+    pub(crate) fn draw_indirect(&mut self, state: &mut State<'_>) {
+        match self.here() {
+            Some(renderer) => renderer.draw_indirect(state),
+            None => log::missing("DrawIndirect"),
+        }
+    }
+
     pub(crate) fn draw_texture(&mut self, state: &mut State<'_>) {
         match self.here() {
             Some(renderer) => renderer.draw_texture(state),

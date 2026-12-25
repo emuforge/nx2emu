@@ -22,6 +22,7 @@ use crate::memory_manager::GPUVAddr;
 use crate::nx2::{ACQUIRE_EQUAL, ACQUIRE_GEQUAL, ACQUIRE_MASK, MAX_WAITERS, WRITE_LONG, matches};
 use crate::nx2_fast_draw::{self, Reason};
 use crate::query_cache::types::{QueryPropertiesFlags, QueryType};
+use crate::split::AcquireCheck;
 
 /// `Gf100BindClassMask`.
 const GF100_BIND_CLASS_MASK: u32 = 0xffff;
@@ -65,6 +66,8 @@ pub(crate) struct PendingAcquire {
     since: Instant,
     /// When it last released fences.
     last_fences: Instant,
+    /// When it last drained the split back (`CanResumeAcquire` 1 ms safety valve).
+    last_drain: Instant,
     /// The 2 s warning was logged.
     reported: bool,
 }
@@ -143,9 +146,6 @@ impl Context<'_> {
 
     /// `acquire.Matches(ReadSemaphoreWord(..))`.
     fn is_acquired(&mut self, acquire: &PendingAcquire) -> bool {
-        if self.is_front() {
-            return self.front_is_acquired(acquire.address, acquire.operation, acquire.value);
-        }
         // A renderer that is not written after Lichii's may have to finish its work for the word. A value that only goes up
         // and is there already stays reached without that.
         if !self.shared.renderer.is_rasterizer() && acquire.operation == ACQUIRE_GEQUAL {
@@ -167,6 +167,58 @@ impl Context<'_> {
         if self.shared.semaphores.latched(owner) {
             return true;
         }
+        if self.is_front() {
+            let mut valve = false;
+            match self.front_check_acquire(acquire.address, acquire.operation, acquire.value, true)
+            {
+                AcquireCheck::MetByQueued(release) => {
+                    if let Some(split) = &mut self.shared.split {
+                        split.writes.note_sync(release);
+                    }
+                    return true;
+                }
+                AcquireCheck::Met => return true,
+                AcquireCheck::NotMet => {
+                    if self.shared.semaphores.latched(owner) {
+                        return true;
+                    }
+                    if acquire.last_drain.elapsed() < Duration::from_millis(1) {
+                        return false;
+                    }
+                    valve = true;
+                }
+                AcquireCheck::Drain => {}
+            }
+            let current = self.front_drain_and_read_semaphore(acquire.address);
+            if self.shared.semaphores.latched(owner) || acquire.matches(current) {
+                return true;
+            }
+            let now = Instant::now();
+            if now - acquire.last_fences >= Duration::from_millis(1) {
+                if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                    pending.last_fences = now;
+                }
+                self.front_release_fences(false);
+                if self.shared.semaphores.latched(owner)
+                    || acquire.matches(self.front_drain_and_read_semaphore(acquire.address))
+                {
+                    return true;
+                }
+            }
+            if !acquire.reported && acquire.since.elapsed() > Duration::from_secs(2) {
+                if let Some(pending) = &mut self.channel.puller.pending_acquire {
+                    pending.reported = true;
+                }
+                let PendingAcquire { address, value, operation, .. } = acquire;
+                log::error(format_args!(
+                    "Channel {owner} waits on semaphore {address:#x} (op {operation}, {value:#x}, now {current:#x}) for 2 s"
+                ));
+            }
+            if valve && let Some(pending) = &mut self.channel.puller.pending_acquire {
+                pending.last_drain = Instant::now();
+            }
+            return false;
+        }
         let is_met = self.is_acquired(&acquire);
         if self.shared.semaphores.latched(owner) || is_met {
             return true;
@@ -179,14 +231,7 @@ impl Context<'_> {
             if let Some(pending) = &mut self.channel.puller.pending_acquire {
                 pending.last_fences = now;
             }
-            let PendingAcquire { address, operation, value, .. } = acquire;
-            if self.is_front() {
-                if self.front_kick(address, operation, value) {
-                    return true;
-                }
-            } else {
-                self.release_fences(true);
-            }
+            self.release_fences(true);
             if self.shared.semaphores.latched(owner) || self.is_acquired(&acquire) {
                 return true;
             }
@@ -288,14 +333,62 @@ impl Context<'_> {
         }
         self.shared.counts.acquires += 1;
         let now = Instant::now();
-        let acquire = PendingAcquire {
+        let mut acquire = PendingAcquire {
             address,
             value: payload,
             operation,
             since: now,
             last_fences: now,
+            last_drain: now,
             reported: false,
         };
+        if self.is_front() {
+            let check = self.front_check_acquire(address, operation, payload, false);
+            match check {
+                AcquireCheck::MetByQueued(release) => {
+                    if let Some(split) = &mut self.shared.split {
+                        split.writes.note_sync(release);
+                    }
+                    self.shared.note_fast_draw_sync();
+                    return;
+                }
+                AcquireCheck::Met => {
+                    self.shared.note_fast_draw_sync();
+                    return;
+                }
+                AcquireCheck::Drain => {
+                    if acquire.matches(self.front_drain_and_read_semaphore(address)) {
+                        self.shared.note_fast_draw_sync();
+                        return;
+                    }
+                }
+                AcquireCheck::NotMet => {}
+            }
+            let owner = self.channel.id;
+            if let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
+                && !self.shared.semaphores.add(owner, device, payload, operation)
+            {
+                log::error(format_args!(
+                    "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
+                ));
+            }
+            if check == AcquireCheck::Drain {
+                self.front_release_fences(true);
+                if self.shared.semaphores.latched(owner)
+                    || acquire.matches(self.front_drain_and_read_semaphore(address))
+                {
+                    return self.shared.semaphores.remove(owner);
+                }
+            } else if self.shared.semaphores.latched(owner) {
+                return self.shared.semaphores.remove(owner);
+            }
+            acquire.last_drain = Instant::now();
+            self.shared.counts.holds += 1;
+            self.channel.puller.pending_acquire = Some(acquire);
+            self.channel.hold = Some(Hold::Memory { at: address, how: operation, payload });
+            self.channel.dma_pusher.suspensions.fetch_add(1, Ordering::Release);
+            return;
+        }
         if self.is_acquired(&acquire) {
             // Found met: the CPU may have rewritten what the next draws read before it released.
             self.shared.note_fast_draw_sync();
@@ -311,10 +404,7 @@ impl Context<'_> {
                 "Channel {owner} waits on semaphore {address:#x} unlatched: {MAX_WAITERS} channels wait"
             ));
         }
-        // The back releases them by itself.
-        if !self.is_front() {
-            self.release_fences(true);
-        }
+        self.release_fences(true);
         if self.shared.semaphores.latched(owner) || self.is_acquired(&acquire) {
             return self.shared.semaphores.remove(owner);
         }

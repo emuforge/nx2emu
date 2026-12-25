@@ -132,7 +132,11 @@ impl Context<'_> {
             return None;
         }
         let device = self.runs(at, count * 4).whole(count * 4)?;
-        let slot = self.shared.split.as_ref()?.view.acquire_list_slot()?;
+        let split = self.shared.split.as_ref()?;
+        if !split.ring.ran(split.writes.last_mapping_change()) {
+            return None;
+        }
+        let slot = split.view.acquire_list_slot()?;
         let words: Vec<u32> = (0..count as u32).map(|word| placeholder(slot, word)).collect();
         let data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
         let is_moved = self.follow(method, &words, true, &data_ram).is_some();
@@ -252,10 +256,7 @@ impl Context<'_> {
         for (write, place) in run.methods.into_iter().zip(places) {
             self.kepler_compute_call_method(write.to as usize, write.word.value, true, data_ram);
             if let (Some(device), Some(split)) = (place, &mut self.shared.split) {
-                let value = write.word.value;
-                split.defer(move |context| {
-                    context.shared.renderer.nx2_note_owed_list_word(device, value);
-                });
+                split.ring.note_owed_list_word(device, write.word.value);
             }
             hold(&mut self.channel.front.list_words.registers, write);
         }
@@ -336,11 +337,9 @@ impl Context<'_> {
         let Some(split) = self.shared.split.as_mut().filter(|_| !dropped.is_empty()) else {
             return;
         };
-        split.defer(move |context| {
-            for slot in dropped {
-                context.shared.renderer.nx2_release_list_slot(slot);
-            }
-        });
+        for slot in dropped {
+            split.ring.release_list_slot(slot);
+        }
     }
 
     /// The channel goes.

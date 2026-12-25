@@ -1,25 +1,38 @@
-//! The queue between the two halves of the graphics thread (`GpuSplit` in `video_core/gpu_split.h` and `.cpp` of Lichii): what
-//! the front reads from command lists, for the back to do in this order.
+//! The queue between the two halves of the graphics thread (`GpuSplit` in `video_core/gpu_split.h`
+//! and `.cpp` of Lichii): a cache-line isolated lock-free SPSC ring of recycled batches with
+//! coalesced 3D state writes (`StateBlock`), constant buffer writes (`CbData`), constant buffer
+//! binds (`CbBind`), and instanced draws (`AddInstances`), zero per-send heap allocations, and
+//! spin-then-park wakeups.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
-//
-// Different from the C++: entries go over in batches, and no side spins. A side without work sleeps until the other wakes it.
-// Besides the entries in their order there are urgent calls, which the back takes between two batches.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::classes::Class;
+use crate::memory_manager::DAddr;
+use crate::renderer::Dirty;
 
 /// `PublishEvery`: entries that go over together while the back has something to do.
 const TOGETHER: usize = 256;
 /// `PublishAfterWait`: the same for a back that waits for work.
 const AFTER_WAIT: usize = 8;
-/// Batches there are. The front waits when the back has them all.
-const BATCHES: usize = 64;
+/// Power-of-two number of batch slots in the SPSC ring.
+const RING_SLOTS: usize = 64;
+const RING_MASK: usize = RING_SLOTS - 1;
+/// Max registers coalesced into one `StateBlock` entry (matches Lichii's 128-reg block).
+const MAX_STATE_BLOCK: u16 = 128;
+/// Max words coalesced into one `CbData` entry (matches Lichii's 64-word block).
+const MAX_CB_BLOCK: u16 = 64;
+/// Spin budget before parking in the kernel.
+const SPIN_BUDGET: Duration = Duration::from_micros(30);
+
+/// Cache-line padded wrapper preventing false sharing between producer and consumer atomics.
+#[repr(align(128))]
+struct CachePadded<U>(U);
 
 /// Something the back does with its state `T`.
 pub(crate) type Call<T> = Box<dyn FnOnce(&mut T) + Send>;
@@ -29,76 +42,164 @@ pub(crate) enum Entry<T> {
     /// The entries behind it are for this channel.
     Channel(i32),
     /// A method of a class.
-    Method {
-        class: Class,
-        method: u16,
-        argument: u32,
-        is_last_call: bool,
-    },
+    Method { class: Class, method: u16, argument: u32, is_last_call: bool },
     /// Words for one method. They are the next `count` of [`Batch::words`].
-    Multi {
-        class: Class,
-        method: u16,
-        count: u32,
-        pending: u32,
+    Multi { class: Class, method: u16, count: u32, pending: u32 },
+    /// Coalesced block of non-executable 3D state register writes (`Kind::State`).
+    /// Packed `(method as u64) | ((value as u64) << 32)` words live in `Batch::state_writes[start..start+count]`.
+    StateBlock {
+        start: u32,
+        count: u16,
+        dirty_bits: [u64; 4],
+        has_fast_draw_break: bool,
+        first_break_method: u32,
+        groups: Dirty,
     },
+    /// Coalesced block of constant buffer data writes (`Kind::CbData`).
+    /// Words live in `Batch::cb_words[start..start+count]`.
+    CbData { base_offset: u32, start: u32, count: u16, draw_pending: bool },
+    /// Fast constant buffer bind (`Kind::CbBind`).
+    CbBind { stage: u8, raw_config: u32, draw_pending: bool },
+    /// Coalesced `draw.begin(Subsequent)` instances (`Kind::AddInstances`).
+    AddInstances { count: u32, topology: u32 },
     /// `FinishFrontMacro`: a macro of the 3D class that sent draws has ended.
     EndOfMacro,
+    /// Zero-alloc inline `nx2_fast_draw::break_unsplit(Reason::Call)`.
+    FastDrawBreak,
+    /// Zero-alloc inline `nx2_fast_draw::note_sync()`.
+    FastDrawSync,
+    /// Zero-alloc inline `renderer.nx2_note_owed_list_word(device, value)`.
+    NoteOwedListWord { device: DAddr, value: u32 },
+    /// Zero-alloc inline `renderer.nx2_release_list_slot(slot)`.
+    ReleaseListSlot(u32),
+    /// General deferred closure (rare control-plane operations).
     Call(Call<T>),
 }
 
 pub(crate) struct Batch<T> {
     pub entries: Vec<Entry<T>>,
     pub words: Vec<u32>,
+    pub state_writes: Vec<u64>,
+    pub cb_words: Vec<u32>,
     /// The position behind its last entry.
     end: u64,
 }
 
 impl<T> Default for Batch<T> {
     fn default() -> Self {
-        Self { entries: Vec::with_capacity(TOGETHER), words: Vec::new(), end: 0 }
+        Self {
+            entries: Vec::with_capacity(TOGETHER),
+            words: Vec::new(),
+            state_writes: Vec::with_capacity(256),
+            cb_words: Vec::with_capacity(128),
+            end: 0,
+        }
+    }
+}
+
+impl<T> Batch<T> {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.words.clear();
+        self.state_writes.clear();
+        self.cb_words.clear();
+        self.end = 0;
+    }
+}
+
+/// Lock-free wake primitive: hot path checks a single `SeqCst` atomic bool with zero mutex locks.
+#[repr(align(128))]
+struct Wake {
+    sleeping: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        Self { sleeping: AtomicBool::new(false), lock: Mutex::new(()), cv: Condvar::new() }
+    }
+}
+
+impl Wake {
+    #[inline]
+    fn notify_if_sleeping(&self) {
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.cv.notify_all();
+        }
     }
 }
 
 /// What both sides see.
 struct Common<T> {
+    /// Work ring slots: written by front at `published & RING_MASK`, taken by back at `taken & RING_MASK`.
+    work_slots: Box<[Mutex<Option<Batch<T>>>]>,
+    /// Free recycled batch ring: returned by back at `free_head & RING_MASK`, popped by front at `free_tail & RING_MASK`.
+    free_slots: Box<[Mutex<Option<Batch<T>>>]>,
+    /// Producer-side published batch count.
+    published: CachePadded<AtomicU64>,
+    /// Producer-side popped free-batch count.
+    free_tail: CachePadded<AtomicU64>,
+    /// Consumer-side taken batch count.
+    taken: CachePadded<AtomicU64>,
+    /// Consumer-side returned free-batch count.
+    free_head: CachePadded<AtomicU64>,
     /// Calls with the position that each comes behind, at the earliest.
     urgent: Mutex<Vec<(u64, Call<T>)>>,
     has_urgent: AtomicBool,
     /// The position up to which the back did everything.
-    consumed: AtomicU64,
+    consumed: CachePadded<AtomicU64>,
     /// The back has nothing to do.
     is_idle: AtomicBool,
     /// The front sleeps until there is something to do.
     front_sleeps: AtomicBool,
+    /// The front end was dropped.
+    front_gone: AtomicBool,
     /// The back's thread has ended.
     is_gone: AtomicBool,
     /// The position that the front sleeps for, or `u64::MAX`.
     target: AtomicU64,
-    lock: Mutex<()>,
-    reached: Condvar,
-}
-
-impl<T> Default for Common<T> {
-    fn default() -> Self {
-        Self {
-            urgent: Mutex::default(),
-            has_urgent: AtomicBool::new(false),
-            consumed: AtomicU64::new(0),
-            is_idle: AtomicBool::new(false),
-            front_sleeps: AtomicBool::new(false),
-            is_gone: AtomicBool::new(false),
-            target: AtomicU64::new(u64::MAX),
-            lock: Mutex::new(()),
-            reached: Condvar::new(),
-        }
-    }
+    back_wake: Wake,
+    front_wake: Wake,
 }
 
 impl<T> Common<T> {
-    fn wake(&self) {
-        drop(self.lock.lock().unwrap_or_else(PoisonError::into_inner));
-        self.reached.notify_all();
+    fn new() -> Self {
+        let work_slots =
+            (0..RING_SLOTS).map(|_| Mutex::new(None)).collect::<Vec<_>>().into_boxed_slice();
+        let free_slots = (0..RING_SLOTS)
+            .map(|i| Mutex::new(if i < RING_SLOTS - 1 { Some(Batch::default()) } else { None }))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            work_slots,
+            free_slots,
+            published: CachePadded(AtomicU64::new(0)),
+            free_tail: CachePadded(AtomicU64::new(0)),
+            taken: CachePadded(AtomicU64::new(0)),
+            free_head: CachePadded(AtomicU64::new((RING_SLOTS - 1) as u64)),
+            urgent: Mutex::default(),
+            has_urgent: AtomicBool::new(false),
+            consumed: CachePadded(AtomicU64::new(0)),
+            is_idle: AtomicBool::new(false),
+            front_sleeps: AtomicBool::new(false),
+            front_gone: AtomicBool::new(false),
+            is_gone: AtomicBool::new(false),
+            target: AtomicU64::new(u64::MAX),
+            back_wake: Wake::default(),
+            front_wake: Wake::default(),
+        }
+    }
+
+    #[inline]
+    fn wake_front(&self) {
+        self.front_wake.notify_if_sleeping();
+    }
+
+    #[inline]
+    fn wake_back(&self) {
+        self.back_wake.notify_if_sleeping();
     }
 }
 
@@ -108,39 +209,44 @@ pub(crate) struct Front<T> {
     /// Behind the last entry sent, handed over or not.
     position: u64,
     channel: Option<i32>,
-    batches: Sender<Batch<T>>,
-    free: Receiver<Batch<T>>,
+    write_seq: u64,
+    free_read_seq: u64,
     common: Arc<Common<T>>,
 }
 
 /// The back's end.
 pub(crate) struct Back<T> {
-    batches: Receiver<Batch<T>>,
-    free: Sender<Batch<T>>,
+    read_seq: u64,
+    free_write_seq: u64,
     common: Arc<Common<T>>,
 }
 
 /// Both ends of a new queue.
 pub(crate) fn ring<T>() -> (Front<T>, Back<T>) {
-    let ((batches, work), (free, returned)) = (channel(), channel());
-    for _ in 1..BATCHES {
-        // The other end is in this function.
-        let _ = free.send(Batch::default());
-    }
-    let common = Arc::<Common<T>>::default();
+    let common = Arc::new(Common::<T>::new());
     let front = Front {
         batch: Batch::default(),
         position: 0,
         channel: None,
-        batches,
-        free: returned,
+        write_seq: 0,
+        free_read_seq: 0,
         common: common.clone(),
     };
-    (front, Back { batches: work, free, common })
+    let back = Back { read_seq: 0, free_write_seq: (RING_SLOTS - 1) as u64, common };
+    (front, back)
+}
+
+impl<T> Drop for Front<T> {
+    fn drop(&mut self) {
+        self.publish();
+        self.common.front_gone.store(true, Ordering::SeqCst);
+        self.common.wake_back();
+    }
 }
 
 impl<T> Front<T> {
     /// `Position`: once the back [ran](Self::ran) this, it did all that was sent so far.
+    #[inline]
     pub const fn position(&self) -> u64 {
         self.position
     }
@@ -150,11 +256,13 @@ impl<T> Front<T> {
     }
 
     /// How far the back is.
+    #[inline]
     pub fn last_run(&self) -> u64 {
-        self.common.consumed.load(Ordering::Acquire)
+        self.common.consumed.0.load(Ordering::Acquire)
     }
 
     /// `Ran`: whether the back did everything before a position.
+    #[inline]
     pub fn ran(&self, position: u64) -> bool {
         self.last_run() >= position
     }
@@ -164,13 +272,137 @@ impl<T> Front<T> {
         self.push(Entry::EndOfMacro);
     }
 
+    /// Zero-alloc fast draw break.
+    pub fn fast_draw_break(&mut self) {
+        self.push(Entry::FastDrawBreak);
+    }
+
+    /// Zero-alloc fast draw sync.
+    pub fn fast_draw_sync(&mut self) {
+        self.push(Entry::FastDrawSync);
+    }
+
+    /// Zero-alloc owed list word notification.
+    pub fn note_owed_list_word(&mut self, device: DAddr, value: u32) {
+        self.push(Entry::NoteOwedListWord { device, value });
+    }
+
+    /// Zero-alloc list slot release.
+    pub fn release_list_slot(&mut self, slot: u32) {
+        self.push(Entry::ReleaseListSlot(slot));
+    }
+
+    #[inline]
+    fn maybe_publish(&mut self) {
+        let count = self.batch.entries.len();
+        if count >= TOGETHER
+            || self.batch.state_writes.len() >= 1024
+            || self.batch.cb_words.len() >= 1024
+            || (count >= AFTER_WAIT && self.common.is_idle.load(Ordering::Relaxed))
+        {
+            self.publish();
+        }
+    }
+
     fn push(&mut self, entry: Entry<T>) {
         self.batch.entries.push(entry);
         self.position += 1;
-        let count = self.batch.entries.len();
-        if count >= TOGETHER || count >= AFTER_WAIT && self.common.is_idle.load(Ordering::Relaxed) {
-            self.publish();
+        self.maybe_publish();
+    }
+
+    /// Coalesced non-executable 3D state register write (`GpuSplit::StateWrite`).
+    pub fn state_write(
+        &mut self,
+        method: usize,
+        value: u32,
+        dirty0: u8,
+        dirty1: u8,
+        breaks_fast_draw: bool,
+        groups: Dirty,
+    ) {
+        let packed = (method as u64) | (u64::from(value) << 32);
+        let d0_word = (dirty0 >> 6) as usize;
+        let d0_bit = 1_u64 << (dirty0 & 63);
+        let d1_word = (dirty1 >> 6) as usize;
+        let d1_bit = 1_u64 << (dirty1 & 63);
+        if let Some(Entry::StateBlock {
+            count,
+            dirty_bits,
+            has_fast_draw_break,
+            first_break_method,
+            groups: block_groups,
+            ..
+        }) = self.batch.entries.last_mut()
+            && *count < MAX_STATE_BLOCK
+        {
+            self.batch.state_writes.push(packed);
+            *count += 1;
+            dirty_bits[d0_word] |= d0_bit;
+            dirty_bits[d1_word] |= d1_bit;
+            *block_groups = *block_groups | groups;
+            if breaks_fast_draw && !*has_fast_draw_break {
+                *has_fast_draw_break = true;
+                *first_break_method = method as u32;
+            }
+            self.position += 1;
+            self.maybe_publish();
+            return;
         }
+        let start = self.batch.state_writes.len() as u32;
+        self.batch.state_writes.push(packed);
+        let mut dirty_bits = [0_u64; 4];
+        dirty_bits[d0_word] |= d0_bit;
+        dirty_bits[d1_word] |= d1_bit;
+        self.push(Entry::StateBlock {
+            start,
+            count: 1,
+            dirty_bits,
+            has_fast_draw_break: breaks_fast_draw,
+            first_break_method: if breaks_fast_draw { method as u32 } else { 0 },
+            groups,
+        });
+    }
+
+    /// Coalesced constant buffer data write (`GpuSplit::CbDataWrite`).
+    pub fn cb_data_write(&mut self, base_offset: u32, word: u32, draw_pending: bool) {
+        if let Some(Entry::CbData {
+            base_offset: prev_offset,
+            count,
+            draw_pending: prev_pending,
+            ..
+        }) = self.batch.entries.last_mut()
+            && *count < MAX_CB_BLOCK
+            && *prev_pending == draw_pending
+            && prev_offset.wrapping_add(u32::from(*count) * 4) == base_offset
+        {
+            self.batch.cb_words.push(word);
+            *count += 1;
+            self.position += 1;
+            self.maybe_publish();
+            return;
+        }
+        let start = self.batch.cb_words.len() as u32;
+        self.batch.cb_words.push(word);
+        self.push(Entry::CbData { base_offset, start, count: 1, draw_pending });
+    }
+
+    /// Fast constant buffer bind (`GpuSplit::CbBind`).
+    pub fn cb_bind(&mut self, stage: usize, raw_config: u32, draw_pending: bool) {
+        self.push(Entry::CbBind { stage: stage as u8, raw_config, draw_pending });
+    }
+
+    /// Coalesced `draw.begin(Subsequent)` instances (`GpuSplit::AddInstances`).
+    pub fn add_instances(&mut self, topology: u32) {
+        if let Some(Entry::AddInstances { count, topology: prev_topo }) =
+            self.batch.entries.last_mut()
+            && *prev_topo == topology
+        {
+            *count += 1;
+            self.position += 1;
+            self.maybe_publish();
+            return;
+        }
+        self.push(Entry::AddInstances { count: 1, topology });
     }
 
     /// What is sent after this is for a channel.
@@ -205,11 +437,77 @@ impl<T> Front<T> {
         }
     }
 
+    fn take_free_batch(&mut self) -> Batch<T> {
+        let common = &self.common;
+        // Fast path: check if a recycled batch is ready.
+        if self.free_read_seq == common.free_head.0.load(Ordering::Acquire) {
+            if common.is_gone.load(Ordering::Acquire) {
+                return Batch::default();
+            }
+            let spin_deadline = Instant::now() + SPIN_BUDGET;
+            loop {
+                for _ in 0..16 {
+                    if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
+                        || common.is_gone.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+                if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
+                    || common.is_gone.load(Ordering::Acquire)
+                    || Instant::now() >= spin_deadline
+                {
+                    break;
+                }
+            }
+            if self.free_read_seq == common.free_head.0.load(Ordering::Acquire) {
+                let mut guard =
+                    common.front_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                common.front_wake.sleeping.store(true, Ordering::SeqCst);
+                while self.free_read_seq == common.free_head.0.load(Ordering::SeqCst)
+                    && !common.is_gone.load(Ordering::SeqCst)
+                {
+                    guard =
+                        common.front_wake.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                }
+                common.front_wake.sleeping.store(false, Ordering::Relaxed);
+            }
+            if common.is_gone.load(Ordering::Acquire)
+                && self.free_read_seq == common.free_head.0.load(Ordering::Acquire)
+            {
+                return Batch::default();
+            }
+        }
+        let idx = (self.free_read_seq as usize) & RING_MASK;
+        let batch = common.free_slots[idx]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_default();
+        self.free_read_seq += 1;
+        common.free_tail.0.store(self.free_read_seq, Ordering::Release);
+        batch
+    }
+
     fn hand_over(&mut self) {
+        if self.common.is_gone.load(Ordering::Acquire) {
+            self.batch.clear();
+            return;
+        }
         self.batch.end = self.position;
-        // Without the back there is no batch to wait for either.
-        let next = self.free.recv().unwrap_or_default();
-        let _ = self.batches.send(std::mem::replace(&mut self.batch, next));
+        let next = self.take_free_batch();
+        if self.common.is_gone.load(Ordering::Acquire) {
+            self.batch = next;
+            self.batch.clear();
+            return;
+        }
+        let batch = std::mem::replace(&mut self.batch, next);
+        let idx = (self.write_seq as usize) & RING_MASK;
+        *self.common.work_slots[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
+        self.write_seq += 1;
+        self.common.published.0.store(self.write_seq, Ordering::SeqCst);
+        self.common.wake_back();
     }
 
     /// `WaitUntil`: sleeps until the back did everything before a position. Whether something was left to do.
@@ -220,29 +518,29 @@ impl<T> Front<T> {
         }
         self.publish();
         let common = &self.common;
-        // Brief user-space spin before parking avoids kernel futex sleep/wake latency (~15-30 us)
-        // when the back is just microseconds behind.
-        let spin_deadline = std::time::Instant::now() + Duration::from_micros(30);
+        let spin_deadline = Instant::now() + SPIN_BUDGET;
         loop {
             for _ in 0..16 {
-                if common.consumed.load(Ordering::Acquire) >= position
+                if common.consumed.0.load(Ordering::Acquire) >= position
                     || common.is_gone.load(Ordering::Acquire)
                 {
                     return true;
                 }
                 std::hint::spin_loop();
             }
-            if std::time::Instant::now() >= spin_deadline {
+            if Instant::now() >= spin_deadline {
                 break;
             }
         }
-        let mut guard = common.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = common.front_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
         common.target.store(position, Ordering::SeqCst);
-        while common.consumed.load(Ordering::SeqCst) < position
+        common.front_wake.sleeping.store(true, Ordering::SeqCst);
+        while common.consumed.0.load(Ordering::SeqCst) < position
             && !common.is_gone.load(Ordering::SeqCst)
         {
-            guard = common.reached.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            guard = common.front_wake.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
+        common.front_wake.sleeping.store(false, Ordering::Relaxed);
         common.target.store(u64::MAX, Ordering::SeqCst);
         true
     }
@@ -298,60 +596,92 @@ impl<T> Back<T> {
         self.common.front_sleeps.load(Ordering::Relaxed)
     }
 
-    /// Returns a queued batch immediately without sleeping, or `None` if the channel is empty.
-    pub fn try_next(&mut self) -> Option<Next<T>> {
-        match self.batches.try_recv() {
-            Ok(batch) => Some(Next::Batch(batch)),
-            Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Next::End),
+    #[inline]
+    fn pop_work(&mut self) -> Option<Batch<T>> {
+        if self.read_seq == self.common.published.0.load(Ordering::Acquire) {
+            return None;
         }
+        let idx = (self.read_seq as usize) & RING_MASK;
+        let batch =
+            self.common.work_slots[idx].lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.read_seq += 1;
+        self.common.taken.0.store(self.read_seq, Ordering::Release);
+        batch
+    }
+
+    /// Returns a queued batch immediately without sleeping, or `None` if the ring is empty.
+    pub fn try_next(&mut self) -> Option<Next<T>> {
+        if let Some(batch) = self.pop_work() {
+            return Some(Next::Batch(batch));
+        }
+        if self.common.front_gone.load(Ordering::Acquire)
+            && self.read_seq == self.common.published.0.load(Ordering::Acquire)
+        {
+            return Some(Next::End);
+        }
+        None
     }
 
     /// The next batch. `wait` is how long this sleeps for one, or `None` for as long as it takes.
     pub fn next(&mut self, wait: Option<Duration>) -> Next<T> {
-        if let Ok(batch) = self.batches.try_recv() {
-            return Next::Batch(batch);
+        if let Some(next) = self.try_next() {
+            return next;
         }
         self.common.is_idle.store(true, Ordering::Relaxed);
-        // Spin briefly before parking in the kernel: when the front is actively producing batches,
-        // a 30 us spin avoids hundreds of thousands of futex sleep/wake syscalls per minute.
         let spin_budget = match wait {
-            Some(limit) => limit.min(Duration::from_micros(30)),
-            None => Duration::from_micros(30),
+            Some(limit) => limit.min(SPIN_BUDGET),
+            None => SPIN_BUDGET,
         };
-        let spin_start = std::time::Instant::now();
+        let spin_start = Instant::now();
         let spin_deadline = spin_start + spin_budget;
         loop {
             for _ in 0..16 {
-                match self.batches.try_recv() {
-                    Ok(batch) => {
-                        self.common.is_idle.store(false, Ordering::Relaxed);
-                        return Next::Batch(batch);
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        self.common.is_idle.store(false, Ordering::Relaxed);
-                        return Next::End;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                if let Some(next) = self.try_next() {
+                    self.common.is_idle.store(false, Ordering::Relaxed);
+                    return next;
                 }
+                std::hint::spin_loop();
             }
-            if std::time::Instant::now() >= spin_deadline {
+            if Instant::now() >= spin_deadline {
                 break;
             }
         }
-        let batch = match wait {
-            Some(time) => match time.checked_sub(spin_start.elapsed()) {
-                Some(remaining) if !remaining.is_zero() => self.batches.recv_timeout(remaining),
-                _ => Err(RecvTimeoutError::Timeout),
-            },
-            None => self.batches.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        self.common.is_idle.store(false, Ordering::Relaxed);
-        match batch {
-            Ok(batch) => Next::Batch(batch),
-            Err(RecvTimeoutError::Timeout) => Next::Nothing,
-            Err(RecvTimeoutError::Disconnected) => Next::End,
+        {
+            let common = &self.common;
+            let read_seq = self.read_seq;
+            let mut guard = common.back_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            common.back_wake.sleeping.store(true, Ordering::SeqCst);
+            loop {
+                if read_seq < common.published.0.load(Ordering::SeqCst)
+                    || common.front_gone.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                match wait {
+                    Some(limit) => match limit.checked_sub(spin_start.elapsed()) {
+                        Some(remaining) if !remaining.is_zero() => {
+                            let (g, timeout) = common
+                                .back_wake
+                                .cv
+                                .wait_timeout(guard, remaining)
+                                .unwrap_or_else(PoisonError::into_inner);
+                            guard = g;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    },
+                    None => {
+                        guard =
+                            common.back_wake.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+            }
+            common.back_wake.sleeping.store(false, Ordering::Relaxed);
         }
+        self.common.is_idle.store(false, Ordering::Relaxed);
+        self.try_next().unwrap_or(Next::Nothing)
     }
 
     /// The urgent calls whose position is reached.
@@ -359,7 +689,7 @@ impl<T> Back<T> {
         if !self.common.has_urgent.load(Ordering::SeqCst) {
             return Vec::new();
         }
-        let consumed = self.common.consumed.load(Ordering::Relaxed);
+        let consumed = self.common.consumed.0.load(Ordering::Relaxed);
         let mut urgent = self.common.urgent.lock().unwrap_or_else(PoisonError::into_inner);
         let ready = urgent.extract_if(.., |(after, _)| *after <= consumed);
         let ready = ready.map(|(_, call)| call).collect();
@@ -369,13 +699,18 @@ impl<T> Back<T> {
 
     /// Gives a batch back whose entries are all done.
     pub fn done(&mut self, mut batch: Batch<T>) {
-        self.common.consumed.store(batch.end, Ordering::SeqCst);
-        if self.common.target.load(Ordering::SeqCst) <= batch.end {
-            self.common.wake();
+        let end = batch.end;
+        self.common.consumed.0.store(end, Ordering::SeqCst);
+        batch.clear();
+        let idx = (self.free_write_seq as usize) & RING_MASK;
+        *self.common.free_slots[idx].lock().unwrap_or_else(PoisonError::into_inner) = Some(batch);
+        self.free_write_seq += 1;
+        self.common.free_head.0.store(self.free_write_seq, Ordering::SeqCst);
+        if self.common.target.load(Ordering::SeqCst) <= end
+            || self.common.front_wake.sleeping.load(Ordering::SeqCst)
+        {
+            self.common.wake_front();
         }
-        batch.entries.clear();
-        batch.words.clear();
-        let _ = self.free.send(batch);
     }
 }
 
@@ -387,7 +722,7 @@ impl<T> Drop for Back<T> {
         let calls = std::mem::take(&mut *urgent);
         drop(urgent);
         drop(calls);
-        self.common.wake();
+        self.common.wake_front();
     }
 }
 
@@ -415,7 +750,25 @@ mod tests {
                             seen.extend(&batch.words[at..at + count as usize]);
                             at += count as usize;
                         }
-                        Entry::EndOfMacro => {}
+                        Entry::StateBlock { start, count, .. } => {
+                            let slice = &batch.state_writes
+                                [start as usize..start as usize + count as usize];
+                            for &packed in slice {
+                                seen.push((packed >> 32) as u32);
+                            }
+                        }
+                        Entry::CbData { start, count, .. } => {
+                            seen.extend(
+                                &batch.cb_words[start as usize..start as usize + count as usize],
+                            );
+                        }
+                        Entry::CbBind { raw_config, .. } => seen.push(raw_config),
+                        Entry::AddInstances { count, .. } => seen.push(count),
+                        Entry::EndOfMacro
+                        | Entry::FastDrawBreak
+                        | Entry::FastDrawSync
+                        | Entry::NoteOwedListWord { .. }
+                        | Entry::ReleaseListSlot(_) => {}
                         Entry::Call(f) => f(&mut seen),
                     }
                 }
@@ -450,6 +803,22 @@ mod tests {
         front.publish();
         drop(front);
         assert_eq!(thread.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn coalesced_state_cb_and_instances_preserve_order_and_values() {
+        let (mut front, thread) = start();
+        front.state_write(10, 100, 1, 2, false, Dirty::ALL);
+        front.state_write(11, 200, 3, 0, true, Dirty::TARGETS);
+        front.cb_data_write(0, 300, false);
+        front.cb_data_write(4, 400, false);
+        front.cb_bind(0, 500, false);
+        front.add_instances(4);
+        front.add_instances(4);
+        front.add_instances(4);
+        front.publish();
+        drop(front);
+        assert_eq!(thread.join().unwrap(), vec![100, 200, 300, 400, 500, 3]);
     }
 
     #[test]

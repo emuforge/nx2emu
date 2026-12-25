@@ -18,6 +18,7 @@ use crate::counters::Counters;
 use crate::device_ranges::DeviceRanges;
 use crate::dma_pusher::CommandList;
 use crate::gpu::{Channel, Gpu, Hold, Shared, Work};
+use crate::gpu_timestamp::{AmpereAnchor, GpuClock, read_gpu_timestamp};
 use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;
@@ -37,6 +38,10 @@ const POLL_SLOW: Duration = Duration::from_micros(150);
 /// The same for a thread that the back half of the graphics work wakes ([`crate::split`]): only for what the game writes.
 const POLL_FOR_GAME: Duration = Duration::from_micros(150);
 const POLLS_FAST_FOR: Duration = Duration::from_micros(500);
+/// `PendingPollPeriod` and `WordCheckPeriod` (gpu_thread.cpp:133-173): hardware-poll CPU-released
+/// semaphore words every 2 us inside 20 us bursts for up to 500 us before falling back to 150 us sleep.
+const PENDING_POLL_PERIOD: Duration = Duration::from_micros(20);
+const WORD_CHECK_PERIOD: Duration = Duration::from_micros(2);
 
 type Call = Box<dyn FnOnce() + Send>;
 type OnRefresh = Arc<dyn Fn(u64) + Send + Sync>;
@@ -138,6 +143,8 @@ pub struct FrontEnd {
     sparse_regions: Arc<SparseRegions>,
     device_ranges: Arc<DeviceRanges>,
     clock: Arc<dyn Clock>,
+    gpu_clock: GpuClock,
+    ampere_anchor: Arc<AtomicU64>,
     refresh: Refresh,
     display: Arc<Display>,
 }
@@ -152,6 +159,7 @@ impl FrontEnd {
         sparse_regions: Arc<SparseRegions>,
         device_ranges: Arc<DeviceRanges>,
     ) -> Self {
+        device_ranges.attach_physical(physical.clone());
         let counters: Arc<dyn Syncpoints> = Arc::new(Counters::default());
         let renderer = Queue::with_thread(renderer, physical.clone(), device_ranges.clone());
         let memory = || Memory {
@@ -162,10 +170,14 @@ impl FrontEnd {
         };
         let (names, memory) = (Names::new(memory()), memory());
         let display = Arc::<Display>::default();
+        let gpu_clock = GpuClock::Standard;
+        let ampere_anchor = Arc::new(AtomicU64::new(0));
         let worker = Worker {
             gpu: Gpu::new(memory, counters.clone(), renderer),
             moved: Instant::now(),
             clock: clock.clone(),
+            gpu_clock,
+            ampere_anchor: ampere_anchor.clone(),
             spaces: HashMap::new(),
             closed: BTreeSet::new(),
             submitted: 0,
@@ -200,6 +212,8 @@ impl FrontEnd {
             sparse_regions,
             device_ranges,
             clock,
+            gpu_clock,
+            ampere_anchor,
             refresh: Refresh::default(),
             display,
         }
@@ -363,7 +377,10 @@ impl GpuPort for FrontEnd {
         // What is not allowed is logged, and the channel goes on.
     }
     fn time(&self) -> u64 {
-        self.clock.ticks() * (1_000_000_000 / COUNTER_HZ)
+        let ticks = self.clock.ticks();
+        let now_ns = ticks * (1_000_000_000 / COUNTER_HZ);
+        let anchor = AmpereAnchor { bits: self.ampere_anchor.load(Ordering::Acquire) };
+        read_gpu_timestamp(now_ns, ticks, true, self.gpu_clock, anchor)
     }
     fn present(&self, present: Present) {
         self.send(Job::Present(present));
@@ -429,6 +446,8 @@ struct Worker {
     /// When a channel last did something, or a job came while one was held (`last_progress`).
     moved: Instant,
     clock: Arc<dyn Clock>,
+    gpu_clock: GpuClock,
+    ampere_anchor: Arc<AtomicU64>,
     spaces: HashMap<SpaceId, u32>,
     closed: BTreeSet<i32>,
     submitted: u64,
@@ -459,7 +478,7 @@ impl Worker {
             let start = Instant::now();
             self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));
             let job = match look_again {
-                Some(after) => jobs.recv_timeout(after),
+                Some(after) => self.wait_job_or_word(jobs, after),
                 None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             self.woke_up(start.elapsed());
@@ -497,6 +516,52 @@ impl Worker {
         // Whoever waits for an image gets it back.
         self.released.into_iter().for_each(|released| released());
         self.presents.into_iter().for_each(|present| (present.released)());
+    }
+
+    /// `Nx2PendingWake` + `WordStored` polling (gpu_thread.cpp:133-173): while a channel waits for
+    /// a CPU-released semaphore word within the first 500 us since progress, hardware-poll the
+    /// watched words every 2 us (checking for incoming jobs without blocking) before falling back
+    /// to OS sleep.
+    fn wait_job_or_word(
+        &self,
+        jobs: &Receiver<Job>,
+        after: Duration,
+    ) -> Result<Job, RecvTimeoutError> {
+        let can_word_poll = self.gpu.shared.split.is_some()
+            && self.gpu.shared.semaphores.has_waiters()
+            && self.moved.elapsed() < POLLS_FAST_FOR;
+        if !can_word_poll {
+            return jobs.recv_timeout(after);
+        }
+        let now = Instant::now();
+        let poll_end =
+            (now + PENDING_POLL_PERIOD).min(self.moved + POLLS_FAST_FOR).min(now + after);
+        let device_memory = self.gpu.shared.memory.device_memory();
+        loop {
+            match jobs.try_recv() {
+                Ok(job) => return Ok(job),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if self.gpu.shared.semaphores.word_stored(&device_memory) {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let step_end = (Instant::now() + WORD_CHECK_PERIOD).min(poll_end);
+            while Instant::now() < step_end {
+                match jobs.try_recv() {
+                    Ok(job) => return Ok(job),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err(RecvTimeoutError::Disconnected);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+            }
+            if Instant::now() >= poll_end {
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
     }
 
     /// Counts the sleep before, by what the channels wait for.
@@ -657,6 +722,9 @@ impl Worker {
         // The game gets the time when it was due, and not when this thread came to it.
         let late = now.duration_since(due).as_nanos() * u128::from(COUNTER_HZ) / 1_000_000_000;
         let shown = self.clock.ticks().saturating_sub(late as u64);
+        let present_ns = shown * (1_000_000_000 / COUNTER_HZ);
+        self.ampere_anchor
+            .store(AmpereAnchor::at(present_ns, self.gpu_clock).bits, Ordering::Release);
         let translate = |layer: &Layer| {
             let space = shared.spaces.get(self.spaces.get(&layer.space)?)?;
             shared.memory.find(space, layer.address)?.0

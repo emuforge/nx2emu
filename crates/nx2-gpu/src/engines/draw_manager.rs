@@ -3,9 +3,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
-//
-// Left out: `DrawArrayIndirect`, `DrawIndexedIndirect`, `ProcessDrawIndirect` and `indirect_state` (draw_manager.cpp:225-240,
-// 425-444, maxwell_3d.h:3121). Only the macros of the first Switch that Lichii knows by their hash use them.
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use bytemuck::Zeroable;
@@ -18,6 +15,7 @@ use crate::engines::maxwell_3d::{
     window_origin,
 };
 use crate::gpu::Context;
+use crate::memory_manager::GPUVAddr;
 use crate::renderer::{Draw, DrawKind};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,10 +76,24 @@ pub struct DrawTextureState {
     pub src_texture: u32,
 }
 
+/// `DrawManager::IndirectParams`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndirectParams {
+    pub is_byte_count: bool,
+    pub is_indexed: bool,
+    pub include_count: bool,
+    pub count_start_address: GPUVAddr,
+    pub indirect_start_address: GPUVAddr,
+    pub buffer_size: usize,
+    pub max_draw_counts: usize,
+    pub stride: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DrawManager {
     pub draw_state: State,
     pub draw_texture_state: DrawTextureState,
+    pub indirect_state: IndirectParams,
 }
 
 /// The second register of each: it has the indices, and the first one their number.
@@ -103,6 +115,13 @@ impl DrawManager {
     #[must_use]
     pub fn has_deferred_draw(&self) -> bool {
         self.draw_state.draw_mode == DrawMode::Instance && self.draw_state.instance_count != 0
+    }
+
+    /// Adds coalesced `draw.begin(Subsequent)` instances during an active instance loop.
+    pub fn add_deferred_instances(&mut self, topology: PrimitiveTopology, count: u32) {
+        self.draw_state.instance_count += count;
+        self.draw_state.draw_mode = DrawMode::Instance;
+        self.draw_state.topology = topology;
     }
 
     /// Methods an instance loop writes between its draws; any other write ends the loop.
@@ -320,6 +339,40 @@ impl Context<'_> {
         draw_state.base_index = base_index;
         draw_state.base_instance = base_instance;
         self.process_draw(true, num_instances);
+    }
+
+    /// `DrawManager::DrawArrayIndirect`.
+    #[allow(dead_code)]
+    pub(crate) fn draw_array_indirect(&mut self, topology: PrimitiveTopology) {
+        self.draw_state().topology = topology;
+        self.process_draw_indirect();
+    }
+
+    /// `DrawManager::DrawIndexedIndirect`.
+    #[allow(dead_code)]
+    pub(crate) fn draw_indexed_indirect(
+        &mut self,
+        topology: PrimitiveTopology,
+        index_first: u32,
+        index_count: u32,
+    ) {
+        let index_buffer = self.channel.engines.maxwell_3d.regs.index_buffer;
+        let draw_state = self.draw_state();
+        draw_state.topology = topology;
+        draw_state.index_buffer = index_buffer;
+        draw_state.index_buffer.first = index_first;
+        draw_state.index_buffer.count = index_count;
+        self.process_draw_indirect();
+    }
+
+    /// `DrawManager::ProcessDrawIndirect`.
+    pub(crate) fn process_draw_indirect(&mut self) {
+        self.draw_state().draw_element_count = 0;
+        self.update_topology();
+        self.shared.counts.draws += 1;
+        if self.should_execute() {
+            self.render(Class::Threed, |renderer, state| renderer.draw_indirect(state));
+        }
     }
 
     fn draw_begin(&mut self) {

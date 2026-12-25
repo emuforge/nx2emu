@@ -82,6 +82,9 @@ impl<H: Host> Call<'_, H> {
     }
 }
 
+/// `SHADOW_RAM_CONTROL`: the only 3D register write that changes `unchanged`/`shadow` fast-skip.
+const SHADOW_RAM_CONTROL_METHOD: u32 = 0x49;
+
 /// `CallEmit`. A panic in here ends the process, as it cannot go through generated code.
 extern "C" fn emit<H: Host>(state: *mut State, method: u32, value: u32) -> bool {
     // SAFETY: `run` gives code its own state, and nothing else uses it while this runs.
@@ -89,8 +92,15 @@ extern "C" fn emit<H: Host>(state: *mut State, method: u32, value: u32) -> bool 
     // SAFETY: it is the `Call` of the `run` that this is called from, of the same type. Code is the only one that uses what
     // the `Call` borrows, through pointers that `refresh` makes anew.
     let call = unsafe { &mut *state.user.cast::<Call<'_, H>>() };
+    let prev_fifo_len = call.fifo.len();
     let is_done = call.host.write(method, value, call.fifo, call.data);
-    call.refresh(state);
+    if call.fifo.len() != prev_fifo_len {
+        state.params = call.fifo.as_ptr();
+        state.params_size = call.fifo.len() as u32;
+    }
+    if method == SHADOW_RAM_CONTROL_METHOD {
+        call.refresh(state);
+    }
     is_done
 }
 

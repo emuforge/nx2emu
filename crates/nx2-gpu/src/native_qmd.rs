@@ -78,9 +78,50 @@ const fn is_supported(qmd: &Descriptor) -> bool {
 pub struct NativeQmdScheduler {
     /// By graphics address.
     pub states: HashMap<u64, State>,
+    /// Undo log active during `begin_attempt` .. `commit_attempt` / `rollback_attempt`.
+    undo: Vec<(u64, Option<State>)>,
+    attempting: bool,
 }
 
 impl NativeQmdScheduler {
+    /// Starts a speculative scheduling attempt whose mutations can be undone by
+    /// [`Self::rollback_attempt`] in O(touched) time.
+    pub fn begin_attempt(&mut self) {
+        self.undo.clear();
+        self.attempting = true;
+    }
+
+    /// Reverts all mutations made to [`Self::states`] since [`Self::begin_attempt`].
+    pub fn rollback_attempt(&mut self) {
+        if !self.attempting {
+            return;
+        }
+        for (addr, prev) in self.undo.drain(..).rev() {
+            match prev {
+                Some(state) => {
+                    self.states.insert(addr, state);
+                }
+                None => {
+                    self.states.remove(&addr);
+                }
+            }
+        }
+        self.attempting = false;
+    }
+
+    /// Commits all mutations made since [`Self::begin_attempt`].
+    pub fn commit_attempt(&mut self) {
+        self.undo.clear();
+        self.attempting = false;
+    }
+
+    fn record_before_mutate(&mut self, address: u64) {
+        if self.attempting {
+            let prev = self.states.get(&address).copied();
+            self.undo.push((address, prev));
+        }
+    }
+
     /// Does an action (`SEND_SIGNALING_PCAS2_B`) on the QMD at `address`, and gives what went wrong.
     pub fn signal(
         &mut self,
@@ -94,11 +135,25 @@ impl NativeQmdScheduler {
         while let Some((address, action, delta)) = pending.pop_front() {
             if self.states.len() >= STATES && !self.states.contains_key(&address) {
                 // Finished QMDs with nothing deferred are only history, drop them instead of stalling.
-                self.states.retain(|_, state| !state.completed || state.deferred != 0);
+                if self.attempting {
+                    let removed: Vec<(u64, State)> = self
+                        .states
+                        .iter()
+                        .filter(|(_, s)| s.completed && s.deferred == 0)
+                        .map(|(&k, &v)| (k, v))
+                        .collect();
+                    for (k, v) in removed {
+                        self.undo.push((k, Some(v)));
+                        self.states.remove(&k);
+                    }
+                } else {
+                    self.states.retain(|_, state| !state.completed || state.deferred != 0);
+                }
                 if self.states.len() >= STATES {
                     return Some("QMD cache limit");
                 }
             }
+            self.record_before_mutate(address);
             let state = self.states.entry(address).or_default();
             match action {
                 2 | 3 => {

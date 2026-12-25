@@ -618,12 +618,32 @@ impl Context<'_> {
                         pusher.set_state(command_header);
                         pusher.dma_state.non_incrementing = false;
                         pusher.dma_increment_once = false;
+                        index += 1;
+                        let count = self.channel.dma_pusher.dma_state.method_count as usize;
+                        let start_method = self.channel.dma_pusher.dma_state.method as usize;
+                        let available = count.min(commands.len() - index);
+                        if available > 0
+                            && !self.shared.strict
+                            && start_method >= NON_PULLER_METHODS as usize
+                            && start_method + available <= MACRO_REGISTERS_START
+                        {
+                            let args = &commands[index..index + available];
+                            let remaining = count - available;
+                            if self.dispatch_increasing_fast(start_method, args, remaining) {
+                                let state = &mut self.channel.dma_pusher.dma_state;
+                                state.method += available as u32;
+                                state.method_count -= available as u32;
+                                state.is_last_call = state.method_count == 0;
+                                index += available;
+                            }
+                        }
                     }
                     // `NonIncreasing`
                     3 => {
                         pusher.set_state(command_header);
                         pusher.dma_state.non_incrementing = true;
                         pusher.dma_increment_once = false;
+                        index += 1;
                     }
                     // `Inline`
                     4 => {
@@ -633,20 +653,38 @@ impl Context<'_> {
                         let pusher = &mut self.channel.dma_pusher;
                         pusher.dma_state.non_incrementing = true;
                         pusher.dma_increment_once = false;
+                        index += 1;
                     }
                     // `IncreaseOnce`
                     5 => {
                         pusher.set_state(command_header);
                         pusher.dma_state.non_incrementing = false;
                         pusher.dma_increment_once = true;
+                        index += 1;
+                        let count = self.channel.dma_pusher.dma_state.method_count as usize;
+                        let start_method = self.channel.dma_pusher.dma_state.method as usize;
+                        let available = count.min(commands.len() - index);
+                        if available > 0 && start_method >= MACRO_REGISTERS_START {
+                            let args = &commands[index..index + available];
+                            if self.dispatch_macro_increase_once_fast(start_method, args, count) {
+                                let state = &mut self.channel.dma_pusher.dma_state;
+                                state.method += 1;
+                                state.non_incrementing = true;
+                                state.method_count -= available as u32;
+                                state.is_last_call = state.method_count == 0;
+                                index += available;
+                            }
+                        }
                     }
                     // Lichii passes over the others. A word of zero is one, and does nothing.
-                    _ if command_header == 0 => {}
+                    _ if command_header == 0 => {
+                        index += 1;
+                    }
                     _ => {
-                        self.shared.unknown(format!("a method header of form {command_header:#x}"))
+                        self.shared.unknown(format!("a method header of form {command_header:#x}"));
+                        index += 1;
                     }
                 }
-                index += 1;
             }
             if self.channel.puller.has_pending_acquire() || self.shared.stopped.is_some() {
                 return index;
@@ -688,6 +726,104 @@ impl Context<'_> {
         }
     }
 
+    /// Fast dispatch for contiguous `Increasing` non-macro engine register writes
+    /// (`dma_pusher.cpp:884-970`), avoiding per-word `DmaState` updates and `native_data_ram` churn.
+    fn dispatch_increasing_fast(
+        &mut self,
+        start_method: usize,
+        args: &[u32],
+        remaining: usize,
+    ) -> bool {
+        let Some(class) = self.bound_class(args.len()) else { return true };
+        let last = args.len() - 1;
+        if self.is_front() {
+            match class {
+                Class::Threed => {
+                    for (i, &arg) in args.iter().enumerate() {
+                        let is_last = remaining == 0 && i == last;
+                        self.front_threed(start_method + i, arg, is_last);
+                    }
+                }
+                Class::Compute => {
+                    for (i, &arg) in args.iter().enumerate() {
+                        let is_last = remaining == 0 && i == last;
+                        self.kepler_compute_call_method(start_method + i, arg, is_last, &mut []);
+                    }
+                }
+                _ => {
+                    for (i, &arg) in args.iter().enumerate() {
+                        let pending = remaining + (args.len() - i);
+                        self.front_other(class, start_method + i, &[arg], pending);
+                    }
+                }
+            }
+            return true;
+        }
+        match class {
+            Class::Threed => {
+                for (i, &arg) in args.iter().enumerate() {
+                    let is_last = remaining == 0 && i == last;
+                    self.maxwell_3d_call_method(start_method + i, arg, is_last, &mut []);
+                }
+            }
+            Class::Compute => {
+                for (i, &arg) in args.iter().enumerate() {
+                    let is_last = remaining == 0 && i == last;
+                    self.kepler_compute_call_method(start_method + i, arg, is_last, &mut []);
+                }
+            }
+            Class::Upload => {
+                for (i, &arg) in args.iter().enumerate() {
+                    let is_last = remaining == 0 && i == last;
+                    self.kepler_memory_call_method(start_method + i, arg, is_last);
+                }
+            }
+            Class::Twod => {
+                for (i, &arg) in args.iter().enumerate() {
+                    self.fermi_2d_call_method(start_method + i, arg);
+                }
+            }
+            Class::Copy => {
+                for (i, &arg) in args.iter().enumerate() {
+                    self.maxwell_dma_call_method(start_method + i, arg);
+                }
+            }
+            Class::Channel => return false,
+        }
+        true
+    }
+
+    /// Fast dispatch for `IncreaseOnce` macro invocations (`method >= MACRO_REGISTERS_START`):
+    /// delivers the entire parameter slice in one call instead of word-by-word.
+    fn dispatch_macro_increase_once_fast(
+        &mut self,
+        start_method: usize,
+        args: &[u32],
+        total_pending: usize,
+    ) -> bool {
+        let Some(class) = self.bound_class(args.len()) else { return true };
+        if !matches!(class, Class::Threed | Class::Compute) {
+            return false;
+        }
+        let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
+        match class {
+            Class::Threed => {
+                self.maxwell_3d_call_multi_method(start_method, args, total_pending, &mut data_ram);
+            }
+            Class::Compute => {
+                self.kepler_compute_call_multi_method(
+                    start_method,
+                    args,
+                    total_pending,
+                    &mut data_ram,
+                );
+            }
+            _ => {}
+        }
+        self.channel.engines.native_data_ram = data_ram;
+        true
+    }
+
     /// `CallMethod`.
     fn call_method(&mut self, argument: u32) {
         let DmaState { method, subchannel, is_last_call, .. } = self.channel.dma_pusher.dma_state;
@@ -700,20 +836,32 @@ impl Context<'_> {
         if self.is_front() && !matches!(class, Class::Threed | Class::Compute) {
             return self.front_other(class, method, &[argument], usize::from(is_last_call));
         }
-        let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
+        if method >= MACRO_REGISTERS_START {
+            let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
+            match class {
+                Class::Threed => {
+                    self.maxwell_3d_call_method(method, argument, is_last_call, &mut data_ram);
+                }
+                Class::Compute => {
+                    self.kepler_compute_call_method(method, argument, is_last_call, &mut data_ram);
+                }
+                _ => {}
+            }
+            self.channel.engines.native_data_ram = data_ram;
+            return;
+        }
         match class {
             Class::Threed => {
-                self.maxwell_3d_call_method(method, argument, is_last_call, &mut data_ram);
+                self.maxwell_3d_call_method(method, argument, is_last_call, &mut []);
             }
             Class::Compute => {
-                self.kepler_compute_call_method(method, argument, is_last_call, &mut data_ram);
+                self.kepler_compute_call_method(method, argument, is_last_call, &mut []);
             }
             Class::Upload => self.kepler_memory_call_method(method, argument, is_last_call),
             Class::Twod => self.fermi_2d_call_method(method, argument),
             Class::Copy => self.maxwell_dma_call_method(method, argument),
             Class::Channel => {}
         }
-        self.channel.engines.native_data_ram = data_ram;
     }
 
     /// `CallMultiMethod`.
@@ -731,13 +879,26 @@ impl Context<'_> {
         if self.is_front() && !matches!(class, Class::Threed | Class::Compute) {
             return self.front_other(class, method, words, pending);
         }
-        let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
+        if method >= MACRO_REGISTERS_START {
+            let mut data_ram = std::mem::take(&mut self.channel.engines.native_data_ram);
+            match class {
+                Class::Threed => {
+                    self.maxwell_3d_call_multi_method(method, words, pending, &mut data_ram);
+                }
+                Class::Compute => {
+                    self.kepler_compute_call_multi_method(method, words, pending, &mut data_ram);
+                }
+                _ => {}
+            }
+            self.channel.engines.native_data_ram = data_ram;
+            return;
+        }
         match class {
             Class::Threed => {
-                self.maxwell_3d_call_multi_method(method, words, pending, &mut data_ram);
+                self.maxwell_3d_call_multi_method(method, words, pending, &mut []);
             }
             Class::Compute => {
-                self.kepler_compute_call_multi_method(method, words, pending, &mut data_ram);
+                self.kepler_compute_call_multi_method(method, words, pending, &mut []);
             }
             Class::Upload => self.kepler_memory_call_multi_method(method, words, pending),
             Class::Twod => words.iter().for_each(|&word| self.fermi_2d_call_method(method, word)),
@@ -746,7 +907,6 @@ impl Context<'_> {
             }
             Class::Channel => {}
         }
-        self.channel.engines.native_data_ram = data_ram;
     }
 }
 

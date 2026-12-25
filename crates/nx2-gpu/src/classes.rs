@@ -5,8 +5,11 @@ use std::sync::LazyLock;
 /// Methods of a class, each number divided by 4.
 pub const METHODS: usize = 0x1000;
 
-/// The names of a class's methods.
-pub struct Names([Option<&'static str>; METHODS]);
+/// The names of a class's methods, plus a 512-byte bitset for O(1) known-method checks.
+pub struct Names {
+    names: [Option<&'static str>; METHODS],
+    known: [u8; METHODS / 8],
+}
 
 impl Names {
     fn new(text: &'static str) -> Self {
@@ -31,13 +34,27 @@ impl Names {
                 }
             }
         }
-        Self(names)
+        let mut known = [0_u8; METHODS / 8];
+        for (method, name) in names.iter().enumerate() {
+            if name.is_some() {
+                known[method >> 3] |= 1_u8 << (method & 7);
+            }
+        }
+        Self { names, known }
     }
 
     /// The name of a method, or `None` when the header has none.
     #[must_use]
     pub fn get(&self, method: u16) -> Option<&'static str> {
-        self.0[usize::from(method) % METHODS]
+        self.names[usize::from(method) % METHODS]
+    }
+
+    /// Whether `method` is known in this class's header (512-byte L1-resident bitset lookup).
+    #[must_use]
+    #[inline]
+    pub const fn is_known(&self, method: usize) -> bool {
+        let m = method % METHODS;
+        (self.known[m >> 3] >> (m & 7)) & 1 != 0
     }
 }
 
@@ -89,6 +106,13 @@ impl Class {
     #[must_use]
     pub fn of(number: u32) -> Option<Self> {
         Self::ALL.into_iter().find(|class| class.number() == number)
+    }
+
+    /// Fast 512-byte bitset check for whether `method` is a known register of this class.
+    #[must_use]
+    #[inline]
+    pub fn is_known(self, method: usize) -> bool {
+        self.names().is_known(method)
     }
 }
 
