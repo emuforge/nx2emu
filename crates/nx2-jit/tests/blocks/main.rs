@@ -873,3 +873,100 @@ fn adc_sbc_ldr_lit_clrex_and_atomic_minmax_match_interpreter() {
     assert_eq!(space.memory().read::<u64>(PAddr(0x1004)), 250);
     assert!(jit.counts().interpreted().is_empty(), "{:?}", jit.counts().interpreted());
 }
+
+/// FP16 FMUL by element, FP16/QNaN FMAX/FMIN/FMAXNM/FMINNM, and SCVTF/UCVTF/FCVTZ fixed-point
+/// match the interpreter with zero interpreter fallbacks.
+#[test]
+fn fp16_element_mul_extreme_and_fixed_point_match_interpreter_without_fallbacks() {
+    // 1. FP16 FMUL by element (4H, 8H with m >= 16, scalar H) + FP16 FMAX/FMIN/FMAXNM/FMINNM.
+    let code = [
+        0x0f02_9020_u32, // fmul v0.4h, v1.4h, v2.h[0]
+        0x4f12_9823,     // fmul v3.8h, v1.8h, v2.h[5] (m = 18 -> V2, index = 5)
+        0x5f02_9024,     // fmul h4, h1, v2.h[0]
+        0x4e42_3425,     // fmax v5.8h, v1.8h, v2.8h
+        0x4ec2_3426,     // fmin v6.8h, v1.8h, v2.8h
+        0x4e42_0427,     // fmaxnm v7.8h, v1.8h, v2.8h
+        0x4ec2_0428,     // fminnm v8.8h, v1.8h, v2.8h
+        0x1ee2_4829,     // fmax h9, h1, h2
+        0x1ee2_582a,     // fmin h10, h1, h2
+        0xd420_0000,     // brk #0
+    ];
+    let space = space_with(&code);
+    let j = jit();
+    let mut t = at(CODE);
+    t.v[1] = 0x3c00_4000_4200_be00_3c00_4000_4200_be00;
+    t.v[2] = 0x4000_3c00_4400_c000_4000_3c00_4400_c000;
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 50),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 50), Exit::Breakpoint(0));
+    assert_eq!((t.v, t.fpsr), (expected.v, expected.fpsr));
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+
+    // 2. Single-precision FMUL by element + FMAX/FMIN/FMAXNM/FMINNM with QNaN in lane 3.
+    let nan_code = [
+        0x4f82_9020_u32, // fmul v0.4s, v1.4s, v2.s[0]
+        0x4e22_f423,     // fmax v3.4s, v1.4s, v2.4s
+        0x4ea2_f424,     // fmin v4.4s, v1.4s, v2.4s
+        0x4e22_c425,     // fmaxnm v5.4s, v1.4s, v2.4s
+        0x4ea2_c426,     // fminnm v6.4s, v1.4s, v2.4s
+        0xd420_0000,     // brk #0
+    ];
+    let space = space_with(&nan_code);
+    for fpcr in [0, 1 << 24, 1 << 25, (1 << 24) | (1 << 25)] {
+        let j = jit();
+        let mut t = at(CODE);
+        t.v[1] = u128::from(2.0_f32.to_bits())
+            | u128::from((-3.0_f32).to_bits()) << 32
+            | u128::from(0.0_f32.to_bits()) << 64
+            | u128::from(0x7fc0_1234_u32) << 96;
+        t.v[2] = u128::from(5.0_f32.to_bits())
+            | u128::from(1.0_f32.to_bits()) << 32
+            | u128::from((-0.0_f32).to_bits()) << 64
+            | u128::from(4.0_f32.to_bits()) << 96;
+        t.fpcr = fpcr;
+        let mut expected = t.clone();
+        assert_eq!(
+            Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 50),
+            Exit::Breakpoint(0)
+        );
+        assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 50), Exit::Breakpoint(0));
+        assert_eq!(t.v, expected.v, "fpcr={fpcr:x}");
+        let unsure = nx2_jit::unsure_flags(fpcr, expected.fpsr);
+        assert_eq!((t.fpsr ^ expected.fpsr) & !unsure, 0, "fpcr={fpcr:x}");
+        assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+    }
+
+    // 3. Fixed-point SCVTF/UCVTF (scalar 32/64 -> S/D/H, vector 4S/2D) and FCVTZS/FCVTZU.
+    let fixed_code = [
+        0x1e02_c020_u32, // scvtf s0, w1, #16
+        0x1e03_c041,     // ucvtf s1, w2, #16
+        0x9e42_a062,     // scvtf d2, x3, #24
+        0x9e43_8083,     // ucvtf d3, x4, #32 (with x4 >= 2^63)
+        0x1ec2_e024,     // scvtf h4, w1, #8
+        0x4f30_e4a5,     // scvtf v5.4s, v5.4s, #16
+        0x6f30_e4c6,     // ucvtf v6.4s, v6.4s, #16
+        0x1e18_c005,     // fcvtzs w5, s0, #16
+        0x9e59_a046,     // fcvtzu x6, d2, #24
+        0xd420_0000,     // brk #0
+    ];
+    let space = space_with(&fixed_code);
+    let j = jit();
+    let mut t = at(CODE);
+    t.x[1] = 0x0003_8000;
+    t.x[2] = 0x8000_4000;
+    t.x[3] = 0x0000_0012_3456_7800;
+    t.x[4] = 0x9000_0000_0000_0001;
+    t.v[5] = u128::from(0x0001_8000_u32) | u128::from(0xffff_0000_u32) << 32;
+    t.v[6] = u128::from(0x8000_8000_u32) | u128::from(0x0004_0000_u32) << 32;
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 50),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 50), Exit::Breakpoint(0));
+    assert_eq!((t.x, t.v, t.fpsr), (expected.x, expected.v, expected.fpsr));
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+}
