@@ -1,6 +1,6 @@
 [package]
-name = "nx2emu-core"
-description = "Switch 2 emulator shared library exporting emuforge's C API (forge-c v0.2)."
+name = "nx2emu-libretro"
+description = "Switch 2 emulator dual-export shared library (libretro + forge-c v0.2)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 forge-c = { git = "https://github.com/emuforge/forge", rev = "948ed59a13d98f9aeeff7f87c0cd3813547304df" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "948ed59a13d98f9aeeff7f87c0cd3813547304df" }
 nx2emu = { path = "../nx2emu", default-features = false }
 
 [dev-dependencies]

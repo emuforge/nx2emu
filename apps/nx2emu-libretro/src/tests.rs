@@ -1,15 +1,17 @@
-//! Unit and integration tests for `apps/nx2emu-core` (`forge-c` v0.2 export).
+//! Unit and integration tests for `apps/nx2emu-libretro` (dual-export libretro + `forge-c` v0.2).
 //!
-//! Verifies `emuforge_hello`, embedded controller SVG, normalized TOML layout
-//! parity with every button and stick axis in `nx2emu`, valid 256x256 PNG icon,
-//! and clean `emuforge_identify` error handling on invalid files.
+//! Verifies `emuforge_hello`, embedded controller SVG, normalized TOML layout parity with every
+//! button and stick axis in `nx2emu`, valid 256x256 PNG icon, clean `emuforge_identify` error
+//! handling, ABI 0.5 DMA-BUF ring hooks, and libretro `retro_*` system info / load exports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 use forge_app::desktop::decode_png;
 use forge_c::ffi::INTERFACE;
 use forge_c::host::Found;
+use forge_libretro::info::Info as LibretroInfo;
+use forge_libretro::sys::{API_VERSION, GameInfo, SystemInfo};
 use serde_json::Value;
 
 use super::*;
@@ -182,7 +184,7 @@ fn embedded_icon_png_decodes_to_256x256_rgba() {
 
 #[test]
 fn emuforge_identify_rejects_non_nx_files_cleanly() {
-    let dir = std::env::temp_dir().join(format!("nx2emu-core-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("nx2emu-libretro-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let bogus = dir.join("not-a-game.bin");
@@ -196,10 +198,64 @@ fn emuforge_identify_rejects_non_nx_files_cleanly() {
 }
 
 #[test]
+fn libretro_system_info_and_info_file_describe_nx2emu() {
+    assert_eq!(retro_api_version(), API_VERSION);
+
+    let mut info = SystemInfo {
+        library_name: std::ptr::null(),
+        library_version: std::ptr::null(),
+        valid_extensions: std::ptr::null(),
+        need_fullpath: false,
+        block_extract: false,
+    };
+    // SAFETY: `info` is a valid writable `SystemInfo`.
+    unsafe { retro_get_system_info(&raw mut info) };
+
+    assert!(!info.library_name.is_null());
+    assert!(!info.library_version.is_null());
+    assert!(!info.valid_extensions.is_null());
+    assert!(info.need_fullpath, "Switch 2 images must be opened by path");
+    assert!(info.block_extract, "Switch 2 images must not be extracted into RAM");
+
+    // SAFETY: `retro_get_system_info` populates static NUL-terminated UTF-8 strings.
+    let name = unsafe { CStr::from_ptr(info.library_name) }.to_str().expect("utf-8 name");
+    // SAFETY: `retro_get_system_info` populates static NUL-terminated UTF-8 strings.
+    let exts = unsafe { CStr::from_ptr(info.valid_extensions) }.to_str().expect("utf-8 exts");
+    assert_eq!(name, "nx2emu");
+    assert_eq!(exts, "nx|nup");
+
+    let parsed = LibretroInfo::read(&forge_app::libretro::info(nx2emu::CORE));
+    assert_eq!(parsed.get("corename"), Some("nx2emu"));
+    assert_eq!(parsed.extensions(), ["nx", "nup"]);
+    assert!(parsed.needs_path());
+    assert!(!parsed.needs_maker_files());
+}
+
+#[test]
+fn libretro_load_game_rejects_null_and_invalid_files_cleanly() {
+    // SAFETY: null GameInfo is explicitly allowed by libretro.h.
+    assert!(!unsafe { retro_load_game(std::ptr::null()) });
+
+    let dir = std::env::temp_dir().join(format!("nx2emu-lr-load-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let bogus = dir.join("invalid.nx");
+    std::fs::write(&bogus, b"not a valid nx container").expect("write bogus");
+
+    let c_path = CString::new(bogus.to_string_lossy().as_ref()).expect("valid CString");
+    let game =
+        GameInfo { path: c_path.as_ptr(), data: std::ptr::null(), size: 0, meta: std::ptr::null() };
+    // SAFETY: `game` and `c_path` stay alive for the duration of `retro_load_game`.
+    assert!(!unsafe { retro_load_game(&raw const game) });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn emuforge_abi_0_5_dmabuf_ring_screen_host_is_exported() {
     assert!(
         emuforge_interface() >= 5,
-        "nx2emu-core must export forge-c ABI 0.5+ for async DMA-BUF ring support"
+        "nx2emu-libretro must export forge-c ABI 0.5+ for async DMA-BUF ring support"
     );
 
     #[cfg(unix)]

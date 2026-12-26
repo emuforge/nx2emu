@@ -738,7 +738,6 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 dependencies = [
  "android-activity",
  "block2 0.6.2",
@@ -777,7 +776,6 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -791,7 +789,6 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 dependencies = [
  "chd",
  "crc32fast",
@@ -800,14 +797,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-lab"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "forge-libretro"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "forge-disc",
+ "gilrs",
+ "libloading",
+ "log",
+ "png",
+]
+
+[[package]]
 name = "forge-menu"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 dependencies = [
  "log",
  "pulseaudio",
@@ -816,12 +832,10 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
-source = "git+https://github.com/emuforge/forge?rev=948ed59a13d98f9aeeff7f87c0cd3813547304df#948ed59a13d98f9aeeff7f87c0cd3813547304df"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1608,7 +1622,7 @@ dependencies = [
  "crc32c",
  "lz4_flex",
  "ruzstd",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1719,7 +1733,7 @@ dependencies = [
  "nx2-types",
  "png",
  "ruzstd",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1733,16 +1747,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nx2emu-core"
-version = "0.1.0"
-dependencies = [
- "forge-app",
- "forge-c",
- "nx2emu",
- "serde_json",
-]
-
-[[package]]
 name = "nx2emu-dev"
 version = "0.1.0"
 dependencies = [
@@ -1752,6 +1756,28 @@ dependencies = [
  "nx2-lichii",
  "nx2-types",
  "png",
+]
+
+[[package]]
+name = "nx2emu-lab"
+version = "0.1.0"
+dependencies = [
+ "forge-lab",
+ "jpeg-encoder",
+ "nx2-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "nx2emu-libretro"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "forge-c",
+ "forge-libretro",
+ "nx2emu",
+ "serde_json",
 ]
 
 [[package]]
@@ -2583,6 +2609,17 @@ name = "sha1"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
