@@ -66,7 +66,7 @@ core). **Reset game** in the menu shuts down and restarts the console.
 ## Settings
 
 Alongside `forge-app`'s standard display and audio settings (full screen, aspect ratio, integer
-scaling, VSync, on-screen FPS, volume), `apps/nx2emu` defines 7 core settings in a single flat
+scaling, VSync, on-screen FPS, volume), `apps/nx2emu` defines 8 core settings in a single flat
 list:
 
 | Setting key | Menu label | Values (default bold) | Applies | Scope | Menu visibility |
@@ -78,6 +78,7 @@ list:
 | `texture_compression` | Texture compression | `Off`, **BC3** | After reset | All games | Hidden (`BC3` used under 20 GiB VRAM) |
 | `memory_use` | Graphics memory | **Normal**, `High` | After reset | All games | Shown |
 | `async_shaders` | Don't wait for shaders | Off, **On** | After reset | All games | Shown |
+| `gpu_accuracy` | GPU accuracy | `Normal`, **High** | After reset | All games | Shown |
 
 Notes on individual settings:
 
@@ -93,6 +94,9 @@ Notes on individual settings:
 - **Don't wait for shaders (`async_shaders`):** When On, draws whose graphics pipeline is still
   compiling are skipped briefly instead of stalling gameplay; when Off, every draw waits for its
   pipeline.
+- **GPU accuracy (`gpu_accuracy`):** `High` (default) waits for the host GPU before releasing sync
+  fences so dynamic per-frame buffers are never overwritten mid-frame; `Normal` allows empty sync
+  fences to complete inline for lower overhead when a title does not require strict fence timing.
 - **Hidden settings (`render_scale`, `texture_compression`):** Both exist in `SETTINGS` and in
   `nx2-core`, but `shows_setting` currently hides them in standalone mode while non-native
   rescaling edge cases are resolved and because cards under 20 GiB VRAM always recompress ASTC to

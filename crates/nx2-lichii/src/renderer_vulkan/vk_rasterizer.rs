@@ -3602,16 +3602,14 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Whether a fence op can be posted asynchronously to `"GPURender"` without draining
-    /// (`RasterizerVulkan::FencePostable`, Lichii `vk_rasterizer.cpp:1979-2009`).
+    /// Whether a non-forced fence op can be posted asynchronously to `"GPURender"` without
+    /// draining (`RasterizerVulkan::FencePostable`, Lichii `vk_rasterizer.cpp:1894-1910`).
+    /// Delayed fences run their callbacks on the fencing thread once the host GPU passes the
+    /// fence tick wherever they are created, so only forced waits cannot be posted.
     fn fence_postable(&mut self) -> bool {
         self.sync_query_buffer_deletions();
         if self.render_follower.is_none() || self.bound_channel_id < 0 {
             self.unlent_stats.fence_reject_reasons[0] += 1;
-            return false;
-        }
-        if crate::fence_manager::delay_by_setting() {
-            self.unlent_stats.fence_reject_reasons[1] += 1;
             return false;
         }
         if self.query_sync_owed.load(Ordering::Relaxed) {

@@ -10,9 +10,10 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::ops::Deref;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering};
 
-use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
+use nx2_types::{Anisotropy, GpuAccuracy, MemoryUse, Resolution, Settings, TextureCompression};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ResolutionScalingInfo {
@@ -129,6 +130,7 @@ pub struct Values {
     pub vram_usage_mode: VramUsageMode,
     pub max_anisotropy: AnisotropyMode,
     pub use_asynchronous_shaders: bool,
+    pub gpu_accuracy: GpuAccuracy,
     pub barrier_feedback_loops: bool,
     pub fix_bloom_effects: bool,
     pub use_reactive_flushing: bool,
@@ -145,6 +147,7 @@ static DEFAULTS: Values = Values {
     vram_usage_mode: VramUsageMode::Conservative,
     max_anisotropy: AnisotropyMode::Automatic,
     use_asynchronous_shaders: true,
+    gpu_accuracy: GpuAccuracy::High,
     barrier_feedback_loops: true,
     fix_bloom_effects: false,
     use_reactive_flushing: true,
@@ -198,6 +201,7 @@ pub fn set_values(settings: &Settings) {
             MemoryUse::Aggressive => VramUsageMode::Aggressive,
         },
         use_asynchronous_shaders: settings.asynchronous_shaders,
+        gpu_accuracy: settings.gpu_accuracy,
         ..DEFAULTS
     };
     if *values != new {
@@ -207,6 +211,19 @@ pub fn set_values(settings: &Settings) {
 
 pub fn reactive_flushing() -> bool {
     values.use_reactive_flushing
+}
+
+/// `Settings::IsGPULevelHigh()`: defaults to `GpuAccuracy::High` (from `Settings::gpu_accuracy`),
+/// with `EDEN_NX2_GPU_LEVEL_HIGH=0|1` acting as an optional environment override.
+#[inline]
+pub fn is_gpu_level_high() -> bool {
+    static ENV_OVERRIDE: LazyLock<Option<bool>> = LazyLock::new(|| {
+        std::env::var("EDEN_NX2_GPU_LEVEL_HIGH")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(|value| !value.starts_with('0'))
+    });
+    ENV_OVERRIDE.unwrap_or(values.gpu_accuracy == GpuAccuracy::High)
 }
 
 /// 0 without an override, else the value plus one.

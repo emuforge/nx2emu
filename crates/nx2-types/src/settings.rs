@@ -18,6 +18,8 @@ pub struct Settings {
     pub memory_use: MemoryUse,
     /// Draws whose program is not compiled yet are left out after a short wait (`use_asynchronous_shaders`).
     pub asynchronous_shaders: bool,
+    /// How strictly GPU fences wait for the host GPU (`gpu_accuracy`).
+    pub gpu_accuracy: GpuAccuracy,
 }
 
 impl Default for Settings {
@@ -30,6 +32,7 @@ impl Default for Settings {
             texture_compression: TextureCompression::default(),
             memory_use: MemoryUse::default(),
             asynchronous_shaders: true,
+            gpu_accuracy: GpuAccuracy::default(),
         }
     }
 }
@@ -146,4 +149,19 @@ pub enum MemoryUse {
 impl MemoryUse {
     /// Both, the default first.
     pub const ALL: [Self; 2] = [Self::Conservative, Self::Aggressive];
+}
+
+/// The choices of [`Settings::gpu_accuracy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuAccuracy {
+    /// Faster fence handling; empty sync fences may complete before the host GPU finishes.
+    Normal,
+    /// Waits for the host GPU before releasing sync fences (Lichii's default).
+    #[default]
+    High,
+}
+
+impl GpuAccuracy {
+    /// Both, in menu order (`Normal`, `High`).
+    pub const ALL: [Self; 2] = [Self::Normal, Self::High];
 }

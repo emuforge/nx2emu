@@ -62,6 +62,7 @@ pub(crate) mod setting {
     pub const TEXTURE_COMPRESSION: usize = 4;
     pub const MEMORY_USE: usize = 5;
     pub const ASYNCHRONOUS_SHADERS: usize = 6;
+    pub const GPU_ACCURACY: usize = 7;
 }
 
 /// The choices of the FPS limit, as numbers. 0 is no limit.
@@ -87,7 +88,7 @@ const fn game(name: &'static str, label: &'static str, values: Values, default: 
 }
 
 /// By the places in [`setting`]. The choices are in the order of `nx2_core`'s lists.
-static SETTINGS: [Setting; 7] = [
+static SETTINGS: [Setting; 8] = [
     // forge-app shows a setting of this name first.
     card("render_scale", "Resolution", Values::Choice(&["1/2", "3/4", "Native", "1.5x"]), 2),
     game("docked", "Console in its dock", Values::Toggle, 1),
@@ -101,6 +102,7 @@ static SETTINGS: [Setting; 7] = [
     card("texture_compression", "Texture compression", Values::Choice(&["Off", "BC3"]), 1),
     card("memory_use", "Graphics memory", Values::Choice(&["Normal", "High"]), 0),
     card("async_shaders", "Don't wait for shaders", Values::Toggle, 1),
+    card("gpu_accuracy", "GPU accuracy", Values::Choice(&["Normal", "High"]), 1),
 ];
 
 const HELP: &str = "\

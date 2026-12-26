@@ -29,7 +29,7 @@ pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 pub use nx2_lichii::{DmabufFrame, DmabufResult};
 pub use nx2_lichii::{Options as Card, configure_nvidia_shader_disk_cache};
 pub use nx2_services::{Applet, SoundOut, hid};
-pub use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
+pub use nx2_types::{Anisotropy, GpuAccuracy, MemoryUse, Resolution, Settings, TextureCompression};
 pub use times::Times;
 pub use watched::{Watched, Watcher};
 

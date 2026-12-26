@@ -15,8 +15,8 @@ use forge_app::screen::{
 };
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use nx2_core::{
-    Anisotropy, Card, Live, MemoryUse, Resolution, Settings, SoundOut, TextureCompression, Times,
-    hid,
+    Anisotropy, Card, GpuAccuracy, Live, MemoryUse, Resolution, Settings, SoundOut,
+    TextureCompression, Times, hid,
 };
 
 use crate::notice::Notice;
@@ -120,6 +120,7 @@ fn settings(values: &[i32]) -> Settings {
         texture_compression: choice(&TextureCompression::ALL, value(setting::TEXTURE_COMPRESSION)),
         memory_use: choice(&MemoryUse::ALL, value(setting::MEMORY_USE)),
         asynchronous_shaders: value(setting::ASYNCHRONOUS_SHADERS) != 0,
+        gpu_accuracy: choice(&GpuAccuracy::ALL, value(setting::GPU_ACCURACY)),
     }
 }
 
@@ -474,12 +475,13 @@ mod tests {
             (setting::ANISOTROPY, Anisotropy::ALL.len()),
             (setting::TEXTURE_COMPRESSION, TextureCompression::ALL.len()),
             (setting::MEMORY_USE, MemoryUse::ALL.len()),
+            (setting::GPU_ACCURACY, GpuAccuracy::ALL.len()),
         ];
         for (place, count) in choices {
             let setting = &crate::SETTINGS[place];
             assert_eq!(setting.values.names().map(|n| n.len()), Some(count), "{}", setting.name);
         }
-        let [mut small, mut large] = [[0; 7], [0; 7]];
+        let [mut small, mut large] = [[0; 8], [0; 8]];
         (small[setting::FPS_LIMIT], large[setting::FPS_LIMIT]) = (1, 3);
         assert_eq!((settings(&small).fps_limit, settings(&large).fps_limit), (30, 60));
     }

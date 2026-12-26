@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use nx2_core::{
-    Anisotropy, Drawing, Machine, MemoryUse, Options, Resolution, Settings, TextureCompression, hid,
+    Anisotropy, Drawing, GpuAccuracy, Machine, MemoryUse, Options, Resolution, Settings,
+    TextureCompression, hid,
 };
 use nx2_lichii::Readbacks;
 use nx2_lichii::vk_frame_dump::Pictures as StepPictures;
@@ -209,6 +210,13 @@ fn setting<'a, 'b>(settings: &mut Settings, options: &'a [&'b str]) -> Option<&'
             settings.memory_use = match *value {
                 "conservative" => MemoryUse::Conservative,
                 "aggressive" => MemoryUse::Aggressive,
+                _ => return None,
+            }
+        }
+        "--gpu-accuracy" => {
+            settings.gpu_accuracy = match *value {
+                "normal" => GpuAccuracy::Normal,
+                "high" => GpuAccuracy::High,
                 _ => return None,
             }
         }
