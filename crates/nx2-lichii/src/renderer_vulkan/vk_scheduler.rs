@@ -1866,15 +1866,16 @@ impl Scheduler {
     }
 
     /// Whether the last submit is old enough, the GPU has completed it, and work is waiting
-    /// outside a render pass. Called by the recording thread before starting a draw or dispatch.
-    pub fn idle_gpu_awaits_work(&mut self) -> bool {
+    /// outside a render pass (or at a natural pass boundary when `pass_ending` is true). Called by
+    /// the recording thread before starting a draw or dispatch, or after recording list copies.
+    pub fn idle_gpu_awaits_work(&mut self, pass_ending: bool) -> bool {
         // Mario Kart World: the back records ~1 ms of draws per 128-draw submission while the GPU
         // sits idle, then what waits on that work (a command list copy, a fence-delayed semaphore
         // release) waits for the GPU to run all of it. 100 us left the least of that wait among 50,
         // 100 and 200 us.
         const AGE: Duration = Duration::from_micros(100);
         // A deferred clear belongs to the next pass.
-        if self.state.renderpass != vk::RenderPass::null()
+        if (!pass_ending && self.state.renderpass != vk::RenderPass::null())
             || !self.deferred_clear.framebuffer.is_null()
             || !self.recorded_since_submit()
         {

@@ -2990,8 +2990,13 @@ impl RasterizerVulkan {
     }
 
     fn service_render_wake(&mut self, before_sleep: bool) {
+        if !before_sleep && self.render_wake_flag.load(Ordering::Relaxed) {
+            self.render_wake_flag.store(false, Ordering::Release);
+        }
         let mut kick = false;
+        let flush_pending = self.scheduler.has_flush_pending();
         if self.urgent_flush_requested.load(Ordering::Relaxed)
+            && (before_sleep || flush_pending)
             && self.urgent_flush_requested.swap(false, Ordering::AcqRel)
         {
             self.flush_deferred_on_render();
@@ -3001,7 +3006,7 @@ impl RasterizerVulkan {
             // `gpu_split.cpp:1914`), avoiding "both sleep, and the card has work somebody waits for".
             self.flush_deferred_on_render();
             kick = true;
-        } else if self.scheduler.has_flush_pending() {
+        } else if flush_pending {
             // Ensure deferred list copies / fences never wait past their 500 us window while
             // GPURender is continuously busy playing draws.
             self.flush_deferred_if_due_on_render();
@@ -5037,7 +5042,10 @@ impl RasterizerVulkan {
         });
         if recorded {
             let has_waiters = self.render_list_pages.has_waiters();
-            if has_waiters || !self.scheduler.defer_flush() {
+            if has_waiters
+                || self.scheduler.idle_gpu_awaits_work(false)
+                || !self.scheduler.defer_flush()
+            {
                 self.scheduler.flush(&mut self.state_tracker);
             }
             self.render_list_pages.notify_waiters();
@@ -9540,13 +9548,12 @@ impl RasterizerVulkan {
             self.draw_counter = 0;
             self.draw_counter_tick = tick;
         }
-        let mut pass_boundary = false;
-        if self.draw_counter + 1 >= budget / 2 && self.draw_counter + 1 < budget {
-            pass_boundary = ends_pass
-                || self.scheduler.is_between_render_passes()
-                || (self.texture_cache.render_targets_dirty(maxwell3d)
-                    && self.scheduler.is_render_pass_active());
-        }
+        let pass_ending = ends_pass
+            || self.scheduler.is_between_render_passes()
+            || (self.texture_cache.render_targets_dirty(maxwell3d)
+                && self.scheduler.is_render_pass_active());
+        let pass_boundary =
+            self.draw_counter + 1 >= budget / 2 && self.draw_counter + 1 < budget && pass_ending;
         let mut action = submission_policy::advance(
             &mut self.draw_counter,
             true,
@@ -9555,7 +9562,9 @@ impl RasterizerVulkan {
             LEGACY_BUDGET,
             pass_boundary,
         );
-        if action != submission_policy::Action::Flush && self.scheduler.idle_gpu_awaits_work() {
+        if action != submission_policy::Action::Flush
+            && self.scheduler.idle_gpu_awaits_work(pass_ending)
+        {
             self.draw_counter = 0;
             action = submission_policy::Action::Flush;
         }

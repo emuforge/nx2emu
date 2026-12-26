@@ -20,7 +20,7 @@
 //! syncpoints are the front end's: its check of the number belongs there.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -178,13 +178,15 @@ struct FenceDecisions {
 
 struct FenceWatcherState {
     pending_ticks: VecDeque<u64>,
+    watched_tick: u64,
     generation: u64,
     stop: bool,
 }
 
-struct FenceWatcher {
+pub(crate) struct FenceWatcher {
     state: Mutex<FenceWatcherState>,
     cv: Condvar,
+    watched_hint: AtomicU64,
 }
 
 impl FenceWatcher {
@@ -192,10 +194,12 @@ impl FenceWatcher {
         Self {
             state: Mutex::new(FenceWatcherState {
                 pending_ticks: VecDeque::new(),
+                watched_tick: u64::MAX,
                 generation: 0,
                 stop: false,
             }),
             cv: Condvar::new(),
+            watched_hint: AtomicU64::new(u64::MAX),
         }
     }
 
@@ -203,6 +207,33 @@ impl FenceWatcher {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.pending_ticks.push_back(tick);
         self.cv.notify_one();
+    }
+
+    /// Registers a host GPU timeline tick that the front thread is waiting on so
+    /// `GPUFencingThread` waits on the Vulkan timeline semaphore and wakes the front via
+    /// `MasterSemaphore::refresh` -> `Semaphores::on_gpu_tick` the instant the GPU finishes it.
+    #[inline]
+    pub(crate) fn watch_tick(&self, tick: u64) {
+        if self.watched_hint.load(Ordering::Relaxed) <= tick {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if tick < guard.watched_tick {
+            guard.watched_tick = tick;
+            self.watched_hint.store(tick, Ordering::Release);
+            self.cv.notify_one();
+        }
+    }
+
+    fn clear_completed_watch(&self, known_gpu_tick: u64) {
+        if self.watched_hint.load(Ordering::Relaxed) > known_gpu_tick {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.watched_tick <= known_gpu_tick {
+            guard.watched_tick = u64::MAX;
+            self.watched_hint.store(u64::MAX, Ordering::Release);
+        }
     }
 
     fn pop_n(&self, count: usize) {
@@ -269,6 +300,12 @@ impl FenceManager {
         }
     }
 
+    /// Shared handle to `FenceWatcher` so front-thread tick waits wake immediately on GPU completion.
+    #[must_use]
+    pub(crate) fn watcher(&self) -> Arc<FenceWatcher> {
+        Arc::clone(&self.watcher)
+    }
+
     /// Starts the dedicated `GPUFencingThread` (`ReleaseThreadFunc`, `fence_manager.h:502-620`)
     /// that waits on the host GPU timeline semaphore and runs `wake_release` to drain completed
     /// fences even while the main GPU thread is idle (preventing guest syncpoint hangs).
@@ -286,16 +323,62 @@ impl FenceManager {
             .spawn(move || {
                 nx2_types::affinity::pin_cpu_core(0);
                 loop {
-                    let (tick, generation) = {
+                    let (fence_tick, watched_tick, generation) = {
                         let mut guard =
                             watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        while !guard.stop && guard.pending_ticks.is_empty() {
+                        while !guard.stop
+                            && guard.pending_ticks.is_empty()
+                            && guard.watched_tick == u64::MAX
+                        {
                             guard = watcher.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
                         }
                         if guard.stop {
                             return;
                         }
-                        (guard.pending_ticks[0], guard.generation)
+                        (guard.pending_ticks.front().copied(), guard.watched_tick, guard.generation)
+                    };
+                    if watched_tick != u64::MAX
+                        && fence_tick.is_none_or(|f| f != 0 && watched_tick < f)
+                    {
+                        if master.is_free(watched_tick) {
+                            watcher.clear_completed_watch(master.known_gpu_tick());
+                            continue;
+                        }
+                        if watched_tick >= master.current_tick() {
+                            // Front already requested a render flush; wait briefly for GPURender
+                            // to submit `watched_tick` before blocking on `vkWaitSemaphores`.
+                            let mut spins = 0u32;
+                            while watched_tick >= master.current_tick() && spins < 20 {
+                                let guard =
+                                    watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
+                                if guard.stop {
+                                    return;
+                                }
+                                let (guard, _) = watcher
+                                    .cv
+                                    .wait_timeout(guard, Duration::from_micros(50))
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                if guard.stop {
+                                    return;
+                                }
+                                spins += 1;
+                            }
+                            if watched_tick >= master.current_tick() {
+                                let mut guard =
+                                    watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
+                                if guard.watched_tick == watched_tick {
+                                    guard.watched_tick = u64::MAX;
+                                    watcher.watched_hint.store(u64::MAX, Ordering::Release);
+                                }
+                                continue;
+                            }
+                        }
+                        master.wait(watched_tick);
+                        watcher.clear_completed_watch(master.known_gpu_tick());
+                        continue;
+                    }
+                    let Some(tick) = fence_tick else {
+                        continue;
                     };
                     if tick != 0 {
                         // Mirror Lichii `Scheduler::WaitSubmitted` (`vk_scheduler.cpp:303-328`):
@@ -345,13 +428,17 @@ impl FenceManager {
                             }
                         }
                         master.wait(tick);
+                        watcher.clear_completed_watch(master.known_gpu_tick());
                     }
                     wake_release();
                     // Park briefly until `GPURender` / `GPUBack` pops the signaled fence(s)
                     // instead of busy-spinning on `pending_ticks[0]` while `GPURender` finishes
                     // its current packet.
                     let mut guard = watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !guard.stop && guard.generation == generation {
+                    if !guard.stop
+                        && guard.generation == generation
+                        && (guard.watched_tick == u64::MAX || guard.watched_tick >= tick)
+                    {
                         let (g, _) = watcher
                             .cv
                             .wait_timeout(guard, Duration::from_micros(250))

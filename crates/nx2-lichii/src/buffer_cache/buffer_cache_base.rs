@@ -750,6 +750,9 @@ pub(crate) fn try_read_list_copy_direct(
         }
         state.waiters.fetch_add(1, Ordering::AcqRel);
         let _guard = WaiterGuard(&state.waiters);
+        if let Some(flush) = request_flush {
+            flush();
+        }
         let deadline = Instant::now() + Duration::from_millis(50);
         while map.get(&page).is_some_and(|entry| {
             entry.synced_writes != entry.writes
@@ -760,7 +763,7 @@ pub(crate) fn try_read_list_copy_direct(
             if now >= deadline {
                 break;
             }
-            let remaining = (deadline - now).min(Duration::from_millis(2));
+            let remaining = (deadline - now).min(Duration::from_micros(250));
             let (guard, _) = state
                 .cv
                 .wait_timeout(map, remaining)

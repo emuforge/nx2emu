@@ -794,6 +794,7 @@ struct CacheView {
     slots: Option<Arc<ListSlotHolds>>,
     list_pages: SharedListPages,
     master_semaphore: Weak<MasterSemaphore>,
+    fence_watcher: Arc<crate::fence_manager::FenceWatcher>,
     urgent_flush: Arc<AtomicBool>,
     render_wake_flag: Arc<AtomicBool>,
     render_flush_active: Arc<AtomicBool>,
@@ -828,8 +829,11 @@ impl View for CacheView {
         master.refresh();
         let is_free = master.is_free(tick);
         let is_submitted = tick < master.current_tick();
-        if !is_free && !is_submitted {
-            let _ = self.request_render_flush();
+        if !is_free {
+            if !is_submitted {
+                let _ = self.request_render_flush();
+            }
+            self.fence_watcher.watch_tick(tick);
         }
         Some((is_free, is_submitted))
     }
@@ -927,6 +931,7 @@ impl Renderer for VulkanRenderer {
             slots: has_slots.then(|| rasterizer.nx2_list_slot_holds()),
             list_pages: rasterizer.buffer_cache.shared_list_pages(),
             master_semaphore: Arc::downgrade(rasterizer.scheduler.get_master_semaphore()),
+            fence_watcher: rasterizer.fence_manager.watcher(),
             urgent_flush: rasterizer.urgent_flush_flag(),
             render_wake_flag: rasterizer.render_wake_flag(),
             render_flush_active: rasterizer.render_flush_active_flag(),
