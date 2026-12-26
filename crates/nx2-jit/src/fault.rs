@@ -66,12 +66,32 @@ extern "C" fn on_fault(signal: i32, info: *mut libc::siginfo_t, context: *mut c_
     let pool = POOL_NUMBERS.map(|number| registers[number as usize] as u64);
     let flags = registers[libc::REG_EFL as usize] as u64;
     let rcx = registers[libc::REG_RCX as usize] as u64;
-    // SAFETY: the kernel always gives them for a 64-bit program.
-    let all = unsafe { &(*machine.fpregs)._xmm };
-    let vectors = VECTORS.map(|reg| {
-        let [a, b, c, d] = all[reg as usize].element.map(u128::from);
-        a | b << 32 | c << 64 | d << 96
-    });
+    #[cfg(not(target_env = "musl"))]
+    let vectors = {
+        // SAFETY: the kernel always gives them for a 64-bit program.
+        let all = unsafe { &(*machine.fpregs)._xmm };
+        VECTORS.map(|reg| {
+            let [a, b, c, d] = all[reg as usize].element.map(u128::from);
+            a | b << 32 | c << 64 | d << 96
+        })
+    };
+    #[cfg(target_env = "musl")]
+    let vectors = {
+        // On x86-64 Linux, `mcontext_t` matches the kernel `sigcontext` layout: the `fpregs`
+        // pointer (`struct _fpstate *`, matching `user_fpregs_struct`) sits immediately after
+        // `gregs[23]`. `libc` hides it in `__private` on musl.
+        // SAFETY: `machine` is a valid kernel `ucontext_t::uc_mcontext` for a 64-bit signal frame.
+        let xmm = unsafe {
+            let fpregs_slot = registers.as_ptr().cast::<u64>().add(registers.len());
+            let fpregs = (*fpregs_slot) as *const libc::user_fpregs_struct;
+            &(*fpregs).xmm_space
+        };
+        VECTORS.map(|reg| {
+            let i = 4 * reg as usize;
+            let [a, b, c, d] = [xmm[i], xmm[i + 1], xmm[i + 2], xmm[i + 3]].map(u128::from);
+            a | b << 32 | c << 64 | d << 96
+        })
+    };
     running.stopped.set(Some(Stopped {
         code,
         pool,

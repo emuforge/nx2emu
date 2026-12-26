@@ -4,7 +4,15 @@
 # advisories are enforced.
 
 [graph]
-targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-linux-android",
+]
 # Dev-dependencies build the tests only and ship in nothing.
 exclude-dev = true
 
@@ -14,6 +22,9 @@ ignore = [
     # winit's Wayland title bars use it (sctk-adwaita, ab_glyph), which
     # desktops that draw none themselves need. To go when winit moves on.
     { id = "RUSTSEC-2026-0192", reason = "ttf-parser is unmaintained; only winit's Wayland window decorations use it" },
+    # Unmaintained proc-macro crate, not a vulnerability, and no replacement
+    # release exists under this name. Pulled in by glycin-ng-rav1d (AV1).
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained; transitive proc-macro dependency of glycin-ng-rav1d" },
 ]
 
 [licenses]
@@ -26,6 +37,7 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "CC0-1.0",
     "ISC",
     "Zlib",
     "Unlicense",
