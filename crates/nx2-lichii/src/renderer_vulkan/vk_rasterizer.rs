@@ -3602,14 +3602,16 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Whether a non-forced fence op can be posted asynchronously to `"GPURender"` without
-    /// draining (`RasterizerVulkan::FencePostable`, Lichii `vk_rasterizer.cpp:1894-1910`).
-    /// Delayed fences run their callbacks on the fencing thread once the host GPU passes the
-    /// fence tick wherever they are created, so only forced waits cannot be posted.
+    /// Whether a fence op can be posted asynchronously to `"GPURender"` without draining
+    /// (`RasterizerVulkan::FencePostable`).
     fn fence_postable(&mut self) -> bool {
         self.sync_query_buffer_deletions();
         if self.render_follower.is_none() || self.bound_channel_id < 0 {
             self.unlent_stats.fence_reject_reasons[0] += 1;
+            return false;
+        }
+        if crate::fence_manager::delay_by_setting() {
+            self.unlent_stats.fence_reject_reasons[1] += 1;
             return false;
         }
         if self.query_sync_owed.load(Ordering::Relaxed) {
@@ -3618,6 +3620,10 @@ impl RasterizerVulkan {
         }
         if self.buffer_cache.has_uncommitted_flushes() {
             self.unlent_stats.fence_reject_reasons[3] += 1;
+            return false;
+        }
+        if !self.note_cpu_writes_unlent() {
+            self.unlent_stats.fence_reject_reasons[4] += 1;
             return false;
         }
         if self.gpu.has_pending_gather() {
@@ -3651,6 +3657,7 @@ impl RasterizerVulkan {
         if !self.fence_postable() {
             return Err(func);
         }
+        self.buffer_cache.accumulate_flushes();
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
@@ -3671,6 +3678,7 @@ impl RasterizerVulkan {
         if !self.fence_postable() {
             return false;
         }
+        self.buffer_cache.accumulate_flushes();
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
@@ -3880,6 +3888,9 @@ impl RasterizerVulkan {
                 self.query_sync_owed.store(true, Ordering::Release);
             }
         }
+        if is_fence {
+            self.buffer_cache.accumulate_flushes();
+        }
         self.query_cache.page_filter.mark(cpu_addr, 16);
         self.query_cache.note_pending_report(cpu_addr);
         nx2_fast_draw::note_sync();
@@ -3904,6 +3915,9 @@ impl RasterizerVulkan {
             slot.kind = RenderPacketKind::QueryReport;
             slot.query_report = report;
         });
+        if is_fence {
+            host.sender.flush_wake();
+        }
         true
     }
 
