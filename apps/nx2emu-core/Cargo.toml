@@ -1,0 +1,23 @@
+[package]
+name = "nx2emu-core"
+description = "Switch 2 emulator shared library exporting emuforge's C API (forge-c v0.2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-c = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
+nx2emu = { path = "../nx2emu", default-features = false }
+
+[dev-dependencies]
+forge-app = { git = "https://github.com/emuforge/forge", rev = "11fa819b1b571f3ddeb5538d43ac0fa665999967" }
+serde_json = "1"

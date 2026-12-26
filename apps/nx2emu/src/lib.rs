@@ -1,11 +1,24 @@
 //! nx2emu's standalone mode. **The app is forge's** (`forge-app`): this says what the console is, and joins `nx2-core` to
 //! it through a thin layer (`game`). The console runs by itself, on its own threads.
-#![forbid(unsafe_code)]
+#![cfg_attr(not(all(target_os = "android", feature = "activity")), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 
 mod game;
 mod notice;
 
+use std::path::Path;
+
+use forge_app::desktop;
 use forge_app::standalone::{Axis, Button, Core, Emulator, Opens, Setting, Values};
+
+/// Embedded brand-free Switch 2 controller diagram SVG.
+const CONTROLLER_SVG: &str = include_str!("../../../assets/controller/nx2emu-controller.svg");
+/// Embedded controller hotspot and stick layout TOML.
+const CONTROLLER_LAYOUT: &str = include_str!("../../../assets/controller/nx2emu-layout.toml");
+/// Embedded emulator icon PNG bytes (temporary neutral placeholder until final logo selection).
+const ICON_PNG: &[u8] = include_bytes!("../../../packaging/linux/nx2emu.png");
+/// Embedded Linux Freedesktop `.desktop` entry.
+const DESKTOP_ENTRY: &str = include_str!("../../../packaging/linux/nx2emu.desktop");
 
 const fn button(name: &'static str, pad: &'static str) -> Button {
     Button { name, pad }
@@ -111,8 +124,55 @@ pub static EMULATOR: Emulator = Emulator {
 /// The core, as a front end takes it.
 pub static CORE: Core = Core { emulator: &EMULATOR, opens: Opens::Paths(game::Game::open) };
 
+/// Desktop integration metadata (app id, icon PNG, `.desktop` entry).
+pub static DESKTOP: desktop::App =
+    desktop::App { id: "nx2emu", icon: Some(ICON_PNG), entry: Some(DESKTOP_ENTRY) };
+
+/// Integrator assets and canonical identifier exported through `forge-c` v0.2.
+pub static ASSETS: forge_c::Assets = forge_c::Assets {
+    system_id: "nx2",
+    system_name: "Switch 2",
+    controller_svg: Some(CONTROLLER_SVG),
+    controller_layout: Some(CONTROLLER_LAYOUT),
+    icon_png: Some(ICON_PNG),
+    license: "GPL-3.0-or-later",
+    repository: "emuforge/nx2emu",
+    identify: Some(identify_for_c),
+};
+
+/// Canonical game identification callback for `forge-c`'s `emuforge_identify`.
+///
+/// # Errors
+/// Returns an error if `path` cannot be opened as a `.nx` or `.nup` container.
+pub fn identify_for_c(path: &Path) -> Result<forge_c::Identity, String> {
+    let title = nx2_core::open(path).map_err(|why| why.to_string())?;
+    let version = if title.display_version.is_empty() {
+        title.version.to_string()
+    } else {
+        title.display_version
+    };
+    Ok(forge_c::Identity {
+        id: format!("{:016x}", title.program_id),
+        label: (!title.name.is_empty()).then_some(title.name),
+        serial: Some(format!("{:016X}", title.program_id)),
+        region: None,
+        version: Some(version),
+        header_skip: 0,
+    })
+}
+
 /// Does all that the desktop app does.
+#[cfg(not(target_os = "android"))]
 pub fn main() -> std::process::ExitCode {
+    forge_app::desktop::set(DESKTOP);
     nx2_core::configure_nvidia_shader_disk_cache();
     forge_app::standalone::main_with_paths(&EMULATOR, game::Game::open)
+}
+
+/// Android NativeActivity entry point.
+#[cfg(all(target_os = "android", feature = "activity"))]
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub fn android_main(app: forge_app::standalone::AndroidApp) {
+    forge_app::standalone::android_main_with_paths(&EMULATOR, game::Game::open, app);
 }
