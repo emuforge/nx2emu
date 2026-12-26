@@ -49,6 +49,11 @@ pub const REASON_NAMES: [&str; Reason::Count as usize] = [
     "memory map",
 ];
 
+/// Cache-line isolated atomic wrapper preventing false sharing between `draws`, `GPURender`,
+/// `graphics`, and guest CPU threads (Lichii `nx2_fast_draw.h:59-171`).
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
 /// Whether a draw that follows a draw of the same pipeline takes the delta path.
 pub static G_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Tracks only constant buffer binds and inline constant buffer device writes.
@@ -108,15 +113,15 @@ pub fn verify_enabled() -> bool {
     })
 }
 
-static G_SERIAL: AtomicU64 = AtomicU64::new(1);
+static G_SERIAL: CacheAligned<AtomicU64> = CacheAligned(AtomicU64::new(1));
 /// The last break's reason and, for Register and Method, its 3D method.
 pub static G_LAST_BREAK: AtomicU32 = AtomicU32::new(0);
 /// Bumped where the guest CPU may have synchronised with the GPU.
-static G_SYNC_SERIAL: AtomicU64 = AtomicU64::new(1);
+static G_SYNC_SERIAL: CacheAligned<AtomicU64> = CacheAligned(AtomicU64::new(1));
 /// Raised when memory may have changed without a delta record since `note_handles_read`.
-static G_MEMORY_CHANGED: AtomicBool = AtomicBool::new(false);
+static G_MEMORY_CHANGED: CacheAligned<AtomicBool> = CacheAligned(AtomicBool::new(false));
 /// Changes begun and not yet flagged.
-static G_CHANGES_LANDING: AtomicU32 = AtomicU32::new(0);
+static G_CHANGES_LANDING: CacheAligned<AtomicU32> = CacheAligned(AtomicU32::new(0));
 
 struct ThreadDelta {
     delta: Delta,
@@ -145,7 +150,7 @@ thread_local! {
 #[inline]
 pub fn note_sync() {
     if !(T_READS_SYNC_SERIAL.get() && T_SYNC_SERIAL_BUMPED.get()) {
-        G_SYNC_SERIAL.fetch_add(1, Ordering::Relaxed);
+        G_SYNC_SERIAL.0.fetch_add(1, Ordering::Relaxed);
         T_SYNC_SERIAL_BUMPED.set(T_READS_SYNC_SERIAL.get());
     }
 }
@@ -155,12 +160,12 @@ pub fn note_sync() {
 pub fn sync_serial() -> u64 {
     T_READS_SYNC_SERIAL.set(true);
     T_SYNC_SERIAL_BUMPED.set(false);
-    G_SYNC_SERIAL.load(Ordering::Acquire)
+    G_SYNC_SERIAL.0.load(Ordering::Acquire)
 }
 
 /// Any thread, before a change `end_memory_change` flags.
 pub fn begin_memory_change() {
-    G_CHANGES_LANDING.fetch_add(1, Ordering::Relaxed);
+    G_CHANGES_LANDING.0.fetch_add(1, Ordering::Relaxed);
     // Visible before the bytes: a comparison that finds them finds the change landing too.
     fence(Ordering::SeqCst);
 }
@@ -181,16 +186,16 @@ pub fn end_memory_change(changed: bool) {
         // Between the bytes and the flag's load, as `note_handles_read` fences between its clear
         // and the resolve's reads.
         fence(Ordering::SeqCst);
-        if !G_MEMORY_CHANGED.load(Ordering::Relaxed) {
-            G_MEMORY_CHANGED.store(true, Ordering::Relaxed);
+        if !G_MEMORY_CHANGED.0.load(Ordering::Relaxed) {
+            G_MEMORY_CHANGED.0.store(true, Ordering::Relaxed);
         }
     }
-    G_CHANGES_LANDING.fetch_sub(1, Ordering::Release);
+    G_CHANGES_LANDING.0.fetch_sub(1, Ordering::Release);
 }
 
 /// The thread that draws, before a full resolve reads the pipeline's texture handles.
 pub fn note_handles_read() {
-    G_MEMORY_CHANGED.store(false, Ordering::Relaxed);
+    G_MEMORY_CHANGED.0.store(false, Ordering::Relaxed);
     fence(Ordering::SeqCst);
     G_HANDLES_SYNC_SERIAL.set(sync_serial());
 }
@@ -200,9 +205,9 @@ pub fn note_handles_read() {
 #[must_use]
 #[inline]
 pub fn handle_memory_unchanged() -> bool {
-    G_CHANGES_LANDING.load(Ordering::Acquire) == 0
-        && !G_MEMORY_CHANGED.load(Ordering::Relaxed)
-        && G_SYNC_SERIAL.load(Ordering::Relaxed) == G_HANDLES_SYNC_SERIAL.get()
+    G_CHANGES_LANDING.0.load(Ordering::Acquire) == 0
+        && !G_MEMORY_CHANGED.0.load(Ordering::Relaxed)
+        && G_SYNC_SERIAL.0.load(Ordering::Relaxed) == G_HANDLES_SYNC_SERIAL.get()
 }
 
 /// `Break`
@@ -224,7 +229,7 @@ pub fn break_(reason: Reason, method: u32) {
     }
     G_LAST_BREAK.store(reason as u32 | (method << 8), Ordering::Relaxed);
     if !(T_READS_SERIAL.get() && T_SERIAL_BUMPED.get()) {
-        G_SERIAL.fetch_add(1, Ordering::Relaxed);
+        G_SERIAL.0.fetch_add(1, Ordering::Relaxed);
         T_SERIAL_BUMPED.set(T_READS_SERIAL.get());
     }
 }
@@ -240,7 +245,7 @@ pub fn break_unsplit(reason: Reason) {
 pub fn serial() -> u64 {
     T_READS_SERIAL.set(true);
     T_SERIAL_BUMPED.set(false);
-    G_SERIAL.load(Ordering::Relaxed)
+    G_SERIAL.0.load(Ordering::Relaxed)
 }
 
 /// What [`DeviceSpans`] asks of a memory manager: the front end and the caches each have their own.

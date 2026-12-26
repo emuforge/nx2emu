@@ -244,8 +244,7 @@ impl Launches {
                 return Err(Some(target));
             }
             let place = device & !(GRANULE - 1);
-            let write = self.inline.binary_search_by_key(&last, |write| write.position);
-            let write = write.ok().map(|i| &self.inline[i]);
+            let write = self.inline.iter().rev().find(|write| write.position == last);
             if at + size as u64 <= granule + GRANULE
                 && let Some(write) =
                     write.filter(|write| write.device == place && !write.overwritten)
@@ -253,8 +252,8 @@ impl Launches {
                 base = Some(&write.qmd);
                 break;
             }
-            let upload = self.uploads.binary_search_by_key(&last, |upload| upload.position);
-            let Some(upload) = upload.ok().map(|i| &self.uploads[i]) else {
+            let Some(upload) = self.uploads.iter().rev().find(|upload| upload.position == last)
+            else {
                 return Err(Some(target));
             };
             if upload.space != eye.space {

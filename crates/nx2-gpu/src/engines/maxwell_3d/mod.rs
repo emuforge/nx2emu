@@ -496,7 +496,12 @@ impl Context<'_> {
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
                     shadow[method] = value;
-                    rv.note_unchecked_into(method, &mut words_mask, &mut key);
+                    rv.note_prepacked_custom_key_into(
+                        method,
+                        u64::from((lo >> 12) & 1),
+                        &mut words_mask,
+                        &mut key,
+                    );
                 }
                 rv.commit_noted(words_mask, key);
             }
@@ -511,7 +516,12 @@ impl Context<'_> {
                     }
                     let value = (entry >> 32) as u32;
                     regs[method] = value;
-                    rv.note_unchecked_into(method, &mut words_mask, &mut key);
+                    rv.note_prepacked_custom_key_into(
+                        method,
+                        u64::from((lo >> 12) & 1),
+                        &mut words_mask,
+                        &mut key,
+                    );
                 }
                 rv.commit_noted(words_mask, key);
             }

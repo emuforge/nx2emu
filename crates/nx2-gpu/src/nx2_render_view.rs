@@ -467,6 +467,27 @@ impl Writes {
         *key |= is_key;
     }
 
+    /// Fast path for `maxwell_3d_store_state_registers` when `custom_key_mask` is set: uses the
+    /// pre-packed `watched` bit (`0` or `1`) without loading `WATCH_MASK`, checking only
+    /// `self.key_mask[word]`.
+    #[inline(always)]
+    pub fn note_prepacked_custom_key_into(
+        &mut self,
+        index: usize,
+        watched: u64,
+        words_mask: &mut u64,
+        key: &mut u64,
+    ) {
+        if index >= NUM_REGS {
+            return;
+        }
+        let word = index >> 6;
+        let bit = watched << (index & 63);
+        self.dirty[word] |= bit;
+        *words_mask |= watched << word;
+        *key |= self.key_mask[word] & bit;
+    }
+
     /// Inline single-register accumulation for fused state-register write loops
     /// (`Nx2RenderView::Writes::NoteUncheckedInto`). Guarded by `< NUM_REGS` and branchless on
     /// `WATCH_MASK` (`key_mask` is always a subset of `WATCH_MASK`) so LLVM eliminates bounds
@@ -585,22 +606,38 @@ impl Writes {
         self.key_words_written |= key_dirty != 0;
         self.key_dirty = 0;
         if wm_all != 0 {
-            if packet.words.capacity() < 32 {
-                packet.words.reserve(32);
-            }
-            let mut wm = wm_all;
-            while wm != 0 {
-                let word = wm.trailing_zeros() as usize;
-                if word >= MASK_WORDS {
-                    break;
+            if (wm_all & (wm_all - 1)) == 0 {
+                // Single-dirty-word fast path (Lichii `nx2_render_view.cpp:277`).
+                let word = wm_all.trailing_zeros() as usize;
+                if word < MASK_WORDS {
+                    let mut bits = std::mem::replace(&mut self.dirty[word], 0);
+                    let reg_base = (word * 64) as u32;
+                    let count = bits.count_ones() as usize;
+                    packet.words.reserve(count);
+                    while bits != 0 {
+                        let index = reg_base + bits.trailing_zeros();
+                        bits &= bits - 1;
+                        packet.words.push(RegPair { index, value: reg_array[index as usize] });
+                    }
                 }
-                wm &= wm - 1;
-                let mut bits = std::mem::replace(&mut self.dirty[word], 0);
-                let reg_base = (word * 64) as u32;
-                while bits != 0 {
-                    let index = reg_base + bits.trailing_zeros();
-                    bits &= bits - 1;
-                    packet.words.push(RegPair { index, value: reg_array[index as usize] });
+            } else {
+                if packet.words.capacity() < 32 {
+                    packet.words.reserve(32);
+                }
+                let mut wm = wm_all;
+                while wm != 0 {
+                    let word = wm.trailing_zeros() as usize;
+                    if word >= MASK_WORDS {
+                        break;
+                    }
+                    wm &= wm - 1;
+                    let mut bits = std::mem::replace(&mut self.dirty[word], 0);
+                    let reg_base = (word * 64) as u32;
+                    while bits != 0 {
+                        let index = reg_base + bits.trailing_zeros();
+                        bits &= bits - 1;
+                        packet.words.push(RegPair { index, value: reg_array[index as usize] });
+                    }
                 }
             }
         }

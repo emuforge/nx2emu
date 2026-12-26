@@ -41,10 +41,10 @@ const MAX_STATE_BLOCK: u16 = 128;
 /// Max words coalesced into one `CbData` entry (matches `CB_WORDS_PUBLISH` so up to 1 KiB
 /// constant uploads stay in a single `write_bound_constant_buffer` call).
 const MAX_CB_BLOCK: u16 = 256;
-/// Spin budget before parking in the kernel.
-const SPIN_BUDGET: Duration = Duration::from_micros(15);
+/// Spin budget before parking in the kernel (matches Lichii's 16,384 Pause() pre-idle spin).
+const SPIN_BUDGET: Duration = Duration::from_micros(100);
 /// Fast spin iterations before calling `Instant::now()` (avoids vDSO calls on sub-us waits).
-const FAST_SPIN_ITERS: u32 = 64;
+const FAST_SPIN_ITERS: u32 = 128;
 
 /// Cache-line padded wrapper preventing false sharing between producer and consumer atomics.
 #[repr(align(128))]
@@ -892,9 +892,9 @@ impl<T> Back<T> {
     /// Parks on the condition variable after [`Self::spin_for_next`] returned `None` (and the
     /// caller ran its post-spin idle hook). Always clears `is_idle` on return.
     pub fn park_for_next(&mut self, wait: Option<Duration>, spin_start: Instant) -> Next<T> {
-        // Lichii `gpu_split.cpp:2400-2409`: brief post-flush spin so a front waking right after
-        // our idle hook can publish its next 8-word batch without a kernel futex round-trip.
-        for _ in 0..FAST_SPIN_ITERS {
+        // Lichii `gpu_split.cpp:2520-2530`: post-flush spin so a front waking right after our idle
+        // hook can publish its next 8-word batch without a kernel futex round-trip.
+        for _ in 0..256 {
             if let Some(next) = self.try_next() {
                 self.common.is_idle.0.store(false, Ordering::Relaxed);
                 return next;

@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Default engine-side spin before parking (`30 us`).
-pub const DEFAULT_SPIN: Duration = Duration::from_micros(30);
-/// Default render-side spin before parking (`40 us`, matching Lichii `kDefaultRenderSpinUs`).
-pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(40);
+/// Default engine-side spin before parking (`15 us`).
+pub const DEFAULT_SPIN: Duration = Duration::from_micros(15);
+/// Default render-side spin before parking (`12 us`, keeping burst wakeups sub-us without
+/// burning a full core spinning when `GPURender` outpaces `draws`).
+pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(12);
 /// Default ring slot count (power of two).
 pub const DEFAULT_SLOTS: usize = 1024;
 

@@ -84,6 +84,7 @@ impl BackState {
     pub fn run(mut self, mut ring: Back<Self>) {
         nx2_types::affinity::pin_gpu_back();
         let mut batches_since_tell: u32 = 0;
+        let mut is_quiet = false;
         loop {
             let next = match ring.try_next() {
                 Some(next) => next,
@@ -112,11 +113,14 @@ impl BackState {
                     let next = match ring.spin_for_next(wait) {
                         Some(next) => next,
                         None => {
-                            // Lichii `gpu_split.cpp:2385-2398` (`idle_hook`): after spinning ~15 us
-                            // with no new batches, submit deferred Vulkan work once unconditionally
-                            // before parking so GPU list copies and fences never sit idle.
-                            let _ = ring.take_flush_request();
-                            self.gpu.shared.renderer.flush_deferred();
+                            // Lichii `gpu_split.cpp:2513-2518` (`idle_hook`): run deferred flush
+                            // once on the busy -> quiet transition (or explicit flush request),
+                            // not on every repeated timeout while already quiet.
+                            if !is_quiet || ring.take_flush_request() {
+                                let _ = ring.take_flush_request();
+                                self.gpu.shared.renderer.flush_deferred();
+                                is_quiet = true;
+                            }
                             ring.park_for_next(wait, start)
                         }
                     };
@@ -141,6 +145,7 @@ impl BackState {
             };
             match next {
                 Next::Batch(mut batch) => {
+                    is_quiet = false;
                     self.gpu.shared.renderer.begin_batch();
                     self.take(&mut batch, &ring);
                     self.gpu.shared.renderer.end_batch();
@@ -151,8 +156,9 @@ impl BackState {
                     batches_since_tell += 1;
                 }
                 Next::Nothing => {
-                    let _ = ring.take_flush_request();
-                    self.gpu.shared.renderer.flush_deferred();
+                    if ring.take_flush_request() {
+                        self.gpu.shared.renderer.flush_deferred();
+                    }
                 }
                 Next::End => {
                     self.tell();

@@ -511,6 +511,7 @@ impl Worker {
             log::error(format_args!("The timer slack of the graphics thread stays: {error}"));
         }
         let mut last_was_timeout = false;
+        let mut last_flush_req: Option<Instant> = None;
         loop {
             if self.gpu.shared.ending.load(Ordering::Relaxed) {
                 break;
@@ -525,8 +526,9 @@ impl Worker {
                         split.waits.add("(found by looking)", self.moved.elapsed());
                     }
                     self.moved = Instant::now();
+                    last_was_timeout = false;
+                    last_flush_req = None;
                 }
-                last_was_timeout = false;
                 if self.gpu.shared.ending.load(Ordering::Relaxed) {
                     break;
                 }
@@ -535,6 +537,8 @@ impl Worker {
                 match jobs.try_recv() {
                     Ok(job) => {
                         self.moved = Instant::now();
+                        last_was_timeout = false;
+                        last_flush_req = None;
                         self.handle_job(job);
                         if self.gpu.shared.ending.load(Ordering::Relaxed) {
                             break;
@@ -547,18 +551,20 @@ impl Worker {
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
                 if !self.has_held() {
+                    last_flush_req = None;
                     continue;
                 }
-                if !last_was_timeout && let Some(split) = self.gpu.shared.split.as_deref_mut() {
+                if let Some(split) = self.gpu.shared.split.as_deref_mut() {
                     let mut needs_publish = false;
                     let mut needs_gpu_flush = false;
                     for channel in self.gpu.channels.values() {
                         if matches!(channel.hold, Some(Hold::List { .. })) {
                             needs_publish = true;
-                            needs_gpu_flush = true;
-                            break;
-                        }
-                        if matches!(channel.hold, Some(Hold::Memory { .. }))
+                            if split.ring.ran(split.ring.position()) {
+                                needs_gpu_flush = true;
+                                break;
+                            }
+                        } else if matches!(channel.hold, Some(Hold::Memory { .. }))
                             && channel.front.is_coming
                         {
                             needs_publish = true;
@@ -568,11 +574,19 @@ impl Worker {
                             }
                         }
                     }
-                    if needs_publish {
+                    if needs_publish && !last_was_timeout {
                         split.ring.publish();
                     }
-                    if needs_gpu_flush && !split.view.request_render_flush() {
-                        split.ring.request_flush();
+                    // Request a render flush once the back has reached the awaited entry, with a
+                    // 250 us retry cooldown so we neither spam 1,500+ flushes/s nor deadlock if
+                    // a flush races ahead of the back posting its packet to GPURender.
+                    if needs_gpu_flush
+                        && last_flush_req.is_none_or(|t| t.elapsed() >= Duration::from_micros(250))
+                    {
+                        last_flush_req = Some(Instant::now());
+                        if !split.view.request_render_flush() {
+                            split.ring.request_flush();
+                        }
                     }
                 }
                 let after = self.look_again().unwrap_or(POLL_SLOW);
@@ -594,6 +608,8 @@ impl Worker {
                             while self.show() {}
                         }
                         self.moved = Instant::now();
+                        last_was_timeout = false;
+                        last_flush_req = None;
                         self.handle_job(job);
                     }
                     Err(RecvTimeoutError::Timeout) => {
@@ -604,6 +620,7 @@ impl Worker {
                 }
             } else {
                 last_was_timeout = false;
+                last_flush_req = None;
                 let look_again = self.look_again();
                 let start = Instant::now();
                 self.gpu.shared.split.iter().for_each(|split| split.ring.set_sleeping(true));

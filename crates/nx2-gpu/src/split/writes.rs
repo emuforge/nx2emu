@@ -489,8 +489,9 @@ impl Writes {
         if position > self.sync {
             self.sync = position;
         }
-        if self.writer > self.synced_writer {
-            self.synced_writer = self.writer;
+        let synced_unplaced = self.writer.min(self.sync);
+        if synced_unplaced > self.synced_writer {
+            self.synced_writer = synced_unplaced;
         }
         if self.placed_synced_tail < self.placed_head {
             self.placed_synced_tail = self.placed_head;
@@ -561,13 +562,14 @@ impl Writes {
             return 0;
         }
         self.prune_placed(ran);
-        let floor = self.synced_writer.max(ran);
+        let synced_unplaced = self.synced_writer.min(self.sync);
+        let floor = synced_unplaced.max(ran);
         let placed = if floor >= self.sync {
             0
         } else {
             self.placed_writers_target(at, size, self.sync, floor, self.placed_synced_tail)
         };
-        self.synced_writer.max(placed)
+        synced_unplaced.max(placed)
     }
 
     /// Last compute launch or copy that can write `[at, at + size)` (placed or unplaced),

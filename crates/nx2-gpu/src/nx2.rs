@@ -52,6 +52,7 @@ struct Word {
 #[derive(Default)]
 struct MirrorShadow {
     direct_words: HashSet<u64>,
+    direct_gpu_words: HashSet<GPUVAddr>,
     words: HashMap<u64, Word>,
 }
 
@@ -82,6 +83,7 @@ pub struct Semaphores {
     /// Where regions start.
     regions: Mutex<HashSet<GPUVAddr>>,
     shadow: Mutex<MirrorShadow>,
+    has_direct_gpu_words: AtomicBool,
     waiters: Mutex<Vec<Slot>>,
     /// Releases that the back of the split gave to the card and that are not in memory yet, by the word's address: the last
     /// value, and how many there are.
@@ -100,6 +102,7 @@ impl Default for Semaphores {
         Self {
             regions: Mutex::default(),
             shadow: Mutex::default(),
+            has_direct_gpu_words: AtomicBool::new(false),
             waiters: Mutex::default(),
             promises: Mutex::default(),
             waker: Mutex::default(),
@@ -122,12 +125,18 @@ impl Semaphores {
     /// `Nx2RemoveSemaphoreRegion`: the region's memory was destroyed, stop mirroring into it.
     pub fn remove_semaphore_region(&self, start: GPUVAddr) {
         lock(&self.regions).remove(&start);
+        let mut shadow = lock(&self.shadow);
+        shadow.direct_gpu_words.retain(|&word| (word & !0xfff) != start);
+        if shadow.direct_gpu_words.is_empty() {
+            self.has_direct_gpu_words.store(false, Ordering::Release);
+        }
     }
 
     /// `Nx2ClearSemaphoreRegions`.
     pub fn clear_semaphore_regions(&self) {
         lock(&self.regions).clear();
         *lock(&self.shadow) = MirrorShadow::default();
+        self.has_direct_gpu_words.store(false, Ordering::Release);
     }
 
     pub(crate) fn in_semaphore_first_page(&self, address: GPUVAddr) -> bool {
@@ -147,11 +156,27 @@ impl Semaphores {
             return;
         }
         let word = device_address & !3;
+        let gpu_word = gpu_address & !3;
         let mut shadow = lock(&self.shadow);
         if shadow.direct_words.len() < MAX_DIRECT_WORDS {
             shadow.direct_words.insert(word);
         }
+        if shadow.direct_gpu_words.len() < MAX_DIRECT_WORDS {
+            shadow.direct_gpu_words.insert(gpu_word);
+            self.has_direct_gpu_words.store(true, Ordering::Release);
+        }
         shadow.words.remove(&word);
+    }
+
+    /// `Nx2DirectReleaseWords::Contains`: whether a first-page GPU word has received a direct
+    /// release of its own counter and therefore suppresses mirrored releases (Lichii `nx2.h:208`).
+    #[inline]
+    #[must_use]
+    pub fn is_direct_release_word(&self, gpu_address: GPUVAddr) -> bool {
+        if !self.has_direct_gpu_words.load(Ordering::Acquire) {
+            return false;
+        }
+        lock(&self.shadow).direct_gpu_words.contains(&(gpu_address & !3))
     }
 
     /// `NoteCombinedRelease`: a direct release that combines with the word it lands on (a QMD max or reduction) took guest

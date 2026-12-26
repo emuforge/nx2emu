@@ -1445,7 +1445,11 @@ impl Context<'_> {
                 let fenced = argument & (1 << 24) != 0;
                 let size = if fenced { 4 } else { 16 };
                 let landing = if fenced { Landing::Fenced } else { Landing::Back };
-                let mirror = self.shared.semaphores.semaphore_mirror(address);
+                let mirror = self
+                    .shared
+                    .semaphores
+                    .semaphore_mirror(address)
+                    .filter(|&m| !self.shared.semaphores.is_direct_release_word(m));
                 wrote[0] = Some(Wrote::Semaphore {
                     at: address,
                     size,
@@ -1831,8 +1835,9 @@ impl Context<'_> {
                 }
             };
         }
-        // ACQUIRE_GEQUAL: values only advance, check queued write, promises, then memory.
-        let diverted = self.shared.semaphores.diverts(device);
+        // ACQUIRE_GEQUAL: values only advance, check queued write, promises, then memory
+        // (Lichii `puller.cpp:240-277`: direct-release words suppress mirrors upfront, so once the
+        // back has run a queued release we fall straight through to memory without draining).
         let queued =
             self.shared.split.as_deref().and_then(|split| Self::merged_queued_write(split, device));
         if let Some(q) = queued {
@@ -1840,20 +1845,6 @@ impl Context<'_> {
                 return AcquireCheck::MetByQueued(q.position);
             }
             let ran = self.shared.split.as_deref().is_some_and(|split| split.ring.ran(q.position));
-            if diverted && q.fenced {
-                if read_current(self).is_some_and(|cur| !matches(operation, value, cur)) {
-                    if q.known && !q.at_least {
-                        if !ran && let Some(split) = self.shared.split() {
-                            split.ring.publish();
-                        }
-                        return AcquireCheck::NotMet;
-                    }
-                    if resumed_poll && ran {
-                        return AcquireCheck::NotMet;
-                    }
-                }
-                return AcquireCheck::Drain("a semaphore drain (gequal_diverted)");
-            }
             if !ran {
                 if q.known {
                     if !q.at_least {
@@ -2143,10 +2134,10 @@ impl Context<'_> {
             return FrontList::Words(words);
         }
         // Lichii `dma_pusher.cpp:620-629` (`WaitForSyncedListWrites`): when a page is not yet
-        // marked GPU-written but synced compute/copy writers overlap it, wait inline for `target`
-        // and re-check the cache view.
+        // marked GPU-written (`!is_written`) but synced compute/copy writers overlap it, wait
+        // inline for `target` and re-check the cache view.
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
-        if !resumed && !is_newer && !ran {
+        if !resumed && !is_written && !ran {
             let start = Instant::now();
             if split.ring.wait_until(target) {
                 split.waits.add("a list, until the back is there (writers)", start.elapsed());
