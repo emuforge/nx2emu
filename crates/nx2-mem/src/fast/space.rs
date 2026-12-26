@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use bytemuck::Pod;
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
@@ -68,50 +68,155 @@ type Listener = Box<dyn Fn(VAddr, u64) + Send + Sync>;
 /// By the first page.
 type Extents = BTreeMap<u64, Extent>;
 
-/// The extents in the order of their memory.
+/// Tier ceilings (in 4 KiB pages) for the reverse physical-page index.
+const SMALL_MAX_PAGES: u64 = 64;
+const MED_MAX_PAGES: u64 = 4096;
+
+/// Tiered reverse physical-page index kept incrementally in sync with virtual extents.
+/// Splitting by extent length bounds backward range scans by each tier ceiling so a single
+/// large heap mapping never forces a linear scan of small extents.
+#[derive(Default)]
 struct Places {
-    /// The first page in main memory, and that of the address space.
-    list: Vec<(u64, u64, Extent)>,
-    /// The pages of the largest.
-    longest: u64,
+    small: BTreeMap<(u64, u64), Extent>,
+    med: BTreeMap<(u64, u64), Extent>,
+    large: BTreeMap<(u64, u64), Extent>,
 }
 
 impl Places {
-    fn new(extents: &Extents) -> Self {
-        let mut list: Vec<_> = extents
-            .iter()
-            .map(|(&first, &extent)| (extent.physical.page_index(), first, extent))
-            .collect();
-        list.sort_unstable_by_key(|&(page, first, _)| (page, first));
-        let longest = list.iter().map(|(.., extent)| extent.pages).max().unwrap_or(0);
-        Self { list, longest }
+    fn tier_mut(&mut self, pages: u64) -> &mut BTreeMap<(u64, u64), Extent> {
+        if pages <= SMALL_MAX_PAGES {
+            &mut self.small
+        } else if pages <= MED_MAX_PAGES {
+            &mut self.med
+        } else {
+            &mut self.large
+        }
     }
 
-    /// The parts of extents that have some of these pages of main memory, each with its first page.
-    fn within(&self, pages: &Range<u64>) -> impl Iterator<Item = (u64, Extent)> {
-        let end = self.list.partition_point(|&(page, ..)| page < pages.end);
+    fn insert(&mut self, first: u64, extent: Extent) {
+        self.tier_mut(extent.pages).insert((extent.physical.page_index(), first), extent);
+    }
+
+    fn remove(&mut self, first: u64, extent: Extent) {
+        self.tier_mut(extent.pages).remove(&(extent.physical.page_index(), first));
+    }
+
+    fn set_permission(&mut self, first: u64, extent: Extent) {
+        if let Some(slot) =
+            self.tier_mut(extent.pages).get_mut(&(extent.physical.page_index(), first))
+        {
+            slot.permission = extent.permission;
+        }
+    }
+
+    /// Calls `f` for every part of a mapped extent overlapping `pages` in physical memory.
+    fn for_each_within(&self, pages: &Range<u64>, mut f: impl FnMut(u64, Extent)) {
+        if pages.start >= pages.end {
+            return;
+        }
         let from = pages.start;
         let to = pages.end;
-        let near = self.list[..end].iter().rev();
-        near.take_while(move |&&(page, ..)| page + self.longest > from).filter_map(
-            move |&(page, first, extent)| {
-                let (start, end) = (page.max(from), (page + extent.pages).min(to));
+        let mut visit = |&(page, first): &(u64, u64), &extent: &Extent| {
+            let start = page.max(from);
+            let end = (page + extent.pages).min(to);
+            if let Some(len) = end.checked_sub(start)
+                && len != 0
+            {
                 let physical = PAddr(start * PAGE_SIZE);
-                let part = Extent { pages: end.checked_sub(start)?, physical, ..extent };
-                (part.pages != 0).then_some((first + (start - page), part))
-            },
-        )
+                let part = Extent { pages: len, physical, ..extent };
+                f(first + (start - page), part);
+            }
+        };
+        for (key, extent) in self
+            .small
+            .range(..(to, 0))
+            .rev()
+            .take_while(|&(&(page, _), _)| page.saturating_add(SMALL_MAX_PAGES) > from)
+        {
+            visit(key, extent);
+        }
+        for (key, extent) in self
+            .med
+            .range(..(to, 0))
+            .rev()
+            .take_while(|&(&(page, _), _)| page.saturating_add(MED_MAX_PAGES) > from)
+        {
+            visit(key, extent);
+        }
+        for (key, extent) in self.large.range(..(to, 0)).rev() {
+            visit(key, extent);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Mappings {
+    by_virt: Extents,
+    places: Places,
+}
+
+impl Mappings {
+    fn insert(&mut self, first: u64, extent: Extent) {
+        self.by_virt.insert(first, extent);
+        self.places.insert(first, extent);
+    }
+
+    fn remove(&mut self, first: u64) {
+        if let Some(extent) = self.by_virt.remove(&first) {
+            self.places.remove(first, extent);
+        }
+    }
+
+    fn set_permission(&mut self, first: u64, permission: Permission) -> Extent {
+        let extent = self.by_virt.get_mut(&first).expect("an extent that was found");
+        extent.permission = permission;
+        let extent = *extent;
+        self.places.set_permission(first, extent);
+        extent
+    }
+
+    /// Splits extents so that whole ones cover `range`, and gives their first pages.
+    fn cut_out(&mut self, range: &Range<u64>) -> Result<Vec<u64>, MapError> {
+        let start =
+            self.by_virt.range(..=range.start).next_back().map_or(range.start, |(&first, _)| first);
+        let mut covered = range.start;
+        for (&first, extent) in self.by_virt.range(start..range.end) {
+            if first > covered {
+                break;
+            }
+            covered = covered.max(first + extent.pages);
+        }
+        // An extent that ends before the range covers nothing of it.
+        if covered < range.end {
+            return Err(MapError::NotMapped);
+        }
+        for at in [range.start, range.end] {
+            let Some((&first, extent)) = self.by_virt.range_mut(..at).next_back() else {
+                continue;
+            };
+            let left = at - first;
+            if left < extent.pages {
+                let old = *extent;
+                let physical = old.physical.add(left * PAGE_SIZE);
+                let right = Extent { pages: old.pages - left, physical, ..old };
+                extent.pages = left;
+                let left_extent = *extent;
+                self.by_virt.insert(at, right);
+                self.places.remove(first, old);
+                self.places.insert(first, left_extent);
+                self.places.insert(at, right);
+            }
+        }
+        Ok(self.by_virt.range(range.clone()).map(|(&first, _)| first).collect())
     }
 }
 
 pub(super) struct Inner {
     memory: PhysicalMemory,
     limit: u64,
-    /// For accesses. It is changed only with the lock on `extents`, and read without it.
+    /// For accesses. It is changed only with the lock on `mappings`, and read without it.
     table: Table<AtomicU64>,
-    extents: RwLock<Extents>,
-    /// The extents by where they are in main memory, once somebody asked. Every change of `extents` takes it away.
-    places: Mutex<Option<Places>>,
+    mappings: RwLock<Mappings>,
     view: OnceLock<View>,
     /// Whether this address space has registered with `memory.tracker()`.
     tracker_registered: AtomicBool,
@@ -134,8 +239,7 @@ impl AddressSpace {
             memory,
             limit,
             table: Table::new((limit / PAGE_SIZE) as usize),
-            extents: RwLock::default(),
-            places: Mutex::default(),
+            mappings: RwLock::default(),
             view: OnceLock::new(),
             tracker_registered: AtomicBool::new(false),
             fast_table_active: AtomicBool::new(false),
@@ -165,13 +269,13 @@ impl AddressSpace {
             return Err(MapError::OutOfRange);
         }
         let _protection = self.0.memory.tracker().protection();
-        let mut extents = self.0.write();
-        let before = extents.range(..range.end).next_back();
+        let mut mappings = self.0.write();
+        let before = mappings.by_virt.range(..range.end).next_back();
         if before.is_some_and(|(first, extent)| first + extent.pages > range.start) {
             return Err(MapError::Occupied);
         }
         let extent = Extent { pages: range.end - range.start, physical, permission };
-        extents.insert(range.start, extent);
+        mappings.insert(range.start, extent);
         self.0.fill_table(range.start, extent);
         self.0.show(range.start, extent, true);
         Ok(())
@@ -180,9 +284,9 @@ impl AddressSpace {
     /// Takes a mapping away. Every page has to be mapped.
     pub fn unmap(&self, at: VAddr, size: u64) -> Result<(), MapError> {
         let range = self.pages_of(at, size)?;
-        let mut extents = self.0.write();
-        for first in cut_out(&mut extents, &range)? {
-            extents.remove(&first);
+        let mut mappings = self.0.write();
+        for first in mappings.cut_out(&range)? {
+            mappings.remove(first);
         }
         for slot in &self.0.table[range.start as usize..range.end as usize] {
             slot.store(0, Ordering::Release);
@@ -200,7 +304,7 @@ impl AddressSpace {
                 );
             }
         }
-        drop(extents);
+        drop(mappings);
         self.0.tell(at, size);
         Ok(())
     }
@@ -209,15 +313,13 @@ impl AddressSpace {
     pub fn protect(&self, at: VAddr, size: u64, permission: Permission) -> Result<(), MapError> {
         let range = self.pages_of(at, size)?;
         let protection = self.0.memory.tracker().protection();
-        let mut extents = self.0.write();
-        for first in cut_out(&mut extents, &range)? {
-            let extent = extents.get_mut(&first).expect("an extent that was found");
-            extent.permission = permission;
-            let extent = *extent;
+        let mut mappings = self.0.write();
+        for first in mappings.cut_out(&range)? {
+            let extent = mappings.set_permission(first, permission);
             self.0.fill_table(first, extent);
             self.0.show(first, extent, false);
         }
-        drop(extents);
+        drop(mappings);
         drop(protection);
         self.0.tell(at, size);
         Ok(())
@@ -227,15 +329,15 @@ impl AddressSpace {
     #[must_use]
     pub fn region(&self, at: VAddr) -> Option<Region> {
         let at = untag(at);
-        let extents = self.0.extents.read().expect("no panic under the lock");
+        let mappings = self.0.mappings.read().expect("no panic under the lock");
         let page = at.page_index();
-        let (&first, extent) = extents.range(..=page).next_back()?;
+        let (&first, extent) = mappings.by_virt.range(..=page).next_back()?;
         if first + extent.pages <= page {
             return None;
         }
         let physical = extent.physical.add((page - first) * PAGE_SIZE);
         let mut end = first + extent.pages;
-        for (&next, more) in extents.range(end..) {
+        for (&next, more) in mappings.by_virt.range(end..) {
             let follows = physical.add((next - page) * PAGE_SIZE) == more.physical;
             if next != end || !follows || more.permission != extent.permission {
                 break;
@@ -472,16 +574,16 @@ impl AddressSpace {
         let tracker = self.0.memory.tracker();
         let mut protection = tracker.protection();
         self.register_with_tracker(&mut protection);
-        let extents = self.0.write();
+        let mappings = self.0.write();
         if self.0.view.set(View::new(self.0.limit)).is_ok() {
             #[cfg(not(target_os = "macos"))]
-            for (&first, &extent) in &*extents {
+            for (&first, &extent) in &mappings.by_virt {
                 self.0.show(first, extent, true);
             }
             #[cfg(target_os = "macos")]
             {
                 let mut next_hpage = 0_u64;
-                for (&first, &extent) in &*extents {
+                for (&first, &extent) in &mappings.by_virt {
                     let start = (first / GUEST_PAGES_PER_HOST).max(next_hpage);
                     let end = (first + extent.pages).div_ceil(GUEST_PAGES_PER_HOST);
                     if start < end {
@@ -507,10 +609,10 @@ impl AddressSpace {
         if !self.0.fast_table_active.load(Ordering::Acquire) {
             let tracker = self.0.memory.tracker();
             let mut protection = tracker.protection();
-            let extents = self.0.write();
+            let mappings = self.0.write();
             if !self.0.fast_table_active.load(Ordering::Relaxed) {
                 self.register_with_tracker(&mut protection);
-                for (&first, &extent) in &*extents {
+                for (&first, &extent) in &mappings.by_virt {
                     self.0.fill_table(first, extent);
                 }
                 self.0.fast_table_active.store(true, Ordering::Release);
@@ -596,39 +698,10 @@ fn in_one_page(at: VAddr, size: usize) -> bool {
     at.page_offset() + size as u64 <= PAGE_SIZE && size != 0
 }
 
-/// Splits extents so that whole ones cover `range`, and gives their first pages.
-fn cut_out(extents: &mut Extents, range: &Range<u64>) -> Result<Vec<u64>, MapError> {
-    let start = extents.range(..=range.start).next_back().map_or(range.start, |(&first, _)| first);
-    let mut covered = range.start;
-    for (&first, extent) in extents.range(start..range.end) {
-        if first > covered {
-            break;
-        }
-        covered = covered.max(first + extent.pages);
-    }
-    // An extent that ends before the range covers nothing of it.
-    if covered < range.end {
-        return Err(MapError::NotMapped);
-    }
-    for at in [range.start, range.end] {
-        let Some((&first, extent)) = extents.range_mut(..at).next_back() else { continue };
-        let left = at - first;
-        if left < extent.pages {
-            let physical = extent.physical.add(left * PAGE_SIZE);
-            let right = Extent { pages: extent.pages - left, physical, ..*extent };
-            extent.pages = left;
-            extents.insert(at, right);
-        }
-    }
-    Ok(extents.range(range.clone()).map(|(&first, _)| first).collect())
-}
-
 impl Inner {
-    /// The extents, to be changed.
-    fn write(&self) -> RwLockWriteGuard<'_, Extents> {
-        let extents = self.extents.write().expect("no panic under the lock");
-        *self.places.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        extents
+    /// The mappings, to be changed.
+    fn write(&self) -> RwLockWriteGuard<'_, Mappings> {
+        self.mappings.write().expect("no panic under the lock")
     }
 
     fn tell(&self, at: VAddr, size: u64) {
@@ -774,10 +847,9 @@ impl Inner {
             return;
         }
         // A mapping that is made or changed waits for the caller's lock, and one that goes away for this one.
-        let extents = self.extents.read().expect("no panic under the lock");
-        let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let mappings = self.mappings.read().expect("no panic under the lock");
         let tracker = self.memory.tracker();
-        for (first, part) in places.get_or_insert_with(|| Places::new(&extents)).within(&pages) {
+        mappings.places.for_each_within(&pages, |first, part| {
             if update_table {
                 let base_page = part.physical.page_index();
                 let mut phys = part.physical;
@@ -804,6 +876,6 @@ impl Inner {
                     self.sync_host_pages(start_hpage..end_hpage, false);
                 }
             }
-        }
+        });
     }
 }
