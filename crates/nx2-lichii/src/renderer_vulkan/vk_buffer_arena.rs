@@ -760,10 +760,19 @@ impl Body for CopyBody {
                 scheduler.record_upload(src, dst, copies);
                 return;
             }
-            let copies = copies.to_vec();
-            scheduler.record_upload_buffer(move |upload_cmdbuf| {
-                upload_cmdbuf.copy_buffer(src, dst, &copies);
-            });
+            if copies.len() <= 4 {
+                let len = copies.len();
+                let mut inline = [vk::BufferCopy::default(); 4];
+                inline[..len].copy_from_slice(copies);
+                scheduler.record_upload_buffer(move |upload_cmdbuf| {
+                    upload_cmdbuf.copy_buffer(src, dst, &inline[..len]);
+                });
+            } else {
+                let copies = copies.to_vec();
+                scheduler.record_upload_buffer(move |upload_cmdbuf| {
+                    upload_cmdbuf.copy_buffer(src, dst, &copies);
+                });
+            }
             return;
         }
         scheduler.record_with_array(copies, move |cmdbuf, copies| {

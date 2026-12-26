@@ -1803,7 +1803,7 @@ pub struct GraphicsBackSpec {
     spec: Spec,
     pipeline_id: usize,
     enabled_uniform_buffer_masks: [u32; NUM_STAGES],
-    uniform_buffer_sizes: UniformBufferSizes,
+    uniform_buffer_sizes: Arc<UniformBufferSizes>,
     texture_is_storage_ptr: Vec<bool>,
     stage_texture_ptr_base: [usize; NUM_STAGES],
     any_texture_is_storage_ptr: bool,
@@ -2165,7 +2165,7 @@ impl GraphicsBackSpec {
         if cache_hit {
             half.handles.extend_from_slice(&caches.handles);
         } else if num_image_elements != 0 {
-            const MAX_INLINE_HANDLE_CBUF_BYTES: u32 = 4096;
+            const MAX_INLINE_HANDLE_CBUF_BYTES: u32 = 16384;
             let mut can_defer_handles =
                 !self.back_has_indirect_reads && buffer_runtime.has_render_inline();
             if can_defer_handles {
@@ -2283,7 +2283,7 @@ impl GraphicsBackSpec {
                             half.inline_cbuf_count += 1;
                             continue;
                         }
-                        let mut chunks = [(std::ptr::null::<u8>(), nx2_types::PAddr(0), 0usize); 2];
+                        let mut chunks = [(std::ptr::null::<u8>(), nx2_types::PAddr(0), 0usize); 5];
                         let mut chunk_count = 0usize;
                         let mut cur = slice_begin;
                         let mut rem = watch_size as usize;
@@ -2616,7 +2616,7 @@ pub struct GraphicsPipeline {
 
     depth_feedback: DepthFeedback,
     enabled_uniform_buffer_masks: [u32; NUM_STAGES],
-    uniform_buffer_sizes: UniformBufferSizes,
+    uniform_buffer_sizes: Arc<UniformBufferSizes>,
     /// Set 1 (`is_separate_texture_array`): its layout and bindings, which stages keep their
     /// large texture arrays there, and the set the draw being configured binds (and the one the
     /// delta draws keep).
@@ -3229,12 +3229,13 @@ impl GraphicsPipeline {
             }
         }
         let pipeline_id = Arc::as_ptr(&shared) as usize;
+        let uniform_buffer_sizes = Arc::new(uniform_buffer_sizes);
         let back_spec = Arc::new(GraphicsBackSpec {
             shared: Arc::clone(&shared),
             spec,
             pipeline_id,
             enabled_uniform_buffer_masks,
-            uniform_buffer_sizes,
+            uniform_buffer_sizes: Arc::clone(&uniform_buffer_sizes),
             texture_is_storage_ptr: texture_is_storage_ptr.clone(),
             stage_texture_ptr_base,
             any_texture_is_storage_ptr,

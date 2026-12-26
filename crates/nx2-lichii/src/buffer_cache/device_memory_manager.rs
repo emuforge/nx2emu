@@ -77,26 +77,18 @@ impl MaxwellDeviceMemoryManager {
         self.memory.physical.direct_ptr(paddr, DEVICE_PAGESIZE as usize)
     }
 
-    /// Lichii `DirectUniformPointer` (`uniform_stream_reuse.h:111-129`): returns a direct host
-    /// pointer when `[address .. address + size)` lies in one 4 KiB page or two physically
-    /// contiguous 4 KiB pages of guest main memory, avoiding per-bind page-table walks and copies.
+    /// Returns a direct host pointer when `[address .. address + size)` maps to a contiguous run
+    /// of guest physical memory, avoiding per-bind page-table walks and staging copies for UBOs
+    /// and buffer uploads of any size.
     #[inline(always)]
     #[must_use]
     pub fn get_direct_ptr(&self, address: DAddr, size: usize) -> Option<*const u8> {
         if size == 0 {
             return None;
         }
-        let page_off = address & (DEVICE_PAGESIZE - 1);
-        if page_off + size as u64 <= DEVICE_PAGESIZE {
-            let paddr = self.memory.ranges.place(address)?;
-            return self.memory.physical.direct_ptr(paddr, size);
-        }
-        let p0 = self.memory.ranges.place(address)?;
-        let first_chunk = DEVICE_PAGESIZE - page_off;
-        if size as u64 - first_chunk <= DEVICE_PAGESIZE
-            && self.memory.ranges.place(address + first_chunk) == Some(PAddr(p0.0 + first_chunk))
-        {
-            return self.memory.physical.direct_ptr(p0, size);
+        let (place, len) = self.memory.ranges.find(address, size as u64);
+        if len >= size as u64 {
+            return self.memory.physical.direct_ptr(place?, size);
         }
         None
     }
@@ -225,15 +217,48 @@ impl MaxwellDeviceMemoryManager {
     /// Watches those of the taken pages again that a cache still counts on after it was told of the writes. Most are not
     /// tracked any more, as their contents have to be uploaded anew.
     pub fn watch_cached(&self, pages: &[DAddr]) {
+        const MAX_BRIDGE_GAP_PAGES: u64 = 16;
         let is_cached = |page: &&DAddr| self.is_range_cached(**page, DEVICE_PAGESIZE as usize);
         let mut places: Vec<PAddr> =
             pages.iter().filter(is_cached).filter_map(|page| self.get_pointer(*page)).collect();
+        if places.is_empty() {
+            return;
+        }
         places.sort_unstable();
         places.dedup();
-        for run in places.chunk_by(|a, b| a.0 + DEVICE_PAGESIZE == b.0) {
-            let size = run.len() as u64 * DEVICE_PAGESIZE;
-            self.memory.physical.tracker().watch(range(run[0], size));
+        let tracker = self.memory.physical.tracker();
+        let mut run_start = places[0];
+        let mut run_end = run_start.0 + DEVICE_PAGESIZE;
+        for &place in &places[1..] {
+            if place.0 == run_end {
+                run_end += DEVICE_PAGESIZE;
+                continue;
+            }
+            let gap = place.0.saturating_sub(run_end);
+            if gap > 0 && gap <= MAX_BRIDGE_GAP_PAGES * DEVICE_PAGESIZE {
+                let gap_pages = gap / DEVICE_PAGESIZE;
+                let mut bridge_ok = true;
+                for i in 0..gap_pages {
+                    let gp = (run_end + i * DEVICE_PAGESIZE) >> DEVICE_PAGEBITS;
+                    if gp as usize >= self.cached_pages.len()
+                        || self.cached_pages[gp as usize].load(Ordering::Relaxed) == 0
+                        || self.get_pointer(gp << DEVICE_PAGEBITS)
+                            != Some(PAddr(gp << DEVICE_PAGEBITS))
+                    {
+                        bridge_ok = false;
+                        break;
+                    }
+                }
+                if bridge_ok {
+                    run_end = place.0 + DEVICE_PAGESIZE;
+                    continue;
+                }
+            }
+            tracker.watch(range(run_start, run_end - run_start.0));
+            run_start = place;
+            run_end = place.0 + DEVICE_PAGESIZE;
         }
+        tracker.watch(range(run_start, run_end - run_start.0));
     }
 }
 
@@ -242,12 +267,14 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
         if ranges.is_empty() {
             return;
         }
+        const MAX_BRIDGE_GAP_PAGES: u64 = 16;
         // A page that starts or stops being watched counts as a change to memory for fast draws.
         let mut watch_changed = false;
         let mem_change = nx2_fast_draw::try_begin_memory_change();
         fence(Ordering::Acquire);
         let mut cache_begin = PAddr(0);
-        let mut cache_bytes = 0;
+        let mut cache_bytes = 0u64;
+        let mut prev_page_end = 0u64;
         let release_pending = |cache_begin: PAddr, cache_bytes: &mut u64| {
             if *cache_bytes > 0 {
                 self.memory.physical.tracker().watch(range(cache_begin, *cache_bytes));
@@ -255,22 +282,54 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
             }
         };
         for &(addr, size) in ranges {
-            let page_end = (addr + size as u64).div_ceil(DEVICE_PAGESIZE);
-            let page_end = page_end.min(self.cached_pages.len() as u64);
-            for page in addr >> DEVICE_PAGEBITS..page_end {
+            let page_start = addr >> DEVICE_PAGEBITS;
+            let page_end =
+                (addr + size as u64).div_ceil(DEVICE_PAGESIZE).min(self.cached_pages.len() as u64);
+            if page_start >= page_end {
+                continue;
+            }
+            // Lichii `device_memory_manager.inc:972-992`: bridge small gaps of already-cached
+            // physically contiguous pages into a single `mprotect` call to slash TLB shootdowns.
+            if delta > 0
+                && cache_bytes > 0
+                && page_start > prev_page_end
+                && page_start - prev_page_end <= MAX_BRIDGE_GAP_PAGES
+            {
+                let mut bridge_ok = true;
+                let mut expected_paddr = cache_begin.0 + cache_bytes;
+                for gp in prev_page_end..page_start {
+                    let Some(place) = self.get_pointer(gp << DEVICE_PAGEBITS) else {
+                        bridge_ok = false;
+                        break;
+                    };
+                    if place.0 != expected_paddr
+                        || self.cached_pages[gp as usize].load(Ordering::Relaxed) == 0
+                    {
+                        bridge_ok = false;
+                        break;
+                    }
+                    expected_paddr += DEVICE_PAGESIZE;
+                }
+                if bridge_ok {
+                    cache_bytes += (page_start - prev_page_end) * DEVICE_PAGESIZE;
+                }
+            }
+            for page in page_start..page_end {
                 // A page without memory is not counted.
                 let Some(place) = self.get_pointer(page << DEVICE_PAGEBITS) else {
                     release_pending(cache_begin, &mut cache_bytes);
                     continue;
                 };
-                if place.0 != cache_begin.0 + cache_bytes {
+                if cache_bytes > 0 && place.0 != cache_begin.0 + cache_bytes {
                     release_pending(cache_begin, &mut cache_bytes);
                 }
                 let count = &self.cached_pages[page as usize];
                 let new_count =
                     count.fetch_add(delta as u8, Ordering::Release).wrapping_add(delta as u8);
                 watch_changed |= new_count == u8::from(delta > 0);
-                if delta > 0 && new_count == 1 {
+                // Keep bridging across contiguous already-cached pages (`new_count >= 1`) so one
+                // `mprotect` covers the whole run instead of splitting at every cached page.
+                if delta > 0 && (new_count == 1 || (cache_bytes > 0 && new_count >= 1)) {
                     if cache_bytes == 0 {
                         cache_begin = place;
                     }
@@ -279,6 +338,7 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
                     release_pending(cache_begin, &mut cache_bytes);
                 }
             }
+            prev_page_end = page_end;
         }
         release_pending(cache_begin, &mut cache_bytes);
         if mem_change {

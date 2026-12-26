@@ -1944,14 +1944,18 @@ impl BufferCache {
         }
     }
 
-    pub fn set_uniform_buffers_state(&mut self, mask: &[u32; STAGES], sizes: &UniformBufferSizes) {
+    pub fn set_uniform_buffers_state(
+        &mut self,
+        mask: &[u32; STAGES],
+        sizes: &Arc<UniformBufferSizes>,
+    ) {
         let channel_state = &mut channel!(self);
         if channel_state.enabled_uniform_buffer_masks != *mask {
             channel_state.fast_bound_uniform_buffers = [0; STAGES];
             channel_state.enabled_uniform_buffer_masks = *mask;
         }
-        if channel_state.uniform_buffer_sizes.as_ref() != Some(sizes) {
-            channel_state.uniform_buffer_sizes = Some(*sizes);
+        if channel_state.uniform_buffer_sizes.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, sizes)) {
+            channel_state.uniform_buffer_sizes = Some(Arc::clone(sizes));
         }
     }
 
@@ -3650,7 +3654,13 @@ impl BufferCache {
     ) {
         let span = runtime.bind_mapped_uniform_buffer(stage, binding_index, padded_size);
         let copy_len = (size as usize).min(span.len());
-        self.device_memory.read_block_unsafe(device_addr, &mut span[..copy_len]);
+        if let Some(direct) = self.device_memory.get_direct_ptr(device_addr, copy_len) {
+            // SAFETY: `direct` is valid for `copy_len` bytes in guest RAM and `span` holds
+            // at least `copy_len` bytes.
+            unsafe { small_bytes_copy(span.as_mut_ptr(), direct, copy_len) };
+        } else {
+            self.device_memory.read_block_unsafe(device_addr, &mut span[..copy_len]);
+        }
         span[copy_len..].fill(0);
         let stream = runtime.last_stream_uniform_ref();
         runtime.nx2_patch_owed(
@@ -5334,7 +5344,9 @@ impl BufferCache {
                 bytes,
             )
         {
-            cu_memo.tracked_write_serial = tracked_serial;
+            if cu_memo.device_addr == device_addr && cu_memo.size == size {
+                cu_memo.tracked_write_serial = tracked_serial;
+            }
             return true;
         }
         let mut upload_copies = std::mem::take(&mut self.upload_copies);
@@ -5515,6 +5527,11 @@ impl BufferCache {
                     }
                 };
                 run_with_helpers(|queued| queued + 1 < num_chunks, &run);
+            } else if let Some(ptr) = device_memory.get_direct_ptr(device_addr, copy.size) {
+                // SAFETY: `get_direct_ptr` verified `[device_addr .. device_addr + copy.size)` maps
+                // to a contiguous slice of guest physical memory backed by `PhysicalMemory`.
+                let src = unsafe { std::slice::from_raw_parts(ptr, copy.size) };
+                src_pointer.copy_from_slice(src);
             } else {
                 device_memory.read_block_unsafe(device_addr, src_pointer);
             }
@@ -5581,8 +5598,14 @@ impl BufferCache {
         }
 
         let mut upload_staging = runtime.upload_staging_buffer(copy_size);
-        self.device_memory
-            .read_block_unsafe(dest_address, &mut upload_staging.mapped_span_mut()[..copy_size]);
+        let dst = &mut upload_staging.mapped_span_mut()[..copy_size];
+        if let Some(direct) = self.device_memory.get_direct_ptr(dest_address, copy_size) {
+            // SAFETY: `direct` is valid for `copy_size` bytes in guest RAM and `dst` is
+            // `copy_size` bytes in the upload staging buffer.
+            unsafe { std::ptr::copy_nonoverlapping(direct, dst.as_mut_ptr(), copy_size) };
+        } else {
+            self.device_memory.read_block_unsafe(dest_address, dst);
+        }
         self.copy_inline_memory(runtime, buffer_id, dest_address, copy_size, &upload_staging);
     }
 
@@ -5709,6 +5732,11 @@ impl BufferCache {
         self.buffer_deletions += 1;
         self.last_graphics_ssbo_pipeline = None;
         let buffer = &self.slot_buffers[buffer_id];
+        if !self.query_watched_buffers.is_empty()
+            && self.query_watched_buffers.contains(&buffer.handle())
+        {
+            self.query_watched_buffer_deleted = true;
+        }
         let (cpu_addr, size) = (buffer.cpu_addr(), buffer.size_bytes() as u64);
         self.read_trapped_ranges.subtract(cpu_addr, size);
         self.cpu_read_ranges.subtract(cpu_addr, size);

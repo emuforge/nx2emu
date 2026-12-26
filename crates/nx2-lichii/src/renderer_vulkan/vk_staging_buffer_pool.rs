@@ -322,7 +322,7 @@ pub mod vk_stream_ring {
 
 /// `video_core/renderer_vulkan/vk_staging_buffer_entries.h`
 pub mod vk_staging_buffer_entries {
-    use std::collections::HashMap;
+    use crate::common::page_hash::PageMap;
 
     /// What `StagingBufferEntries` needs of its entry.
     pub trait Entry {
@@ -337,7 +337,7 @@ pub mod vk_staging_buffer_entries {
         /// Handed out deferred, by index, until `free_deferred`: lookups don't scan them. Tens of
         /// thousands of copies of GPU-written command list pages stay held in Hyrule Warriors:
         /// Age of Imprisonment fights, which made each dispatch's copies scan them all.
-        pub deferred: HashMap<u64, E>,
+        pub deferred: PageMap<u64, E>,
         pub retired_count: usize,
         pub delete_index: usize,
         pub iterate_index: usize,
@@ -347,7 +347,7 @@ pub mod vk_staging_buffer_entries {
         fn default() -> Self {
             Self {
                 entries: Vec::new(),
-                deferred: HashMap::new(),
+                deferred: PageMap::default(),
                 retired_count: 0,
                 delete_index: 0,
                 iterate_index: 0,

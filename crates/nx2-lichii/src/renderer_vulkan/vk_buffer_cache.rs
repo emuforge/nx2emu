@@ -10,7 +10,7 @@
 //! the small functions at the start of `Runtime`.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1689,7 +1689,7 @@ pub struct BufferCacheRuntime {
     limit_dynamic_storage_buffers: bool,
     max_dynamic_storage_buffers: u32,
     /// The buffers with usage tracking. The C++ links them through the buffers themselves.
-    usage_tracked: HashSet<BufferId>,
+    usage_tracked: crate::common::page_hash::PageSet<BufferId>,
     nx2_list_slots: Nx2ListSlots,
 }
 
@@ -1779,7 +1779,7 @@ impl BufferCacheRuntime {
             last_stream_uniform: StreamUniformRef::default(),
             limit_dynamic_storage_buffers,
             max_dynamic_storage_buffers,
-            usage_tracked: HashSet::new(),
+            usage_tracked: crate::common::page_hash::PageSet::default(),
             nx2_list_slots: Nx2ListSlots::default(),
             device: Arc::clone(device),
         }
@@ -2344,11 +2344,15 @@ impl Runtime<'_> {
         buffer.note_upload(self);
         // Reordering to the upload command buffer only avoids ending an active render pass.
         // Outside a render pass, keeping uploads in the in-order batch avoids splitting batches,
-        // opening the upload command buffer, and polling timeline semaphores.
-        if self
-            .scheduler
-            .as_deref()
-            .is_none_or(|scheduler| !scheduler.has_active_render_pass_no_join())
+        // opening the upload command buffer, and polling timeline semaphores. When collecting into
+        // `CommandArena` on `GPUBack` (`scheduler` is `None`), keep reordering enabled so
+        // `GPURender` can execute the copy in the upload buffer without breaking its active pass
+        // (matching Lichii `vk_buffer_cache.cpp:1174`).
+        if !self.this.arena.is_collecting()
+            && self
+                .scheduler
+                .as_deref()
+                .is_none_or(|scheduler| !scheduler.has_active_render_pass_no_join())
         {
             for copy in copies {
                 buffer.mark_usage(self, copy.dst_offset, copy.size as u64);

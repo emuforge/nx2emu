@@ -199,8 +199,8 @@ pub struct BufferCacheChannelInfo {
     pub unresolved_uniform_buffers: [u32; STAGES],
     pub enabled_compute_uniform_buffer_mask: u32,
 
-    /// Copies: the C++ points into the pipeline.
-    pub uniform_buffer_sizes: Option<UniformBufferSizes>,
+    /// Shared pointer into the pipeline's uniform buffer sizes (avoids 360-byte memcmp/memcpy).
+    pub uniform_buffer_sizes: Option<Arc<UniformBufferSizes>>,
     pub compute_uniform_buffer_sizes: Option<ComputeUniformBufferSizes>,
 
     pub enabled_storage_buffers: [u64; STAGES],
@@ -980,6 +980,10 @@ pub struct BufferCache {
     /// Counts `delete_buffer` calls: a buffer id older than this count may have been freed or
     /// reused.
     pub(super) buffer_deletions: u64,
+    /// Pre-resolved Vulkan buffer handles currently held by `GPURender`'s query cache; tracked so
+    /// unrelated buffer GC/merges never force `sync_query_buffer_deletions` to drain `GPURender`.
+    pub(super) query_watched_buffers: Vec<ash::vk::Buffer>,
+    pub(super) query_watched_buffer_deleted: bool,
     /// The pipeline, by a number of the caller's.
     pub(super) last_graphics_ssbo_pipeline: Option<usize>,
     pub(super) last_graphics_ssbo_channel: usize,
@@ -1357,6 +1361,22 @@ impl BufferCache {
     #[must_use]
     pub fn buffer_deletions(&self) -> u64 {
         self.buffer_deletions
+    }
+
+    pub fn watch_query_buffer(&mut self, handle: ash::vk::Buffer) {
+        if !self.query_watched_buffers.contains(&handle) {
+            self.query_watched_buffers.push(handle);
+        }
+    }
+
+    #[must_use]
+    pub fn query_watched_buffer_deleted(&self) -> bool {
+        self.query_watched_buffer_deleted
+    }
+
+    pub fn clear_query_watched_buffers(&mut self) {
+        self.query_watched_buffers.clear();
+        self.query_watched_buffer_deleted = false;
     }
 
     #[must_use]
@@ -2046,6 +2066,8 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         single_ranges: Box::new([SingleRangeMemo::default(); 1024]),
         clean_upload_memos: Box::new([CleanUploadMemo::default(); 1024]),
         buffer_deletions: 0,
+        query_watched_buffers: Vec::new(),
+        query_watched_buffer_deleted: false,
         last_graphics_ssbo_pipeline: None,
         last_graphics_ssbo_channel: UNSET_CHANNEL,
         last_graphics_ssbo_deletions: !0,

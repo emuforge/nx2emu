@@ -336,11 +336,62 @@ impl MemoryTrackerBase {
         if first_page > clamped_last {
             return false;
         }
-        let ever_synchronized_pages = Arc::clone(&self.ever_synchronized_pages);
-        let mut upload = |address, size| {
-            ever_synchronized_pages.mark(address, size);
-            func(address, size);
-        };
+        // Single-manager fast path (common for draws): check the single dirty bit before cloning
+        // `ever_synchronized_pages` or setting up `CollectedRanges`.
+        if first_page == clamped_last {
+            if (self.dirty_managers[first_page >> 6] & (1u64 << (first_page & 63))) == 0 {
+                return false;
+            }
+            let offset = query_cpu_range & HIGHER_PAGE_MASK;
+            let end_in_page = HIGHER_PAGE_SIZE.min(offset + query_size);
+            let fw = (offset / BYTES_PER_WORD) as usize;
+            let lw = ((end_in_page - 1) / BYTES_PER_WORD) as usize;
+            let mut dirty = {
+                let Some(manager) = self.manager(true, first_page) else {
+                    return false;
+                };
+                let d = manager.dirty_words(fw, lw);
+                if d == 0
+                    || (fw == lw && manager.is_single_word_clean(offset, end_in_page - offset))
+                {
+                    return false;
+                }
+                d
+            };
+            let ever_synchronized_pages = Arc::clone(&self.ever_synchronized_pages);
+            let mut upload = |address, size| {
+                ever_synchronized_pages.mark(address, size);
+                func(address, size);
+            };
+            let mut batch_ranges = CollectedRanges::new();
+            let manager = self.manager(true, first_page).expect("a page of the space");
+            while dirty != 0 {
+                let run_first = dirty.trailing_zeros();
+                let run_len = (dirty >> run_first).trailing_ones();
+                dirty ^= if run_len == 64 { !0 } else { ((1u64 << run_len) - 1) << run_first };
+                let begin = offset.max(u64::from(run_first) * BYTES_PER_WORD);
+                let end = end_in_page.min(u64::from(run_first + run_len) * BYTES_PER_WORD);
+                let at = manager.cpu_addr + begin;
+                let bytes = end - begin;
+                manager.for_each_modified_range(
+                    Type::CPU,
+                    true,
+                    at,
+                    bytes,
+                    &mut upload,
+                    Some(&mut batch_ranges),
+                );
+            }
+            if manager.all_clean() {
+                self.clear_manager_dirty(first_page);
+            }
+            if batch_ranges.is_empty() {
+                return false;
+            }
+            self.apply_batch_track_ranges(&mut batch_ranges);
+            return true;
+        }
+        let mut ever_synchronized_pages: Option<Arc<PageFilter>> = None;
         let mut batch_ranges = CollectedRanges::new();
         let range_end = query_cpu_range + query_size;
         let first_word = first_page >> 6;
@@ -354,6 +405,15 @@ impl MemoryTrackerBase {
                 mask &= !0 >> (63 - (clamped_last & 63));
             }
             let mut bits = self.dirty_managers[w] & mask;
+            if bits == 0 {
+                continue;
+            }
+            let ever = ever_synchronized_pages
+                .get_or_insert_with(|| Arc::clone(&self.ever_synchronized_pages));
+            let mut upload = |address, size| {
+                ever.mark(address, size);
+                func(address, size);
+            };
             while bits != 0 {
                 let page_index = (w << 6) | bits.trailing_zeros() as usize;
                 bits &= bits - 1;
