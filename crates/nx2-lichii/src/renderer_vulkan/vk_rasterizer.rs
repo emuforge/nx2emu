@@ -4165,13 +4165,7 @@ impl RasterizerVulkan {
         self.taken_delta_unconsumed = false;
 
         let forwarded = nx2_render_view::forwarded();
-        let mut start_flags = [false; 256];
-        {
-            let dirty = &channel.maxwell3d.dirty.flags;
-            for i in 0..256 {
-                start_flags[i] = dirty[i] & forwarded[i];
-            }
-        }
+        let start_flags = mask_flags_256(&channel.maxwell3d.dirty.flags, forwarded);
         channel.maxwell3d.render_view_writes_mut().key_words_seen();
         self.unlent_lookup = UnlentLookup {
             engine: maxwell3d_ptr,
@@ -4270,14 +4264,12 @@ impl RasterizerVulkan {
                 .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
             writes.pack_into(channel.maxwell3d, true, &mut slot.view);
             channel.maxwell3d.render_view_writes = Some(writes);
-            let raised = &mut slot.view.raised;
-            let dirty = &mut channel.maxwell3d.dirty.flags;
-            for i in 0..256 {
-                let f = forwarded[i];
-                let d = dirty[i];
-                raised[i] |= start_flags[i] | (d & f);
-                dirty[i] = d & !f;
-            }
+            commit_unlent_draw_flags_256(
+                &mut slot.view.raised,
+                &mut channel.maxwell3d.dirty.flags,
+                &start_flags,
+                forwarded,
+            );
         });
         true
     }
@@ -4549,18 +4541,11 @@ impl RasterizerVulkan {
                 .unwrap_or_else(|| Box::new(nx2_render_view::Writes::new()));
             writes.pack_into(channel.maxwell3d, true, &mut slot.view);
             channel.maxwell3d.render_view_writes = Some(writes);
-            for i in 0..256 {
-                if forwarded[i] {
-                    slot.view.raised[i] |= channel.maxwell3d.dirty.flags[i];
-                    if i != common_dirty::Shaders as usize
-                        && i != common_dirty::VertexBuffers as usize
-                        && i != Dirty::VertexInput as usize
-                        && i != Dirty::ViewportSwizzles as usize
-                    {
-                        channel.maxwell3d.dirty.flags[i] = false;
-                    }
-                }
-            }
+            commit_unlent_clear_flags_256(
+                &mut slot.view.raised,
+                &mut channel.maxwell3d.dirty.flags,
+                forwarded,
+            );
         });
         true
     }
@@ -10947,5 +10932,268 @@ impl RasterizerVulkan {
     #[must_use]
     pub fn bound_channel_id(&self) -> i32 {
         self.bound_channel_id
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn flags_has_avx2() -> bool {
+    use std::sync::atomic::AtomicU8;
+    static AVX2: AtomicU8 = AtomicU8::new(0);
+    match AVX2.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let yes = std::is_x86_feature_detected!("avx2");
+            AVX2.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+            yes
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mask_flags_256_avx2(a: &[bool; 256], b: &[bool; 256]) -> [bool; 256] {
+    use std::arch::x86_64::{__m256i, _mm256_and_si256, _mm256_loadu_si256, _mm256_storeu_si256};
+    let mut out = [false; 256];
+    let a_ptr = a.as_ptr().cast::<__m256i>();
+    let b_ptr = b.as_ptr().cast::<__m256i>();
+    let o_ptr = out.as_mut_ptr().cast::<__m256i>();
+    for i in 0..8 {
+        // SAFETY: 8 * 32 == 256 bytes; bitwise AND of 0/1 bytes stays in {0, 1}.
+        unsafe {
+            let av = _mm256_loadu_si256(a_ptr.add(i));
+            let bv = _mm256_loadu_si256(b_ptr.add(i));
+            _mm256_storeu_si256(o_ptr.add(i), _mm256_and_si256(av, bv));
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn commit_unlent_draw_flags_256_avx2(
+    raised: &mut [bool; 256],
+    dirty: &mut [bool; 256],
+    start_flags: &[bool; 256],
+    forwarded: &[bool; 256],
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256,
+        _mm256_storeu_si256,
+    };
+    let r_ptr = raised.as_mut_ptr().cast::<__m256i>();
+    let d_ptr = dirty.as_mut_ptr().cast::<__m256i>();
+    let s_ptr = start_flags.as_ptr().cast::<__m256i>();
+    let f_ptr = forwarded.as_ptr().cast::<__m256i>();
+    for i in 0..8 {
+        // SAFETY: 8 * 32 == 256 bytes; 0/1 byte invariant preserved by `r | s | (d & f)` and `d & !f`.
+        unsafe {
+            let rv = _mm256_loadu_si256(r_ptr.add(i));
+            let dv = _mm256_loadu_si256(d_ptr.add(i));
+            let sv = _mm256_loadu_si256(s_ptr.add(i));
+            let fv = _mm256_loadu_si256(f_ptr.add(i));
+            let df = _mm256_and_si256(dv, fv);
+            _mm256_storeu_si256(r_ptr.add(i), _mm256_or_si256(_mm256_or_si256(rv, sv), df));
+            _mm256_storeu_si256(d_ptr.add(i), _mm256_andnot_si256(fv, dv));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn commit_unlent_clear_flags_256_avx2(
+    raised: &mut [bool; 256],
+    dirty: &mut [bool; 256],
+    forwarded: &[bool; 256],
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_andnot_si256, _mm256_loadu_si256, _mm256_or_si256,
+        _mm256_storeu_si256,
+    };
+    let r_ptr = raised.as_mut_ptr().cast::<__m256i>();
+    let d_ptr = dirty.as_mut_ptr().cast::<__m256i>();
+    let f_ptr = forwarded.as_ptr().cast::<__m256i>();
+    for i in 0..8 {
+        // SAFETY: 8 * 32 == 256 bytes; 0/1 byte invariant preserved by `r | (d & f)` and `d & !f`.
+        unsafe {
+            let rv = _mm256_loadu_si256(r_ptr.add(i));
+            let dv = _mm256_loadu_si256(d_ptr.add(i));
+            let fv = _mm256_loadu_si256(f_ptr.add(i));
+            _mm256_storeu_si256(r_ptr.add(i), _mm256_or_si256(rv, _mm256_and_si256(dv, fv)));
+            _mm256_storeu_si256(d_ptr.add(i), _mm256_andnot_si256(fv, dv));
+        }
+    }
+}
+
+/// Computes `out[i] = a[i] & b[i]` across 256 `bool` flags using AVX2 when available, or 32 `u64`
+/// word ops (auto-vectorizes to SSE2/NEON).
+#[inline(always)]
+fn mask_flags_256(a: &[bool; 256], b: &[bool; 256]) -> [bool; 256] {
+    #[cfg(target_arch = "x86_64")]
+    if flags_has_avx2() {
+        // SAFETY: `flags_has_avx2()` checked `avx2` support.
+        return unsafe { mask_flags_256_avx2(a, b) };
+    }
+    let mut out = [false; 256];
+    // SAFETY: `bool` is 1 byte (0 or 1); bitwise AND of 0/1 bytes produces only 0 or 1 bytes.
+    unsafe {
+        let a_ptr = a.as_ptr().cast::<u64>();
+        let b_ptr = b.as_ptr().cast::<u64>();
+        let o_ptr = out.as_mut_ptr().cast::<u64>();
+        for i in 0..32 {
+            o_ptr
+                .add(i)
+                .write_unaligned(a_ptr.add(i).read_unaligned() & b_ptr.add(i).read_unaligned());
+        }
+    }
+    out
+}
+
+/// Merges `start_flags` and `dirty & forwarded` into `raised`, and clears forwarded bits in
+/// `dirty`, across all 256 flags using AVX2 when available, or 32 `u64` word ops.
+#[inline(always)]
+fn commit_unlent_draw_flags_256(
+    raised: &mut [bool; 256],
+    dirty: &mut [bool; 256],
+    start_flags: &[bool; 256],
+    forwarded: &[bool; 256],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if flags_has_avx2() {
+        // SAFETY: `flags_has_avx2()` checked `avx2` support.
+        unsafe { commit_unlent_draw_flags_256_avx2(raised, dirty, start_flags, forwarded) };
+        return;
+    }
+    // SAFETY: `bool` is 1 byte (0 or 1). For any 0/1 bytes `r`, `s`, `d`, `f`:
+    // `r | s | (d & f)` stays in {0, 1}, and `d & !f` equals `d` when `f == 0` (`d & 0xff`)
+    // and `0` when `f == 1` (`d & 0xfe`), staying strictly in {0, 1}.
+    unsafe {
+        let r_ptr = raised.as_mut_ptr().cast::<u64>();
+        let d_ptr = dirty.as_mut_ptr().cast::<u64>();
+        let s_ptr = start_flags.as_ptr().cast::<u64>();
+        let f_ptr = forwarded.as_ptr().cast::<u64>();
+        for i in 0..32 {
+            let r = r_ptr.add(i).read_unaligned();
+            let d = d_ptr.add(i).read_unaligned();
+            let s = s_ptr.add(i).read_unaligned();
+            let f = f_ptr.add(i).read_unaligned();
+            r_ptr.add(i).write_unaligned(r | s | (d & f));
+            d_ptr.add(i).write_unaligned(d & !f);
+        }
+    }
+}
+
+/// Raises forwarded dirty flags into `raised` and clears forwarded bits in `dirty` except the
+/// four state flags preserved across unlent clears, using AVX2 when available, or 32 `u64` ops.
+#[inline(always)]
+fn commit_unlent_clear_flags_256(
+    raised: &mut [bool; 256],
+    dirty: &mut [bool; 256],
+    forwarded: &[bool; 256],
+) {
+    let keep = (
+        dirty[common_dirty::Shaders as usize],
+        dirty[common_dirty::VertexBuffers as usize],
+        dirty[Dirty::VertexInput as usize],
+        dirty[Dirty::ViewportSwizzles as usize],
+    );
+    #[cfg(target_arch = "x86_64")]
+    if flags_has_avx2() {
+        // SAFETY: `flags_has_avx2()` checked `avx2` support.
+        unsafe { commit_unlent_clear_flags_256_avx2(raised, dirty, forwarded) };
+    } else {
+        // SAFETY: Same 0/1 byte invariant as `commit_unlent_draw_flags_256`.
+        unsafe {
+            let r_ptr = raised.as_mut_ptr().cast::<u64>();
+            let d_ptr = dirty.as_mut_ptr().cast::<u64>();
+            let f_ptr = forwarded.as_ptr().cast::<u64>();
+            for i in 0..32 {
+                let r = r_ptr.add(i).read_unaligned();
+                let d = d_ptr.add(i).read_unaligned();
+                let f = f_ptr.add(i).read_unaligned();
+                r_ptr.add(i).write_unaligned(r | (d & f));
+                d_ptr.add(i).write_unaligned(d & !f);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: Same 0/1 byte invariant as `commit_unlent_draw_flags_256`.
+    unsafe {
+        let r_ptr = raised.as_mut_ptr().cast::<u64>();
+        let d_ptr = dirty.as_mut_ptr().cast::<u64>();
+        let f_ptr = forwarded.as_ptr().cast::<u64>();
+        for i in 0..32 {
+            let r = r_ptr.add(i).read_unaligned();
+            let d = d_ptr.add(i).read_unaligned();
+            let f = f_ptr.add(i).read_unaligned();
+            r_ptr.add(i).write_unaligned(r | (d & f));
+            d_ptr.add(i).write_unaligned(d & !f);
+        }
+    }
+    dirty[common_dirty::Shaders as usize] = keep.0;
+    dirty[common_dirty::VertexBuffers as usize] = keep.1;
+    dirty[Dirty::VertexInput as usize] = keep.2;
+    dirty[Dirty::ViewportSwizzles as usize] = keep.3;
+}
+
+#[cfg(test)]
+mod flag_vector_tests {
+    use super::*;
+
+    #[test]
+    fn vectorized_256_flag_helpers_match_scalar_bit_for_bit() {
+        let mut forwarded = [false; 256];
+        let mut dirty_start = [false; 256];
+        let mut dirty_end = [false; 256];
+        let mut raised_init = [false; 256];
+        for i in 0..256 {
+            forwarded[i] = (i * 7 + 3) % 5 != 0;
+            dirty_start[i] = (i * 11 + 1) % 3 == 0;
+            dirty_end[i] = (i * 13 + 5) % 4 != 0;
+            raised_init[i] = (i * 17 + 2) % 7 == 0;
+        }
+        // Test draw path.
+        let mut expected_start = [false; 256];
+        for i in 0..256 {
+            expected_start[i] = dirty_start[i] & forwarded[i];
+        }
+        let got_start = mask_flags_256(&dirty_start, &forwarded);
+        assert_eq!(got_start, expected_start);
+
+        let mut expected_raised = raised_init;
+        let mut expected_dirty = dirty_end;
+        for i in 0..256 {
+            let f = forwarded[i];
+            let d = expected_dirty[i];
+            expected_raised[i] |= expected_start[i] | (d & f);
+            expected_dirty[i] = d & !f;
+        }
+        let mut got_raised = raised_init;
+        let mut got_dirty = dirty_end;
+        commit_unlent_draw_flags_256(&mut got_raised, &mut got_dirty, &got_start, &forwarded);
+        assert_eq!(got_raised, expected_raised);
+        assert_eq!(got_dirty, expected_dirty);
+
+        // Test clear path.
+        let mut expected_clear_raised = raised_init;
+        let mut expected_clear_dirty = dirty_end;
+        for i in 0..256 {
+            if forwarded[i] {
+                expected_clear_raised[i] |= expected_clear_dirty[i];
+                if i != common_dirty::Shaders as usize
+                    && i != common_dirty::VertexBuffers as usize
+                    && i != Dirty::VertexInput as usize
+                    && i != Dirty::ViewportSwizzles as usize
+                {
+                    expected_clear_dirty[i] = false;
+                }
+            }
+        }
+        let mut got_clear_raised = raised_init;
+        let mut got_clear_dirty = dirty_end;
+        commit_unlent_clear_flags_256(&mut got_clear_raised, &mut got_clear_dirty, &forwarded);
+        assert_eq!(got_clear_raised, expected_clear_raised);
+        assert_eq!(got_clear_dirty, expected_clear_dirty);
     }
 }

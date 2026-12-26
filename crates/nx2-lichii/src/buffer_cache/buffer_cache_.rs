@@ -3103,13 +3103,10 @@ impl BufferCache {
         let uniform_alignment = runtime.get_uniform_buffer_alignment();
         let uniform_align_pow2 = uniform_alignment <= 1 || uniform_alignment.is_power_of_two();
         let mut cur_tick: Option<u64> = None;
-        let (stage_uniforms, stage_sizes) = {
-            let cs = &self.channel_storage[channel_id];
-            (
-                cs.uniform_buffers[stage],
-                cs.uniform_buffer_sizes.as_ref().expect("the pipeline set them")[stage],
-            )
-        };
+        let stage_sizes = self.channel_storage[channel_id]
+            .uniform_buffer_sizes
+            .as_ref()
+            .expect("the pipeline set them")[stage];
         let deferred_clean = self.uniform_keep.deferred_clean[stage];
         let mut deferred_mask = 0u32;
         let mut last_bound_size = 0u32;
@@ -3120,7 +3117,7 @@ impl BufferCache {
         for index in enabled_bits(mask) {
             if index != 17 {
                 let slot = index as usize;
-                let binding = stage_uniforms[slot];
+                let binding = self.channel_storage[channel_id].uniform_buffers[stage][slot];
                 let shader_size = stage_sizes[slot];
                 let size = binding.size.min(shader_size);
                 let device_addr = binding.device_addr;
