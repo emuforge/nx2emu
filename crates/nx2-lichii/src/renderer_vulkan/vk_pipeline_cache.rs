@@ -154,8 +154,8 @@ use crate::shader_environment::shader_info::{
 };
 use crate::shader_environment::translate::{
     Program, convert_legacy_to_generic, emit_mesh_emulation_distribution,
-    emit_mesh_emulation_vertex, emit_spirv_mut, generate_geometry_passthrough,
-    has_broken_pattern, has_local_memory_accesses, limit_pipeline_sampled_texture_arrays,
+    emit_mesh_emulation_vertex, emit_spirv_mut, generate_geometry_passthrough, has_broken_pattern,
+    has_local_memory_accesses, limit_pipeline_sampled_texture_arrays,
     limit_shared_stage_sampled_texture_arrays, merge_dual_vertex_programs,
     shared_memory_bounds_pass, translate_program, trim_geometry_passthrough,
 };

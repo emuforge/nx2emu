@@ -399,14 +399,23 @@ mod tests {
         let a = holds.hold(&[(PAddr(0x1000), 0x3000)]); // [0x1000, 0x4000)
         let b = holds.hold(&[(PAddr(0x2000), 0x3000), (PAddr(0x5000), 0x1000)]); // [0x2000, 0x6000)
         let c = holds.hold(&[(PAddr(0x2000), 0x1000)]); // nested [0x2000, 0x3000)
-        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x1000), (true, 0x1000, 0x6000), (false, 0x6000, 0x8000)]);
+        assert_eq!(
+            cut(0, 0x8000),
+            vec![(false, 0, 0x1000), (true, 0x1000, 0x6000), (false, 0x6000, 0x8000)]
+        );
         assert_eq!(cut(0x2000, 0x5000), vec![(true, 0x2000, 0x5000)]);
 
         drop(c);
-        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x1000), (true, 0x1000, 0x6000), (false, 0x6000, 0x8000)]);
+        assert_eq!(
+            cut(0, 0x8000),
+            vec![(false, 0, 0x1000), (true, 0x1000, 0x6000), (false, 0x6000, 0x8000)]
+        );
 
         drop(a);
-        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x2000), (true, 0x2000, 0x6000), (false, 0x6000, 0x8000)]);
+        assert_eq!(
+            cut(0, 0x8000),
+            vec![(false, 0, 0x2000), (true, 0x2000, 0x6000), (false, 0x6000, 0x8000)]
+        );
 
         drop(b);
         assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x8000)]);

@@ -361,9 +361,7 @@ impl Shared {
     /// Puts the values of syncpoints where a read touches their page. Whether it did.
     #[inline]
     pub(crate) fn syncpoint_values(&self, space: u32, at: u64, out: &mut [u8]) -> bool {
-        self.spaces
-            .get(&space)
-            .is_some_and(|space| self.syncpoint_values_for(space, at, out))
+        self.spaces.get(&space).is_some_and(|space| self.syncpoint_values_for(space, at, out))
     }
 
     /// Puts the values of syncpoints for a resolved `space` where `[at, at + out.len())` overlaps

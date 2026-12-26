@@ -493,10 +493,7 @@ impl<P, L> Receiver<P, L> {
             // Mid-burst packets only need Release to publish slot progress; use SeqCst + wake_engine
             // when draining the last cached entry, every 16 packets (for ring-full backpressure),
             // or for synchronous Lent/Stop entries.
-            if kind != Kind::Packet
-                || self.read_at == self.sent_cache
-                || (self.read_at & 15) == 0
-            {
+            if kind != Kind::Packet || self.read_at == self.sent_cache || (self.read_at & 15) == 0 {
                 self.shared.played.0.store(number, Ordering::SeqCst);
                 self.shared.wake_engine();
             } else {
