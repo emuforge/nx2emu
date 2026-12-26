@@ -22,9 +22,9 @@ progress*, *planned*, or *not for this console* with the reason.
 | Standard emuforge button mapping with live per-control remapping | done |
 | Persistent atomic per-title console saves (`saves/<program>/`) | done |
 | Ten savestate slots with thumbnails and `--state` startup | planned ([Savestates](savestates.md)) |
-| Flat settings kept between runs, applied live where possible | in progress (5 of 7 exposed in menu; `render_scale` and `texture_compression` hidden in standalone) |
+| Flat settings kept between runs, applied live where possible | in progress (6 of 8 exposed in menu; `render_scale` and `texture_compression` hidden in standalone) |
 | Rewind and fast forward | *not for this console*: live core with its own threads (`Pace::Own`) |
-| 3D picture options (render scale, anisotropic filtering, graphics memory budget, async shaders) | in progress (anisotropic filtering, graphics memory, and async shaders done; render scale hidden in standalone) |
+| 3D picture options (render scale, anisotropic filtering, graphics memory budget, async shaders, GPU accuracy) | in progress (anisotropic filtering, graphics memory, async shaders, and GPU accuracy done; render scale hidden in standalone) |
 | Controller rumble | planned |
 | Disc drive speed | *not for this console*: Switch 2 uses solid-state game cards and flash storage, not an optical drive |
 | CPU backend selection (`--cpu`) | planned (`nx2-core::fastest_cpu` selects JIT automatically where supported; `nx2emu-dev` provides `--jit` / `--check-jit`) |

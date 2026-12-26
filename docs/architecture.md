@@ -33,7 +33,7 @@ audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`) plus the
 
 | App | Role |
 |---|---|
-| `apps/nx2emu` | Standalone desktop and Android app on `forge-app` (`Pace::Own`), exposing 16 buttons, 4 axes, 7 flat settings, atomic saves, and Unix zero-copy presentation |
+| `apps/nx2emu` | Standalone desktop and Android app on `forge-app` (`Pace::Own`), exposing 16 buttons, 4 axes, 8 flat settings, atomic saves, and Unix zero-copy presentation |
 | `apps/nx2emu-libretro` | Dual-export libretro (`retro_*`) and `forge-c` v0.2 (`emuforge_*`) live-core shared library (`cdylib`) embedding the Switch 2 controller SVG, layout TOML, icon PNG, and canonical `.nx`/`.nup` `identify` |
 | `apps/nx2emu-lab` | Unattended batch runner and interactive Unix-socket session lab (`identify`, `sweep`, `summary`, `pack`, `serve`, `ask`) built on `forge-lab` |
 | `apps/nx2emu-dev` | Headless developer CLI (`mount`, `verify`, `boot`, `replay`) for inspection, tracing, JIT lockstep checking, audio/frame capture, and `.lxtrace` benchmarking |

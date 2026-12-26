@@ -137,6 +137,7 @@ The first listed value is the default:
 | `--anisotropy` | `auto`, `game`, `2`, `4`, `8`, `16` |
 | `--textures` | `bc3`, `bc1`, `exact` (ASTC fallback on GPUs without native ASTC) |
 | `--memory` | `conservative`, `aggressive` |
+| `--gpu-accuracy` | `high`, `normal` |
 | `--wait-for-shaders` | Wait synchronously for every pipeline (always on for `replay`) |
 
 ## Targeted test suites and generated docs

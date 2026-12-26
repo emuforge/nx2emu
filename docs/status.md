@@ -28,7 +28,7 @@ Every major subsystem lives in its own crate with shared primitives in `nx2-type
 
 - `apps/nx2emu`: standalone desktop (Linux glibc/musl `x86_64`/`aarch64`, macOS Apple Silicon
   `arm64`, Windows `x86_64`) and Android (`arm64-v8a`) app on `forge-app` (`Pace::Own` live core),
-  opening `.nx` and `.nup` files, exposing 16 buttons and 4 stick axes, 7 flat settings (5 visible
+  opening `.nx` and `.nup` files, exposing 16 buttons and 4 stick axes, 8 flat settings (6 visible
   in the menu, 2 hidden while non-native scaling edge cases are finalized), persistent atomic
   per-title saves, persistent shader/pipeline caches, and Unix zero-copy presentation
   ([Using nx2emu](using.md)).

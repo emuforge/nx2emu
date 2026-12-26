@@ -38,7 +38,10 @@ fn emuforge_hello_and_assets_expose_nx2_metadata() {
         hello["buttons_schema"].as_array().expect("buttons array").len(),
         nx2emu::BUTTONS.len()
     );
-    assert_eq!(hello["settings_schema"].as_array().expect("settings array").len(), 7);
+    assert_eq!(
+        hello["settings_schema"].as_array().expect("settings array").len(),
+        nx2emu::EMULATOR.settings.len()
+    );
     assert_eq!(hello["assets"]["controller_svg"], true);
     assert_eq!(hello["assets"]["controller_layout"], true);
     assert_eq!(hello["assets"]["icon_png"], true);
