@@ -3498,6 +3498,18 @@ impl RasterizerVulkan {
         }
     }
 
+    pub fn begin_render_batch(&mut self) {
+        if let Some(host) = &mut self.render_follower {
+            host.sender.begin_batch();
+        }
+    }
+
+    pub fn end_render_batch(&mut self) {
+        if let Some(host) = &mut self.render_follower {
+            host.sender.end_batch();
+        }
+    }
+
     /// Posts `wait_for_idle` onto `"GPURender"` when no query buffer sync is owed
     /// (Lichii `RasterizerVulkan::WaitForIdle`, `vk_rasterizer.cpp:5752-5780`).
     /// `buffer_cache.accumulate_flushes()` runs here on `GPUBack`, and `FenceManager::release_batch`
@@ -3522,6 +3534,7 @@ impl RasterizerVulkan {
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::WaitForIdle;
         });
+        host.sender.flush_wake();
         true
     }
 
@@ -3553,6 +3566,7 @@ impl RasterizerVulkan {
             host.sender.emplace(seq, |slot| {
                 slot.kind = RenderPacketKind::FlushDeferred;
             });
+            host.sender.flush_wake();
         } else if flush_pending {
             self.urgent_flush_requested.store(true, Ordering::SeqCst);
             self.render_wake_flag.store(true, Ordering::SeqCst);
@@ -3578,6 +3592,7 @@ impl RasterizerVulkan {
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::FlushDeferredIfDue;
         });
+        host.sender.flush_wake();
         true
     }
 
@@ -3643,6 +3658,7 @@ impl RasterizerVulkan {
             slot.kind = RenderPacketKind::SignalFence;
             slot.fence_op = func.take();
         });
+        host.sender.flush_wake();
         Ok(())
     }
 
@@ -3660,6 +3676,7 @@ impl RasterizerVulkan {
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::SignalReference;
         });
+        host.sender.flush_wake();
         true
     }
 

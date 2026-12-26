@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Default engine-side spin before parking (`15 us`).
-pub const DEFAULT_SPIN: Duration = Duration::from_micros(15);
-/// Default render-side spin before parking (`12 us`, keeping burst wakeups sub-us without
-/// burning a full core spinning when `GPURender` outpaces `draws`).
-pub const DEFAULT_RENDER_SPIN: Duration = Duration::from_micros(12);
+/// Default engine-side micro-handoff before parking (`1 us`, bounded pause with no `Instant::now`).
+pub const DEFAULT_SPIN: Duration = Duration::from_micros(1);
+/// Default render-side spin before parking (`0 us`: structured batched wakes let `GPURender`
+/// park cleanly at 0% CPU between mini-batches instead of busy-waiting for `draws`).
+pub const DEFAULT_RENDER_SPIN: Duration = Duration::ZERO;
 /// Default ring slot count (power of two).
 pub const DEFAULT_SLOTS: usize = 1024;
+/// Number of batched packets accumulated before waking a sleeping `GPURender` mid-batch.
+const BATCH_WAKE_THRESHOLD: u64 = 8;
 
 /// Entry passed to [`Receiver::play_next`]'s handler callback.
 pub enum Entry<'a, P, L> {
@@ -69,21 +71,27 @@ impl WakeSignal {
         }
     }
 
-    /// Wakes a parked sleeper if it is currently sleeping. Zero mutex overhead on the hot path.
+    /// Wakes a parked sleeper if it is currently sleeping. Zero mutex overhead on the hot path,
+    /// and deduplicates concurrent wakeups while the sleeper is still waking in the kernel.
     #[inline]
     pub fn notify_if_sleeping(&self) {
         if self.sleeping.load(Ordering::SeqCst) {
             let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            self.wake.fetch_add(1, Ordering::SeqCst);
-            self.cv.notify_one();
+            if self.sleeping.swap(false, Ordering::Relaxed) {
+                self.wake.fetch_add(1, Ordering::Relaxed);
+                self.cv.notify_one();
+            }
         }
     }
 
     /// Parks until `ready()` becomes true.
     fn park_until(&self, mut ready: impl FnMut() -> bool) {
         let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sleeping.store(true, Ordering::SeqCst);
-        while !ready() {
+        loop {
+            self.sleeping.store(true, Ordering::SeqCst);
+            if ready() {
+                break;
+            }
             guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
         self.sleeping.store(false, Ordering::Relaxed);
@@ -91,10 +99,10 @@ impl WakeSignal {
 
     /// Parks once if `ready()` is still false after marking sleeping.
     fn park_once_unless(&self, mut ready: impl FnMut() -> bool) {
-        let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.sleeping.store(true, Ordering::SeqCst);
-        if !ready() {
-            let _guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+        while self.sleeping.load(Ordering::Relaxed) && !ready() {
+            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
         self.sleeping.store(false, Ordering::Relaxed);
     }
@@ -227,6 +235,9 @@ pub fn follower<P: Default + Send, L: Send>(config: Config) -> (Sender<P, L>, Re
         write: 0,
         freed_cache: 0,
         pushed: 0,
+        woke_at: 0,
+        wake_threshold: BATCH_WAKE_THRESHOLD.min((capacity as u64 / 4).max(1)),
+        in_batch: false,
         max_depth: 0,
         room_waits: 0,
     };
@@ -240,6 +251,9 @@ pub struct Sender<P, L> {
     write: u64,
     freed_cache: u64,
     pushed: u64,
+    woke_at: u64,
+    wake_threshold: u64,
+    in_batch: bool,
     max_depth: u64,
     room_waits: u64,
 }
@@ -258,16 +272,19 @@ fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
     if duration.is_zero() {
         return ready();
     }
-    // Initial fast spin without calling `Instant::now()` (avoids vDSO calls on sub-us waits).
+    // Bounded micro-handoff without calling `Instant::now()` (avoids vDSO overhead and CPU burn).
     for _ in 0..64 {
         if ready() {
             return true;
         }
         std::hint::spin_loop();
     }
+    if duration <= Duration::from_micros(1) {
+        return ready();
+    }
     let deadline = Instant::now() + duration;
     loop {
-        for _ in 0..256 {
+        for _ in 0..128 {
             if ready() {
                 return true;
             }
@@ -280,6 +297,32 @@ fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
 }
 
 impl<P, L> Sender<P, L> {
+    /// Marks the start of a contiguous producer batch: asynchronous packets publish with `Release`
+    /// and wake a sleeping `GPURender` in mini-batches of `BATCH_WAKE_THRESHOLD` (or on
+    /// [`Self::end_batch`] / [`Self::flush_wake`] / [`Self::lend`] / [`Self::stop`]).
+    #[inline]
+    pub fn begin_batch(&mut self) {
+        self.in_batch = true;
+    }
+
+    /// Marks the end of a producer batch and wakes `GPURender` if any packets remain un-woken.
+    #[inline]
+    pub fn end_batch(&mut self) {
+        self.in_batch = false;
+        self.flush_wake();
+    }
+
+    /// Publishes any pending batched packets with a `SeqCst` Dekker barrier and wakes `GPURender`
+    /// if it is currently sleeping.
+    #[inline]
+    pub fn flush_wake(&mut self) {
+        if self.write != self.woke_at {
+            self.woke_at = self.write;
+            self.shared.sent.0.store(self.write, Ordering::SeqCst);
+            self.shared.wake_render();
+        }
+    }
+
     /// Whether GPURender still has unplayed packets.
     #[must_use]
     #[inline]
@@ -289,6 +332,10 @@ impl<P, L> Sender<P, L> {
 
     /// Waits until GPURender played every posted packet. Returns whether E parked.
     pub fn wait(&self) -> bool {
+        if self.write != self.woke_at {
+            self.shared.sent.0.store(self.write, Ordering::SeqCst);
+            self.shared.wake_render();
+        }
         self.engine_wait(|| self.shared.played.0.load(Ordering::Acquire) == self.pushed)
             == Waited::Parked
     }
@@ -307,7 +354,7 @@ impl<P, L> Sender<P, L> {
             slot.position = position;
             init(&mut slot.packet);
         }
-        self.commit(number, position);
+        self.commit(number, position, false);
         waited
     }
 
@@ -329,7 +376,7 @@ impl<P, L> Sender<P, L> {
             slot.position = position;
             slot.lent = Some(lent);
         }
-        self.commit(number, position);
+        self.commit(number, position, true);
         self.engine_wait(|| self.shared.played.0.load(Ordering::Acquire) >= number)
             == Waited::Parked
     }
@@ -346,7 +393,7 @@ impl<P, L> Sender<P, L> {
             slot.position = u64::MAX;
             slot.lent = None;
         }
-        self.commit(number, u64::MAX);
+        self.commit(number, u64::MAX, true);
     }
 
     /// The ring position of the oldest packet R has not finished, or `u64::MAX` when idle.
@@ -394,11 +441,13 @@ impl<P, L> Sender<P, L> {
     fn reserve(&mut self) -> bool {
         let mut waited = false;
         if !self.shared.ahead {
+            self.flush_wake();
             waited |= self
                 .engine_wait(|| self.shared.played.0.load(Ordering::Acquire) == self.pushed)
                 != Waited::No;
         }
         if self.write - self.freed_cache >= self.shared.capacity as u64 {
+            self.flush_wake();
             let shared = &self.shared;
             let write = self.write;
             let capacity = shared.capacity as u64;
@@ -417,7 +466,7 @@ impl<P, L> Sender<P, L> {
     }
 
     #[inline]
-    fn commit(&mut self, number: u64, position: u64) {
+    fn commit(&mut self, number: u64, position: u64, force_wake: bool) {
         self.pushed = number;
         self.shared.positions[(number as usize) & self.shared.mask]
             .store(position, Ordering::Relaxed);
@@ -428,10 +477,16 @@ impl<P, L> Sender<P, L> {
                 self.max_depth = depth;
             }
         }
-        // Position stored above becomes visible via `sent`'s SeqCst release; `floor()` reads
-        // `positions` after an Acquire load of `sent`.
-        self.shared.sent.0.store(self.write, Ordering::SeqCst);
-        self.shared.wake_render();
+        // Always publish `sent` with at least Release so `floor()` stays exact and an already-awake
+        // GPURender sees new packets immediately; upgrade to SeqCst + wake_render when outside a
+        // batch, on synchronous control packets, or every `wake_threshold` batched packets.
+        if force_wake || !self.in_batch || self.write - self.woke_at >= self.wake_threshold {
+            self.woke_at = self.write;
+            self.shared.sent.0.store(self.write, Ordering::SeqCst);
+            self.shared.wake_render();
+        } else {
+            self.shared.sent.0.store(self.write, Ordering::Release);
+        }
     }
 
     fn engine_wait(&self, mut ready: impl FnMut() -> bool) -> Waited {
@@ -641,5 +696,65 @@ mod tests {
             tx.stop();
             assert_eq!(worker.join().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn follower_batched_wakes_deliver_all_packets_without_spinning_or_deadlock() {
+        let (mut tx, mut rx) =
+            follower::<u32, u32>(Config { slots: 16, ahead: true, ..Config::default() });
+        let worker = std::thread::spawn(move || {
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
+            loop {
+                let kind = rx.play_next(
+                    None,
+                    || {},
+                    |entry| match entry {
+                        Entry::Packet(val) => {
+                            sum += u64::from(*val);
+                            count += 1;
+                        }
+                        Entry::Lent(val) => {
+                            sum += u64::from(val);
+                            count += 1;
+                        }
+                    },
+                );
+                if kind == Kind::Stop {
+                    break;
+                }
+            }
+            assert_eq!(rx.out_of_order(), 0);
+            (sum, count)
+        });
+
+        let mut expected_sum = 0_u64;
+        let mut expected_count = 0_u64;
+        for batch in 0..40_u32 {
+            tx.begin_batch();
+            // Mix small (1..3) and large (20+) batches, plus mid-batch wait and lend.
+            let len = if batch % 5 == 0 { 24 } else { (batch % 4) + 1 };
+            for i in 0..len {
+                let v = batch * 100 + i + 1;
+                tx.post(u64::from(v), v);
+                expected_sum += u64::from(v);
+                expected_count += 1;
+                if batch % 7 == 0 && i == 1 {
+                    tx.wait();
+                }
+                if batch % 9 == 0 && i == 0 {
+                    tx.lend(u64::from(v), 777);
+                    expected_sum += 777;
+                    expected_count += 1;
+                }
+            }
+            tx.end_batch();
+            if batch % 3 == 0 {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+        tx.wait();
+        tx.stop();
+        assert_eq!(worker.join().unwrap(), (expected_sum, expected_count));
     }
 }

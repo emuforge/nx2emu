@@ -41,10 +41,12 @@ const MAX_STATE_BLOCK: u16 = 128;
 /// Max words coalesced into one `CbData` entry (matches `CB_WORDS_PUBLISH` so up to 1 KiB
 /// constant uploads stay in a single `write_bound_constant_buffer` call).
 const MAX_CB_BLOCK: u16 = 256;
-/// Spin budget before parking in the kernel (matches Lichii's 16,384 Pause() pre-idle spin).
-const SPIN_BUDGET: Duration = Duration::from_micros(100);
-/// Fast spin iterations before calling `Instant::now()` (avoids vDSO calls on sub-us waits).
-const FAST_SPIN_ITERS: u32 = 128;
+/// Bounded consumer micro-handoff iterations before parking (~500 ns, no `Instant::now` loop,
+/// skipped completely when the front is sleeping or the back just woke idle).
+const BACK_MICRO_PAUSE: u32 = 64;
+/// Bounded producer micro-handoff iterations in `wait_until` / `take_free_batch` (~1 us, no
+/// `Instant::now` loop) before parking cleanly.
+const FRONT_MICRO_PAUSE: u32 = 128;
 
 /// Cache-line padded wrapper preventing false sharing between producer and consumer atomics.
 #[repr(align(128))]
@@ -173,7 +175,9 @@ impl Wake {
     fn notify_if_sleeping(&self) {
         if self.sleeping.load(Ordering::SeqCst) {
             let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            self.cv.notify_all();
+            if self.sleeping.swap(false, Ordering::Relaxed) {
+                self.cv.notify_all();
+            }
         }
     }
 }
@@ -281,6 +285,9 @@ pub(crate) struct Front<T> {
 pub(crate) struct Back<T> {
     read_seq: u64,
     free_write_seq: u64,
+    /// True when the last wait parked without immediately receiving a batch, suppressing redundant
+    /// micro-pauses on repeated idle wakeups (e.g. fence/list timeout checks).
+    last_parked: bool,
     common: Arc<Common<T>>,
 }
 
@@ -298,7 +305,8 @@ pub(crate) fn ring<T>() -> (Front<T>, Back<T>) {
         publish_held: false,
         common: common.clone(),
     };
-    let back = Back { read_seq: 0, free_write_seq: (RING_SLOTS - 1) as u64, common };
+    let back =
+        Back { read_seq: 0, free_write_seq: (RING_SLOTS - 1) as u64, last_parked: false, common };
     (front, back)
 }
 
@@ -318,7 +326,7 @@ impl<T> Front<T> {
     }
 
     pub fn set_sleeping(&self, is_asleep: bool) {
-        self.common.front_sleeps.0.store(is_asleep, Ordering::Relaxed);
+        self.common.front_sleeps.0.store(is_asleep, Ordering::Release);
     }
 
     /// How far the back is.
@@ -633,7 +641,7 @@ impl<T> Front<T> {
             if common.is_gone.load(Ordering::Acquire) {
                 return Batch::default();
             }
-            for _ in 0..FAST_SPIN_ITERS {
+            for _ in 0..FRONT_MICRO_PAUSE {
                 if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
                     || common.is_gone.load(Ordering::Acquire)
                 {
@@ -641,34 +649,16 @@ impl<T> Front<T> {
                 }
                 std::hint::spin_loop();
             }
-            if self.free_read_seq == common.free_head.0.load(Ordering::Acquire)
-                && !common.is_gone.load(Ordering::Acquire)
-            {
-                let spin_deadline = Instant::now() + SPIN_BUDGET;
-                loop {
-                    for _ in 0..128 {
-                        if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
-                            || common.is_gone.load(Ordering::Acquire)
-                        {
-                            break;
-                        }
-                        std::hint::spin_loop();
-                    }
-                    if self.free_read_seq < common.free_head.0.load(Ordering::Acquire)
-                        || common.is_gone.load(Ordering::Acquire)
-                        || Instant::now() >= spin_deadline
-                    {
-                        break;
-                    }
-                }
-            }
             if self.free_read_seq == common.free_head.0.load(Ordering::Acquire) {
                 let mut guard =
                     common.front_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
-                common.front_wake.sleeping.store(true, Ordering::SeqCst);
-                while self.free_read_seq == common.free_head.0.load(Ordering::SeqCst)
-                    && !common.is_gone.load(Ordering::SeqCst)
-                {
+                loop {
+                    common.front_wake.sleeping.store(true, Ordering::SeqCst);
+                    if self.free_read_seq < common.free_head.0.load(Ordering::SeqCst)
+                        || common.is_gone.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
                     guard =
                         common.front_wake.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
                 }
@@ -736,7 +726,7 @@ impl<T> Front<T> {
         self.publish_every = AFTER_WAIT_WORDS;
         let common = &self.common;
         let _reset = ResetTarget(&common.target.0);
-        for _ in 0..FAST_SPIN_ITERS {
+        for _ in 0..FRONT_MICRO_PAUSE {
             if common.consumed.0.load(Ordering::Acquire) >= position
                 || common.is_gone.load(Ordering::Acquire)
             {
@@ -744,25 +734,14 @@ impl<T> Front<T> {
             }
             std::hint::spin_loop();
         }
-        let spin_deadline = Instant::now() + SPIN_BUDGET;
+        let mut guard = common.front_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            for _ in 0..128 {
-                if common.consumed.0.load(Ordering::Acquire) >= position
-                    || common.is_gone.load(Ordering::Acquire)
-                {
-                    return true;
-                }
-                std::hint::spin_loop();
-            }
-            if Instant::now() >= spin_deadline {
+            common.front_wake.sleeping.store(true, Ordering::SeqCst);
+            if common.consumed.0.load(Ordering::SeqCst) >= position
+                || common.is_gone.load(Ordering::SeqCst)
+            {
                 break;
             }
-        }
-        let mut guard = common.front_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        common.front_wake.sleeping.store(true, Ordering::SeqCst);
-        while common.consumed.0.load(Ordering::SeqCst) < position
-            && !common.is_gone.load(Ordering::SeqCst)
-        {
             guard = common.front_wake.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
         }
         common.front_wake.sleeping.store(false, Ordering::Relaxed);
@@ -827,8 +806,14 @@ pub(crate) enum Next<T> {
 }
 
 impl<T> Back<T> {
+    #[inline]
     pub fn front_sleeps(&self) -> bool {
-        self.common.front_sleeps.0.load(Ordering::Relaxed)
+        self.common.front_sleeps.0.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn has_urgent(&self) -> bool {
+        self.common.has_urgent.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -841,6 +826,7 @@ impl<T> Back<T> {
             self.common.work_slots[idx].lock().unwrap_or_else(PoisonError::into_inner).take();
         self.read_seq += 1;
         self.common.taken.0.store(self.read_seq, Ordering::Release);
+        self.last_parked = false;
         batch
     }
 
@@ -857,15 +843,23 @@ impl<T> Back<T> {
         None
     }
 
-    /// Spins briefly (`SPIN_BUDGET`, capped by `wait`) waiting for the next batch or a flush
-    /// request. Returns `Some(next)` if work or a flush request arrived during the spin, or
-    /// `None` if the back is genuinely idle and ready to run its idle hook before parking.
-    pub fn spin_for_next(&mut self, wait: Option<Duration>) -> Option<Next<T>> {
+    /// Performs a brief, producer-aware micro-handoff (~500 ns, no `Instant::now` busy-wait)
+    /// when the front is actively producing and the back just finished a batch; returns `None`
+    /// immediately when the front is sleeping or the back just woke idle so the caller can run
+    /// its idle hook and park at 0% CPU.
+    pub fn spin_for_next(&mut self, _wait: Option<Duration>) -> Option<Next<T>> {
         if let Some(next) = self.try_next() {
             return Some(next);
         }
         self.common.is_idle.0.store(true, Ordering::Relaxed);
-        for _ in 0..FAST_SPIN_ITERS {
+        if self.common.flush_requested.0.load(Ordering::Acquire) {
+            self.common.is_idle.0.store(false, Ordering::Relaxed);
+            return Some(Next::Nothing);
+        }
+        if self.last_parked || self.common.front_sleeps.0.load(Ordering::Acquire) {
+            return None;
+        }
+        for _ in 0..BACK_MICRO_PAUSE {
             if let Some(next) = self.try_next() {
                 self.common.is_idle.0.store(false, Ordering::Relaxed);
                 return Some(next);
@@ -874,51 +868,27 @@ impl<T> Back<T> {
                 self.common.is_idle.0.store(false, Ordering::Relaxed);
                 return Some(Next::Nothing);
             }
-            std::hint::spin_loop();
-        }
-        let spin_budget = match wait {
-            Some(limit) => limit.min(SPIN_BUDGET),
-            None => SPIN_BUDGET,
-        };
-        let spin_start = Instant::now();
-        let spin_deadline = spin_start + spin_budget;
-        loop {
-            for _ in 0..128 {
-                if let Some(next) = self.try_next() {
-                    self.common.is_idle.0.store(false, Ordering::Relaxed);
-                    return Some(next);
-                }
-                if self.common.flush_requested.0.load(Ordering::Acquire) {
-                    self.common.is_idle.0.store(false, Ordering::Relaxed);
-                    return Some(Next::Nothing);
-                }
-                std::hint::spin_loop();
-            }
-            if Instant::now() >= spin_deadline {
+            if self.common.front_sleeps.0.load(Ordering::Acquire) {
                 break;
             }
+            std::hint::spin_loop();
         }
         None
     }
 
-    /// Parks on the condition variable after [`Self::spin_for_next`] returned `None` (and the
-    /// caller ran its post-spin idle hook). Always clears `is_idle` on return.
+    /// Parks cleanly on the condition variable after [`Self::spin_for_next`] returned `None` (and
+    /// the caller ran its idle hook). Always clears `is_idle` on return.
     pub fn park_for_next(&mut self, wait: Option<Duration>, spin_start: Instant) -> Next<T> {
-        // Lichii `gpu_split.cpp:2520-2530`: post-flush spin so a front waking right after our idle
-        // hook can publish its next 8-word batch without a kernel futex round-trip.
-        for _ in 0..256 {
-            if let Some(next) = self.try_next() {
-                self.common.is_idle.0.store(false, Ordering::Relaxed);
-                return next;
-            }
-            std::hint::spin_loop();
+        if let Some(next) = self.try_next() {
+            self.common.is_idle.0.store(false, Ordering::Relaxed);
+            return next;
         }
         {
             let common = &self.common;
             let read_seq = self.read_seq;
             let mut guard = common.back_wake.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            common.back_wake.sleeping.store(true, Ordering::SeqCst);
             loop {
+                common.back_wake.sleeping.store(true, Ordering::SeqCst);
                 if read_seq < common.published.0.load(Ordering::SeqCst)
                     || common.front_gone.load(Ordering::SeqCst)
                     || common.flush_requested.0.load(Ordering::SeqCst)
@@ -949,7 +919,13 @@ impl<T> Back<T> {
             common.back_wake.sleeping.store(false, Ordering::Relaxed);
         }
         self.common.is_idle.0.store(false, Ordering::Relaxed);
-        self.try_next().unwrap_or(Next::Nothing)
+        match self.try_next() {
+            Some(next) => next,
+            None => {
+                self.last_parked = true;
+                Next::Nothing
+            }
+        }
     }
 
     /// The next batch. `wait` is how long this sleeps for one, or `None` for as long as it takes.
@@ -1238,5 +1214,43 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2)).expect("back woke on request_flush");
         drop(front);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn front_sleeps_and_deduplicated_wakes_never_lose_batches() {
+        let (mut front, mut back) = ring::<()>();
+        let thread = std::thread::spawn(move || {
+            let mut seen = 0u64;
+            loop {
+                match back.next(Some(Duration::from_micros(100))) {
+                    Next::Batch(batch) => {
+                        seen += batch.entries.len() as u64;
+                        back.done(batch);
+                    }
+                    Next::Nothing => {}
+                    Next::End => break,
+                }
+            }
+            seen
+        });
+
+        let mut sent = 0u64;
+        for round in 0..50u32 {
+            front.set_sleeping(false);
+            for i in 0..((round % 5) + 1) {
+                front.method(Class::Threed, 1, round * 10 + i, true);
+                sent += 1;
+            }
+            front.publish();
+            if round % 2 == 0 {
+                front.set_sleeping(true);
+                std::thread::sleep(Duration::from_micros(80));
+            }
+        }
+        front.set_sleeping(false);
+        let pos = front.position();
+        assert!(front.wait_until(pos) || front.ran(pos));
+        drop(front);
+        assert_eq!(thread.join().unwrap(), sent);
     }
 }

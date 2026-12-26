@@ -85,10 +85,15 @@ impl BackState {
         nx2_types::affinity::pin_gpu_back();
         let mut batches_since_tell: u32 = 0;
         let mut is_quiet = false;
+        let mut batch_open = false;
         loop {
             let next = match ring.try_next() {
                 Some(next) => next,
                 None => {
+                    if batch_open {
+                        self.gpu.shared.renderer.end_batch();
+                        batch_open = false;
+                    }
                     if batches_since_tell != 0 {
                         self.tell();
                         batches_since_tell = 0;
@@ -151,27 +156,44 @@ impl BackState {
             match next {
                 Next::Batch(mut batch) => {
                     is_quiet = false;
-                    self.gpu.shared.renderer.begin_batch();
+                    if !batch_open {
+                        self.gpu.shared.renderer.begin_batch();
+                        batch_open = true;
+                    }
                     self.take(&mut batch, &ring);
-                    self.gpu.shared.renderer.end_batch();
                     ring.done(batch);
                     if ring.take_flush_request() {
+                        self.gpu.shared.renderer.end_batch();
+                        batch_open = false;
                         self.gpu.shared.renderer.flush_deferred();
                     }
                     batches_since_tell += 1;
                 }
                 Next::Nothing => {
+                    if batch_open {
+                        self.gpu.shared.renderer.end_batch();
+                        batch_open = false;
+                    }
                     if ring.take_flush_request() {
                         self.gpu.shared.renderer.flush_deferred();
                     }
                 }
                 Next::End => {
+                    if batch_open {
+                        self.gpu.shared.renderer.end_batch();
+                    }
                     self.tell();
                     break;
                 }
             }
-            for call in ring.urgent() {
-                call(&mut self);
+            if ring.has_urgent() {
+                if batch_open {
+                    self.gpu.shared.renderer.end_batch();
+                    batch_open = false;
+                }
+                for call in ring.urgent() {
+                    call(&mut self);
+                }
             }
             let unlanded = self
                 .view
