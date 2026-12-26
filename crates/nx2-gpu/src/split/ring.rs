@@ -60,14 +60,15 @@ pub(crate) enum Entry<T> {
     /// Coalesced block of non-executable 3D state register writes (`Kind::State`).
     /// Packed `(method_meta as u64) | ((value as u64) << 32)` words live in
     /// `Batch::state_writes[start..start+count]`, where `method_meta` embeds `method`,
-    /// `watched`/`key_mask` bits, and `(d0, d1)` dirty flag indices so `draws` needs zero table
-    /// lookups per register.
+    /// `watched`/`key_mask` bits, and `(d0, d1)` dirty flag indices; unique non-null dirty flags
+    /// are pre-accumulated into `dirty_bits` on the front so `draws` applies them once per block.
     StateBlock {
         start: u32,
         count: u16,
         has_fast_draw_break: bool,
         first_break_method: u32,
         groups: Dirty,
+        dirty_bits: [u64; 4],
     },
     /// Coalesced block of constant buffer data writes (`Kind::CbData`).
     /// Words live in `Batch::cb_words[start..start+count]`; `slot_mask` and `slot_last` record
@@ -391,11 +392,14 @@ impl<T> Front<T> {
         groups: Dirty,
     ) {
         let packed = u64::from(method_meta) | (u64::from(value) << 32);
+        let d0 = ((method_meta >> 16) & 0xff) as usize;
+        let d1 = (method_meta >> 24) as usize;
         if let Some(Entry::StateBlock {
             count,
             has_fast_draw_break,
             first_break_method,
             groups: block_groups,
+            dirty_bits,
             ..
         }) = self.batch.entries.last_mut()
             && *count < MAX_STATE_BLOCK
@@ -403,6 +407,8 @@ impl<T> Front<T> {
             self.batch.state_writes.push(packed);
             *count += 1;
             *block_groups = *block_groups | groups;
+            dirty_bits[d0 >> 6] |= 1u64 << (d0 & 63);
+            dirty_bits[d1 >> 6] |= 1u64 << (d1 & 63);
             if breaks_fast_draw && !*has_fast_draw_break {
                 *has_fast_draw_break = true;
                 *first_break_method = method_meta & 0xfff;
@@ -415,12 +421,16 @@ impl<T> Front<T> {
         }
         let start = self.batch.state_writes.len() as u32;
         self.batch.state_writes.push(packed);
+        let mut dirty_bits = [0u64; 4];
+        dirty_bits[d0 >> 6] |= 1u64 << (d0 & 63);
+        dirty_bits[d1 >> 6] |= 1u64 << (d1 & 63);
         self.push(Entry::StateBlock {
             start,
             count: 1,
             has_fast_draw_break: breaks_fast_draw,
             first_break_method: if breaks_fast_draw { method_meta & 0xfff } else { 0 },
             groups,
+            dirty_bits,
         });
     }
 
@@ -810,20 +820,22 @@ impl<T> Back<T> {
         None
     }
 
-    /// The next batch. `wait` is how long this sleeps for one, or `None` for as long as it takes.
-    pub fn next(&mut self, wait: Option<Duration>) -> Next<T> {
+    /// Spins briefly (`SPIN_BUDGET`, capped by `wait`) waiting for the next batch or a flush
+    /// request. Returns `Some(next)` if work or a flush request arrived during the spin, or
+    /// `None` if the back is genuinely idle and ready to run its idle hook before parking.
+    pub fn spin_for_next(&mut self, wait: Option<Duration>) -> Option<Next<T>> {
         if let Some(next) = self.try_next() {
-            return next;
+            return Some(next);
         }
         self.common.is_idle.0.store(true, Ordering::Relaxed);
         for _ in 0..FAST_SPIN_ITERS {
             if let Some(next) = self.try_next() {
                 self.common.is_idle.0.store(false, Ordering::Relaxed);
-                return next;
+                return Some(next);
             }
             if self.common.flush_requested.0.load(Ordering::Acquire) {
                 self.common.is_idle.0.store(false, Ordering::Relaxed);
-                return Next::Nothing;
+                return Some(Next::Nothing);
             }
             std::hint::spin_loop();
         }
@@ -837,17 +849,27 @@ impl<T> Back<T> {
             for _ in 0..128 {
                 if let Some(next) = self.try_next() {
                     self.common.is_idle.0.store(false, Ordering::Relaxed);
-                    return next;
+                    return Some(next);
                 }
                 if self.common.flush_requested.0.load(Ordering::Acquire) {
                     self.common.is_idle.0.store(false, Ordering::Relaxed);
-                    return Next::Nothing;
+                    return Some(Next::Nothing);
                 }
                 std::hint::spin_loop();
             }
             if Instant::now() >= spin_deadline {
                 break;
             }
+        }
+        None
+    }
+
+    /// Parks on the condition variable after [`Self::spin_for_next`] returned `None` (and the
+    /// caller ran its post-spin idle hook). Always clears `is_idle` on return.
+    pub fn park_for_next(&mut self, wait: Option<Duration>, spin_start: Instant) -> Next<T> {
+        if let Some(next) = self.try_next() {
+            self.common.is_idle.0.store(false, Ordering::Relaxed);
+            return next;
         }
         {
             let common = &self.common;
@@ -886,6 +908,16 @@ impl<T> Back<T> {
         }
         self.common.is_idle.0.store(false, Ordering::Relaxed);
         self.try_next().unwrap_or(Next::Nothing)
+    }
+
+    /// The next batch. `wait` is how long this sleeps for one, or `None` for as long as it takes.
+    #[cfg(test)]
+    pub fn next(&mut self, wait: Option<Duration>) -> Next<T> {
+        let start = Instant::now();
+        if let Some(next) = self.spin_for_next(wait) {
+            return next;
+        }
+        self.park_for_next(wait, start)
     }
 
     /// The urgent calls whose position is reached.

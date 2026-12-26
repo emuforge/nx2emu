@@ -811,12 +811,6 @@ impl Queue {
         }
     }
 
-    pub(crate) fn flush_deferred_if_due(&mut self) {
-        if let Some(renderer) = self.here() {
-            renderer.flush_deferred_if_due();
-        }
-    }
-
     pub(crate) fn begin_batch(&mut self) {
         if let Some(renderer) = self.here() {
             renderer.begin_batch();

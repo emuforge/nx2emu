@@ -92,13 +92,15 @@ impl BackState {
                         self.tell();
                         batches_since_tell = 0;
                     }
-                    if !self.lists.is_empty() || ring.take_flush_request() {
-                        self.gpu.shared.renderer.flush_deferred();
-                    } else {
-                        self.gpu.shared.renderer.flush_deferred_if_due();
-                    }
                     let has_lists = !self.lists.is_empty();
-                    let has_waits = has_lists || self.gpu.shared.renderer.has_pending_fences();
+                    if has_lists || ring.take_flush_request() {
+                        self.gpu.shared.renderer.flush_deferred();
+                    }
+                    let has_waits = has_lists
+                        || self
+                            .view
+                            .has_unlanded_fences()
+                            .unwrap_or_else(|| self.gpu.shared.renderer.has_pending_fences());
                     let wait = if has_lists {
                         Some(LOOK_AGAIN)
                     } else if has_waits {
@@ -107,7 +109,17 @@ impl BackState {
                         None
                     };
                     let start = Instant::now();
-                    let next = ring.next(wait);
+                    let next = match ring.spin_for_next(wait) {
+                        Some(next) => next,
+                        None => {
+                            // Lichii `gpu_split.cpp:2385-2398` (`idle_hook`): after spinning ~15 us
+                            // with no new batches, submit deferred Vulkan work once unconditionally
+                            // before parking so GPU list copies and fences never sit idle.
+                            let _ = ring.take_flush_request();
+                            self.gpu.shared.renderer.flush_deferred();
+                            ring.park_for_next(wait, start)
+                        }
+                    };
                     let time = start.elapsed();
                     if time > Duration::from_micros(2) {
                         let what = match (ring.front_sleeps(), has_waits) {
@@ -299,6 +311,7 @@ impl BackState {
                                 has_fast_draw_break,
                                 first_break_method,
                                 groups,
+                                dirty_bits,
                             } => {
                                 let slice =
                                     &state_writes[start as usize..start as usize + count as usize];
@@ -307,6 +320,7 @@ impl BackState {
                                     has_fast_draw_break,
                                     first_break_method,
                                     groups,
+                                    dirty_bits,
                                 );
                                 u64::from(count)
                             }
@@ -504,13 +518,21 @@ impl Context<'_> {
             Entry::Method { class, method, argument, is_last_call } => {
                 self.do_method(class, method.into(), argument, is_last_call);
             }
-            Entry::StateBlock { start, count, has_fast_draw_break, first_break_method, groups } => {
+            Entry::StateBlock {
+                start,
+                count,
+                has_fast_draw_break,
+                first_break_method,
+                groups,
+                dirty_bits,
+            } => {
                 let slice = &state_writes[start as usize..start as usize + count as usize];
                 self.maxwell_3d_store_state_registers(
                     slice,
                     has_fast_draw_break,
                     first_break_method,
                     groups,
+                    dirty_bits,
                 );
             }
             Entry::CbData { base_offset, start, count, slot_mask, slot_last, draw_pending } => {

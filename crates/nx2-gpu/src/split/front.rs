@@ -2107,7 +2107,7 @@ impl Context<'_> {
         // marked GPU-written but synced compute/copy writers overlap it, wait inline for `target`
         // and re-check the cache view.
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
-        if !is_newer && !ran {
+        if !resumed && !is_newer && !ran {
             let start = Instant::now();
             if split.ring.wait_until(target) {
                 split.waits.add("a list, until the back is there (writers)", start.elapsed());

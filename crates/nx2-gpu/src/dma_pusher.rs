@@ -170,6 +170,9 @@ impl SnapshotCopier {
             let handle = std::thread::Builder::new()
                 .name("GPUSnapshot".to_owned())
                 .spawn(move || {
+                    // Lichii `dma_pusher.cpp:219`: keep GPUSnapshot on CCD0 guest cores so it
+                    // never inherits or preempts `graphics`'s dedicated physical core.
+                    nx2_types::affinity::pin_cpu_core(0);
                     loop {
                         let job = {
                             let mut q = worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
