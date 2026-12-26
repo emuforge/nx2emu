@@ -2814,8 +2814,12 @@ impl DeviceInfo {
             let reserve_memory = (self.device_access_memory / 8).min(GIB);
             self.device_access_memory -= reserve_memory;
             if !aggressive {
-                // Account for resolution scaling in memory limits
-                let normal_memory = 6 * GIB;
+                // Account for resolution scaling in memory limits. Switch 2 titles have a 9 GiB
+                // unified game memory budget, so capping discrete GPUs at Switch 1's 6 GiB base
+                // forces continuous TextureCache GC writeback stalls (`runtime.finish()`) on 12+
+                // GiB cards while gigabytes of VRAM sit idle.
+                let normal_memory =
+                    if settings::CURRENT_PROGRAM_IS_SWITCH2 { 10 * GIB } else { 6 * GIB };
                 let scaler_memory =
                     GIB * u64::from(common_settings::values.resolution_info.scale_up(1));
                 self.device_access_memory =
