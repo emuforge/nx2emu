@@ -641,7 +641,7 @@ impl Worker {
         if !can_fast_poll {
             return jobs.recv_timeout(after);
         }
-        let now = Instant::now();
+        let mut now = Instant::now();
         let poll_end =
             (now + PENDING_POLL_PERIOD).min(self.moved + POLLS_FAST_FOR).min(now + after);
         let device_memory = self.gpu.shared.memory.device_memory();
@@ -675,17 +675,23 @@ impl Worker {
                     }
                 }
             }
-            let step_end = (Instant::now() + WORD_CHECK_PERIOD).min(poll_end);
-            while Instant::now() < step_end {
-                match jobs.try_recv() {
-                    Ok(job) => return Ok(job),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        return Err(RecvTimeoutError::Disconnected);
+            let step_end = (now + WORD_CHECK_PERIOD).min(poll_end);
+            loop {
+                for _ in 0..16 {
+                    match jobs.try_recv() {
+                        Ok(job) => return Ok(job),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            return Err(RecvTimeoutError::Disconnected);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                }
+                now = Instant::now();
+                if now >= step_end {
+                    break;
                 }
             }
-            if Instant::now() >= poll_end {
+            if now >= poll_end {
                 return Err(RecvTimeoutError::Timeout);
             }
         }

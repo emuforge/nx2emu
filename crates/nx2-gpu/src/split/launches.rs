@@ -483,9 +483,14 @@ pub(super) fn note_release(ctx: &mut ReleaseContext<'_>, release: Release) {
     let maximum = !reduction && !four_words && (flags & (1 << 19)) != 0;
     let size = if four_words { 16 } else { 4 };
     let device = ctx.memory.gpu_to_cpu_address(release.address);
-    let landing = Landing::Fenced;
+    // Lichii `front_qmd.h:650` + `gpu_split.cpp:671`: plain and 4-word QMD releases are
+    // fence-flagged reports (`Landing::Fenced`); reductions and maxima run in `SignalFence`
+    // operations (`FenceLanding() == Landing::Back` at Normal GPU accuracy).
+    let landing = if reduction || maximum { Landing::Back } else { Landing::Fenced };
     let base = match device {
-        Some(dev) if reduction || maximum => word_at(ctx, release.address, dev, true),
+        Some(dev) if reduction || maximum => {
+            word_at(ctx, release.address, dev, landing == Landing::Fenced)
+        }
         _ => Base { value: 0, kind: BaseKind::Unknown },
     };
     ctx.memory.for_each_submapped_device_range(release.address, size as usize, |place, len| {

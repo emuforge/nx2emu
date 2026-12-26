@@ -150,9 +150,17 @@ impl BackState {
             for call in ring.urgent() {
                 call(&mut self);
             }
-            if self.gpu.shared.renderer.has_pending_fences() {
+            let unlanded = self
+                .view
+                .has_unlanded_fences()
+                .unwrap_or_else(|| self.gpu.shared.renderer.has_pending_fences());
+            if unlanded {
                 self.gpu.shared.renderer.release_fences(false);
-                if !self.gpu.shared.renderer.has_pending_fences() {
+                let still_unlanded = self
+                    .view
+                    .has_unlanded_fences()
+                    .unwrap_or_else(|| self.gpu.shared.renderer.has_pending_fences());
+                if !still_unlanded {
                     ring.mark_fences_landed();
                 }
             } else {

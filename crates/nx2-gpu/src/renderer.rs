@@ -444,6 +444,12 @@ pub trait View: Send + Sync {
     fn request_render_flush(&self) -> bool {
         false
     }
+    /// Whether any host GPU fence operations (excluding mere deferred command flushes) are still
+    /// unlanded. Returning `Some(false)` lets the split back advance `fenced_landed` even while a
+    /// deferred command flush is pending.
+    fn has_unlanded_fences(&self) -> Option<bool> {
+        None
+    }
     /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
     fn acquire_list_slot(&self) -> Option<u32> {
         None

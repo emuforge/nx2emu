@@ -467,9 +467,11 @@ impl Context<'_> {
         }
         let flags = self.shared.front_threed_flags[method];
         let has_back_owned = self.channel.front.has_any_back_owned();
+        let method_back_owned = has_back_owned && self.channel.front.is_back_owned(method);
         // Ultra-fast path for known non-executable 3D state writes in Track / TrackWithFilter /
         // Passthrough mode (90%+ of all 3D methods, matching Lichii `maxwell_3d.cpp:2362-2381`).
-        if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN && !has_back_owned {
+        // Check per-method ownership so a single back-macro register never demotes all 3,584 regs.
+        if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN && !method_back_owned {
             let maxwell_3d = &mut self.channel.engines.maxwell_3d;
             let control = maxwell_3d.shadow_state.shadow_ram_control;
             match control {
@@ -510,9 +512,12 @@ impl Context<'_> {
         }
         // Ultra-fast path for `CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END` writes emitted by macros
         // or single-word DMA (`maxwell_3d.cpp:2772-2790`).
-        if (flags & FLAG_CB_DATA) != 0 && !has_back_owned {
+        if (flags & FLAG_CB_DATA) != 0 && !method_back_owned {
+            let cb_regs_back = has_back_owned
+                && (reg_index::CONST_BUFFER..reg_index::CONST_BUFFER + 4)
+                    .any(|r| self.channel.front.is_back_owned(r));
             let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
-            if control != ShadowRamControl::Replay {
+            if !cb_regs_back && control != ShadowRamControl::Replay {
                 let tracked =
                     matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
@@ -558,6 +563,55 @@ impl Context<'_> {
                 return;
             }
         }
+        // Fast path for `CB_BIND` (`bind_groups[stage].raw_config`): runs thousands of times per
+        // frame without touching `front_threed_slow` or `SpaceMap::get` for `cb_bind`.
+        if (flags & FLAG_BIND_GROUP) != 0
+            && !method_back_owned
+            && let Some(stage) = bind_group(method)
+        {
+            let cb_regs_back = has_back_owned
+                && (reg_index::CONST_BUFFER..reg_index::CONST_BUFFER + 3)
+                    .any(|r| self.channel.front.is_back_owned(r));
+            let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
+            if !cb_regs_back && control != ShadowRamControl::Replay {
+                let map_serial = self.map_serial();
+                let tracked =
+                    matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+                let front = &mut self.channel.front;
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                let prev_reg = maxwell_3d.regs.reg_array_fixed()[method];
+                let prev_shadow = maxwell_3d.shadow_state.reg_array_fixed()[method];
+                if tracked {
+                    maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = argument;
+                }
+                let slot = ((argument >> 4) & 0x1f) as usize;
+                let buffer = ConstBufferInfo {
+                    address: maxwell_3d.regs.const_buffer.address(),
+                    size: maxwell_3d.regs.const_buffer.size,
+                    enabled: (argument & 1) != 0,
+                };
+                if !front.draw_pending
+                    && maxwell_3d.dirty.tables[0][method] == 0
+                    && maxwell_3d.dirty.tables[1][method] == 0
+                    && slot < MAX_CONST_BUFFERS
+                    && maxwell_3d.is_same_bind(stage, slot, buffer, map_serial)
+                    && prev_reg == argument
+                    && prev_shadow == argument
+                {
+                    return;
+                }
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                if slot < MAX_CONST_BUFFERS {
+                    let _ = maxwell_3d.is_new_bind(stage, slot, buffer, map_serial);
+                }
+                let draw_pending = front.draw_pending;
+                front.in_instance_loop = false;
+                if let Some(split) = self.shared.split() {
+                    split.ring.cb_bind(stage, argument, draw_pending);
+                }
+                return;
+            }
+        }
         self.front_threed_slow(method, argument, is_last_call, flags, has_back_owned);
     }
 
@@ -572,7 +626,9 @@ impl Context<'_> {
     ) {
         let class = Class::Threed;
         // Plain non-executable unknown 3D state write in Track / TrackWithFilter / Passthrough.
-        if (flags & FLAG_EXECUTABLE) == 0 && !has_back_owned {
+        if (flags & FLAG_EXECUTABLE) == 0
+            && (!has_back_owned || !self.channel.front.is_back_owned(method))
+        {
             let maxwell_3d = &mut self.channel.engines.maxwell_3d;
             let control = maxwell_3d.shadow_state.shadow_ram_control;
             match control {
@@ -679,9 +735,9 @@ impl Context<'_> {
             }
             let draw_pending = front.draw_pending;
             front.in_instance_loop = false;
-            halves!(self, split, memory);
-            let _ = memory;
-            split.ring.cb_bind(stage, argument, draw_pending);
+            if let Some(split) = self.shared.split() {
+                split.ring.cb_bind(stage, argument, draw_pending);
+            }
             return;
         }
         maxwell_3d.regs.reg_array_mut()[method] = value;
@@ -774,9 +830,11 @@ impl Context<'_> {
                 if draw_reg.instance_id() == draw::InstanceId::Subsequent {
                     front.in_instance_loop = true;
                     let topology = draw_reg.topology().0;
-                    halves!(self, split, memory);
-                    split.ring.add_instances(topology);
-                    split.note(memory, Wrote::Caches);
+                    if let Some(split) = self.shared.split() {
+                        split.ring.add_instances(topology);
+                        let pos = split.ring.position();
+                        split.writes.note_caches(pos);
+                    }
                     return;
                 }
                 front.in_instance_loop = false;
@@ -832,12 +890,12 @@ impl Context<'_> {
             }
             reg_index::SYNC_INFO => {
                 let sync_point = regs.sync_info.sync_point();
-                halves!(self, split, memory);
-                let _ = memory;
-                split.ring.method(class, method, argument, is_last_call);
-                let pos = split.ring.position();
-                split.writes.note_shim_write(pos);
-                split.writes.note_syncpoint_increment(sync_point, pos);
+                if let Some(split) = self.shared.split() {
+                    split.ring.method(class, method, argument, is_last_call);
+                    let pos = split.ring.position();
+                    split.writes.note_shim_write(pos);
+                    split.writes.note_syncpoint_increment(sync_point, pos);
+                }
                 return;
             }
             _ if is_only_sent(method) => {}
@@ -847,10 +905,24 @@ impl Context<'_> {
                 wrote = Some(Wrote::Caches);
             }
         }
-        halves!(self, split, memory);
-        split.ring.method(class, method, argument, is_last_call);
-        if let Some(wrote) = wrote {
-            split.note(memory, wrote);
+        match wrote {
+            None => {
+                if let Some(split) = self.shared.split() {
+                    split.ring.method(class, method, argument, is_last_call);
+                }
+            }
+            Some(Wrote::Caches) => {
+                if let Some(split) = self.shared.split() {
+                    split.ring.method(class, method, argument, is_last_call);
+                    let pos = split.ring.position();
+                    split.writes.note_caches(pos);
+                }
+            }
+            Some(wrote) => {
+                halves!(self, split, memory);
+                split.ring.method(class, method, argument, is_last_call);
+                split.note(memory, wrote);
+            }
         }
     }
 
@@ -872,40 +944,68 @@ impl Context<'_> {
         // Fast path for contiguous Increasing writes into `const_buffer.buffer[0..15]`.
         if start_method >= CONST_BUFFER_DATA
             && end_method <= CONST_BUFFER_DATA_END + 1
-            && !has_back_owned
             && control != ShadowRamControl::Replay
         {
-            let tracked =
-                matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
-            let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-            let regs_arr = maxwell_3d.regs.reg_array_mut();
-            regs_arr[start_method..end_method].copy_from_slice(args);
-            if tracked {
-                maxwell_3d.shadow_state.reg_array_mut()[start_method..end_method]
-                    .copy_from_slice(args);
+            let cb_back_owned = has_back_owned
+                && ((reg_index::CONST_BUFFER..reg_index::CONST_BUFFER + 4)
+                    .any(|r| self.channel.front.is_back_owned(r))
+                    || (start_method..end_method).any(|r| self.channel.front.is_back_owned(r)));
+            if !cb_back_owned {
+                let tracked =
+                    matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                let regs_arr = maxwell_3d.regs.reg_array_mut();
+                regs_arr[start_method..end_method].copy_from_slice(args);
+                if tracked {
+                    maxwell_3d.shadow_state.reg_array_mut()[start_method..end_method]
+                        .copy_from_slice(args);
+                }
+                let const_buffer = &mut maxwell_3d.regs.const_buffer;
+                let base_offset = const_buffer.offset;
+                let bytes = len as u32 * 4;
+                let addr = const_buffer.address() + u64::from(base_offset);
+                const_buffer.offset = base_offset.wrapping_add(bytes);
+                let front = &mut self.channel.front;
+                let draw_pending = front.draw_pending;
+                front.in_instance_loop = false;
+                let first_slot = (start_method - CONST_BUFFER_DATA) as u8;
+                let space_id = self.channel.space;
+                let page = addr & !0xfff;
+                let page_off = addr & 0xfff;
+                let cached = front.last_cb_page;
+                let space = self.shared.spaces.get(&space_id);
+                let serial = space.map_or(0, |s| self.shared.memory.changes(s));
+                let Some(split) = self.shared.split.as_deref_mut() else { return };
+                split.ring.cb_data_words(first_slot, base_offset, args, draw_pending);
+                if page_off + u64::from(bytes) <= 0x1000
+                    && cached.0 == space_id
+                    && cached.1 == serial
+                    && cached.2 == page
+                {
+                    let pos = split.ring.position();
+                    split.writes.note(cached.3 + page_off, u64::from(bytes), pos);
+                } else {
+                    let memory = MemoryManager { space, memory: &self.shared.memory };
+                    if page_off + u64::from(bytes) <= 0x1000
+                        && let Some(device) = memory.gpu_to_cpu_address(page)
+                    {
+                        front.last_cb_page = (space_id, serial, page, device);
+                        let pos = split.ring.position();
+                        split.writes.note(device + page_off, u64::from(bytes), pos);
+                    } else {
+                        split.note(memory, Wrote::At(addr, u64::from(bytes)));
+                    }
+                }
+                return;
             }
-            let const_buffer = &mut maxwell_3d.regs.const_buffer;
-            let base_offset = const_buffer.offset;
-            let bytes = len as u32 * 4;
-            let addr = const_buffer.address() + u64::from(base_offset);
-            const_buffer.offset = base_offset.wrapping_add(bytes);
-            let draw_pending = self.channel.front.draw_pending;
-            self.channel.front.in_instance_loop = false;
-            let first_slot = (start_method - CONST_BUFFER_DATA) as u8;
-            halves!(self, split, memory);
-            split.ring.cb_data_words(first_slot, base_offset, args, draw_pending);
-            split.note(memory, Wrote::At(addr, u64::from(bytes)));
-            return;
         }
         let last = len - 1;
-        if !has_back_owned
-            && matches!(
-                control,
-                ShadowRamControl::Track
-                    | ShadowRamControl::TrackWithFilter
-                    | ShadowRamControl::Passthrough
-            )
-        {
+        if matches!(
+            control,
+            ShadowRamControl::Track
+                | ShadowRamControl::TrackWithFilter
+                | ShadowRamControl::Passthrough
+        ) {
             let tracked = control != ShadowRamControl::Passthrough;
             for (i, &arg) in args.iter().enumerate() {
                 let m = start_method + i;
@@ -913,7 +1013,9 @@ impl Context<'_> {
                     break;
                 }
                 let flags = self.shared.front_threed_flags[m];
-                if (flags & FLAG_EXECUTABLE) == 0 && (flags & FLAG_KNOWN) != 0 {
+                if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN
+                    && (!has_back_owned || !self.channel.front.is_back_owned(m))
+                {
                     let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                     let reg_slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[m];
                     if tracked {
@@ -1046,7 +1148,11 @@ impl Context<'_> {
                     let is_short = is_reduction || argument >> 28 & 1 != 0;
                     let size = if is_short { 4 } else { 16 };
                     let payload = (!is_reduction).then_some(registers[0x6c2]);
-                    let landing = if is_short { Landing::Fenced } else { Landing::Back };
+                    // Lichii `kepler_compute.cpp:2992`: reductions run in `SignalFence`
+                    // (`FenceLanding() == Landing::Back` at Normal accuracy); only non-reduction
+                    // 1-word reports are fence-flagged (`Landing::Fenced`).
+                    let landing =
+                        if is_reduction || !is_short { Landing::Back } else { Landing::Fenced };
                     Some(Wrote::Semaphore {
                         at: address,
                         size,
