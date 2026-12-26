@@ -38,12 +38,13 @@ pub struct Core {
     check: bool,
 }
 
-/// MXCSR for generated code. The modes 1 and 2 of rounding are the other way around in FPCR. When small numbers are to be
-/// zero, the host does that for results, and one as an operand is an exception, for the interpreter.
+/// MXCSR for generated code. The modes 1 and 2 of rounding are the other way around in FPCR.
+/// When flush-to-zero is set, FTZ (bit 15) and DAZ (bit 6) flush subnormal inputs and outputs
+/// directly in hardware without trapping on denormal operands.
 fn control(fpcr: u32) -> u64 {
     let rounding = [0, 2, 1, 3][(fpcr >> 22 & 3) as usize] << 13;
-    let small = if fpcr >> 24 & 1 == 1 { 0x8100 } else { 0 };
-    (MXCSR | rounding) ^ small
+    let small = if fpcr >> 24 & 1 == 1 { 0x8040 } else { 0 };
+    MXCSR | rounding | small
 }
 
 /// All operations, by their numbers.

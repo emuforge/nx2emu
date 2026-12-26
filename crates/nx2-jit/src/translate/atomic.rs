@@ -13,8 +13,8 @@ use super::{
     bits,
 };
 
-/// The carry is set.
-const BELOW: u8 = 0x2;
+/// Above (unsigned >).
+const ABOVE: u8 = 0x7;
 const LOCK: u8 = 0xf0;
 
 /// An access that the interpreter's function does after all: the jumps that lead here, where it goes on, and what is held.
@@ -47,8 +47,8 @@ impl Block {
             Op::Cas | Op::Ldxr => true,
             // Others are left open by Arm.
             Op::Stxr => s != t && (s != n || n == 31),
-            // ADD, CLR, EOR, SET and SWP
-            Op::AtomicOp => matches!(bits(word, 12, 4), 0..=3 | 8),
+            // ADD, CLR, EOR, SET, SMAX, SMIN, UMAX, UMIN and SWP
+            Op::AtomicOp => matches!(bits(word, 12, 4), 0..=8),
             _ => false,
         };
         if !here {
@@ -72,13 +72,13 @@ impl Block {
         let (t_reg, s_reg) = (hold(t), if op == Op::Ldxr { None } else { hold(s) });
         let before = self.held;
         let mut from = Vec::new();
-        // ARMv8.4-A FEAT_LSE2: unaligned LSE atomics do not fault; route them through the slow path
-        // so cross-granule and cross-page accesses lock every touched granule cleanly.
+        // ARMv8.4-A FEAT_LSE2: intra-granule unaligned LSE atomics stay in one 16-byte granule and
+        // one 4 KiB page; only cross-granule accesses need the slow path.
         if matches!(op, Op::Cas | Op::AtomicOp) && scale != 0 {
-            self.opcode(0, false, 0xf6, 0, 0, base, base >= 4); // TEST r8, (1 << scale) - 1
-            self.byte(0xc0 | base & 7);
-            self.byte((1 << scale) - 1);
-            self.leave_when(NOT_EQUAL, &mut from);
+            self.mov(false, RAX, base);
+            self.ri(false, 4, RAX, 15);
+            self.ri(false, 7, RAX, 16 - (1 << scale));
+            self.leave_when(ABOVE, &mut from);
         }
         let memory = Self::guest(base, 0);
         let (result, value) = match op {
@@ -161,13 +161,23 @@ impl Block {
         self.rm(0, true, 0x03, RCX, Self::table(WORD_VERSIONS), false);
     }
 
-    /// Lets nobody else exchange anything there.
+    /// Lets nobody else exchange anything there, with a brief spin before falling back to the slow path.
     fn take_version(&mut self, base: Reg, from: &mut Vec<i64>) {
         self.version(base);
+        self.number(RDX, 8);
+        let retry = self.code.len();
         self.byte(LOCK);
         self.rm(0, true, 0x0fba, 5, VERSION, false); // BTS
         self.byte(0);
-        self.leave_when(BELOW, from);
+        self.code.extend([0x73, 0]); // JNC got
+        let got_jump = self.code.len();
+        self.code.extend([0xf3, 0x90]); // PAUSE
+        self.ri(false, 5, RDX, 1); // SUB EDX, 1
+        let back = retry as i64 - (self.code.len() as i64 + 2);
+        self.code.extend([0x75, back as u8]); // JNZ retry
+        self.code.extend([0xe9, 0, 0, 0, 0]); // JMP slow
+        from.push(self.here());
+        self.code[got_jump - 1] = (self.code.len() - got_jump) as u8;
     }
 
     fn leave_when(&mut self, condition: u8, from: &mut Vec<i64>) {
@@ -218,7 +228,7 @@ impl Block {
                 self.low(RAX, s, scale);
                 self.exchanges(scale, if kind == 0 { 0x0fc0 } else { 0x86 }, RAX, memory);
             }
-            (_, false) => {
+            (1..=3, false) => {
                 self.low(RAX, s, scale);
                 if kind == 1 {
                     self.rr(true, 0xf7, 2, RAX); // NOT
@@ -231,11 +241,29 @@ impl Block {
                 self.load(RAX, scale, memory);
                 let again = self.code.len();
                 self.low(RDX, s, scale);
-                if kind == 1 {
-                    self.vex(true, 0, 2, RDX, RAX, RDX); // ANDN
-                    self.code.extend([0xf2, 0xc0 | RDX << 3 | RAX]);
-                } else {
-                    self.rr(true, if kind == 2 { 0x33 } else { 0x0b }, RDX, RAX);
+                match kind {
+                    1 => {
+                        self.vex(true, 0, 2, RDX, RAX, RDX); // ANDN
+                        self.code.extend([0xf2, 0xc0 | RDX << 3 | RAX]);
+                    }
+                    2 => self.rr(true, 0x33, RDX, RAX),
+                    3 => self.rr(true, 0x0b, RDX, RAX),
+                    _ => {
+                        // SMAX (4), SMIN (5), UMAX (6), UMIN (7): compare operand (RDX) vs old (RAX).
+                        match scale {
+                            0 => {
+                                self.opcode(0, false, 0x38, RAX, 0, RDX, false);
+                                self.byte(0xc0 | RAX << 3 | RDX);
+                            }
+                            1 => {
+                                self.opcode(0x66, false, 0x39, RAX, 0, RDX, false);
+                                self.byte(0xc0 | RAX << 3 | RDX);
+                            }
+                            _ => self.rr(scale == 3, 0x39, RAX, RDX),
+                        }
+                        let cmov = [0x0f4c, 0x0f4f, 0x0f42, 0x0f47][(kind - 4) as usize];
+                        self.rr(true, cmov, RDX, RAX);
+                    }
                 }
                 self.exchanges(scale, 0x0fb0, RDX, memory);
                 let distance = again as i64 - (self.code.len() as i64 + 2);

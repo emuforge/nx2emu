@@ -189,6 +189,8 @@ pub struct Cache {
     atomic: usize,
     miss: usize,
     look_up: usize,
+    rsqrte_lut: usize,
+    recpe_lut: usize,
     state: Mutex<State>,
     /// How many blocks were made.
     blocks: Arc<AtomicU64>,
@@ -232,6 +234,8 @@ impl Cache {
             atomic: start + shared.atomic,
             miss: start + shared.miss,
             look_up: start + shared.look_up,
+            rsqrte_lut: start + shared.rsqrte_lut,
+            recpe_lut: start + shared.recpe_lut,
             state: Mutex::default(),
             blocks,
             often,
@@ -424,6 +428,8 @@ impl Cache {
             look_up: self.look_up as i64 - start,
             outside: self.outside as i64 - start,
             atomic: self.atomic as i64 - start,
+            rsqrte_lut: self.rsqrte_lut as i64 - start,
+            recpe_lut: self.recpe_lut as i64 - start,
             tally: tally.as_ref().map(|tally| tally.at as i64 - start),
         };
         let made = translate::translate(&trace, first as u32, around);

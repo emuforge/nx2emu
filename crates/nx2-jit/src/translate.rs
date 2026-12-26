@@ -13,7 +13,7 @@ pub use vector::operands;
 use std::mem::offset_of;
 use std::ops::{Deref, DerefMut};
 
-use nx2_cpu::{Op, ThreadContext, decode};
+use nx2_cpu::{Exclusive, Op, ThreadContext, decode};
 
 use crate::Counts;
 use crate::assembler::{Address, Assembler, RAX, RCX, RDX, Reg};
@@ -41,36 +41,42 @@ pub const WORD_VERSIONS: usize = 6;
 /// What the interpreter's arithmetic is done with: a function, which is an [`Outside`], and its counts.
 pub const WORD_ARITHMETIC: usize = 7;
 pub const WORD_COUNTS: usize = 8;
-/// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign, the largest number that
-/// is not infinite, and the smallest that is normal. Then the last two again for one number: the first infinite one and the
-/// smallest, both without their sign and with a zero behind.
+/// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign,
+/// infinity (above which are NaNs), and the smallest normal number. Then for one 64-bit number:
+/// infinity and the smallest normal number, both shifted left by one bit. Finally 1.0 in 32 and 64 bits
+/// for flushing denormal winners of FMAX/FMIN under DAZ/FTZ.
 pub const WORD_NUMBERS: usize = 9;
-pub const NUMBERS: [u64; 14] = {
-    let (all, most, least) = (0x7fff_ffff, 0x7f7f_ffff, 0x0080_0000);
-    let (all_64, most_64, least_64) = (u64::MAX >> 1, 0x7fef_ffff_ffff_ffff, 1 << 52);
+pub const NUMBERS: [u64; 18] = {
+    let (all, inf, least, one) = (0x7fff_ffff, 0x7f80_0000, 0x0080_0000, 0x3f80_0000);
+    let (all_64, inf_64, least_64, one_64) =
+        (u64::MAX >> 1, 0x7ff0_0000_0000_0000, 1 << 52, 0x3ff0_0000_0000_0000);
     [
         all | all << 32,
         all | all << 32,
-        most | most << 32,
-        most | most << 32,
+        inf | inf << 32,
+        inf | inf << 32,
         least | least << 32,
         least | least << 32,
         all_64,
         all_64,
-        most_64,
-        most_64,
+        inf_64,
+        inf_64,
         least_64,
         least_64,
         0x7ff << 53,
         1 << 53,
+        one | one << 32,
+        one | one << 32,
+        one_64,
+        one_64,
     ]
 };
 /// The guest's flags while generated code runs, as LAHF and SETO give them: N, Z, C and V are bits 15, 14, 8 and 0, and the
 /// others are anything. The context gets them when it leaves, and for the interpreter's arithmetic.
-pub const WORD_FLAGS: usize = 23;
+pub const WORD_FLAGS: usize = 27;
 const FLAG_BITS: u32 = 0xc101;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = 24;
+pub const WORD_ENTRIES: usize = 28;
 pub const ENTRIES: usize = 0x1_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -141,6 +147,8 @@ pub struct Around {
     pub look_up: i64,
     pub outside: i64,
     pub atomic: i64,
+    pub rsqrte_lut: i64,
+    pub recpe_lut: i64,
     /// Where it counts, when it does: 32 bits for its runs, which go down, and then for each conditional jump how often the
     /// block was left there.
     pub tally: Option<i64>,
@@ -250,6 +258,7 @@ fn accesses_memory(op: Op) -> bool {
             | Op::LdStReg
             | Op::LdStUnscaled
             | Op::LdStUnsigned
+            | Op::LdrLit
             | Op::Ldar
             | Op::Pair
             | Op::Stlr
@@ -257,6 +266,7 @@ fn accesses_memory(op: Op) -> bool {
             | Op::LdStSimdReg
             | Op::LdStSimdUnscaled
             | Op::LdStSimdUnsigned
+            | Op::LdrLitSimd
             | Op::PairSimd
             | Op::Structures
             | Op::StructureElement
@@ -272,10 +282,10 @@ pub fn supported(word: u32) -> Option<Op> {
 /// As [`supported`], for the word's operation.
 pub fn can(op: Op, word: u32) -> bool {
     use Op::{
-        AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Barrier, Bitfield, BranchReg, Brk, Cbz,
-        Clz, CondCmp, CondSel, Crc32, Div, Extr, Hint, LdStIndexed, LdStReg, LdStUnscaled,
-        LdStUnsigned, Ldar, LogicImm, LogicShift, Madd, MaddLong, MovWide, Mrs, MulHigh, Pair,
-        Prfm, Rbit, Rev, ShiftReg, Stlr, Svc, Tbz,
+        AdcSbc, AddSubExt, AddSubImm, AddSubShift, Adr, B, BCond, Barrier, Bitfield, BranchReg,
+        Brk, Cbz, Clrex, Clz, CondCmp, CondSel, Crc32, Div, Extr, Hint, LdStIndexed, LdStReg,
+        LdStUnscaled, LdStUnsigned, Ldar, LdrLit, LdrLitSimd, LogicImm, LogicShift, Madd, MaddLong,
+        MovWide, Mrs, MulHigh, Pair, Prfm, Rbit, Rev, ShiftReg, Stlr, Svc, Tbz,
     };
     let (d, n, second) = (word & 31, word >> 5 & 31, word >> 10 & 31);
     match op {
@@ -285,10 +295,10 @@ pub fn can(op: Op, word: u32) -> bool {
             !(load && d == second || write_back && n != 31 && (n == d || n == second))
         }
         Mrs => system_register(word).is_some(),
-        AddSubExt | AddSubImm | AddSubShift | Adr | B | BCond | Bitfield | BranchReg | Brk
-        | Cbz | Clz | CondCmp | CondSel | Div | Extr | Hint | Ldar | LdStReg | LdStUnscaled
-        | LdStUnsigned | LogicImm | LogicShift | Madd | MaddLong | MovWide | MulHigh | Prfm
-        | Rbit | ShiftReg | Stlr | Svc | Tbz => true,
+        AdcSbc | AddSubExt | AddSubImm | AddSubShift | Adr | B | BCond | Bitfield | BranchReg
+        | Brk | Cbz | Clrex | Clz | CondCmp | CondSel | Div | Extr | Hint | Ldar | LdrLit
+        | LdrLitSimd | LdStReg | LdStUnscaled | LdStUnsigned | LogicImm | LogicShift | Madd
+        | MaddLong | MovWide | MulHigh | Prfm | Rbit | ShiftReg | Stlr | Svc | Tbz => true,
         // DMB and DSB, and not ISB. REV16 of X registers is missing.
         Barrier => matches!(bits(word, 5, 3), 4 | 5),
         Rev => bits(word, 10, 2) != 1 || !bit(word, 31),
@@ -313,6 +323,7 @@ pub fn host_can() -> bool {
         && is_x86_feature_detected!("lzcnt")
         && is_x86_feature_detected!("avx2")
         && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c")
         && is_x86_feature_detected!("sse4.2")
         && is_x86_feature_detected!("pclmulqdq")
 }
@@ -445,8 +456,8 @@ struct Side {
 struct Cold {
     /// See [`Block::found_small`].
     small: Option<i64>,
-    /// Where the check of its result ends, when that can be right although it is infinite.
-    infinite: Option<i64>,
+    /// Where the check of its result ends, when NaN results can be fixed without calling the interpreter.
+    fast_nan: Option<i64>,
     from: Vec<i64>,
     back: i64,
     before: Registers,
@@ -507,6 +518,9 @@ pub struct Shared {
     pub miss: usize,
     /// Goes to the block at the address in RDX.
     pub look_up: usize,
+    /// 256-entry pre-shifted (`<< 15`) lookup tables for FRSQRTE and FRECPE.
+    pub rsqrte_lut: usize,
+    pub recpe_lut: usize,
 }
 
 /// It starts with an `extern "C" fn(context, view, table, code) -> exit`, which calls a block. The addresses of the context and
@@ -606,7 +620,23 @@ pub fn shared() -> Shared {
     code.extend([0x49, 0x3b, 0x54, 0x07, entry, 0x0f, 0x85]);
     code.extend((miss as i32 - (code.len() as i32 + 4)).to_le_bytes());
     code.extend([0x41, 0xff, 0x64, 0x07, entry + 8]);
-    Shared { code, back, outside, atomic, miss, look_up }
+    while !code.len().is_multiple_of(16) {
+        code.push(0);
+    }
+    let rsqrte_lut = code.len();
+    for idx in 0..256_u32 {
+        let exp_odd = idx >> 7;
+        let frac7 = idx & 0x7f;
+        let scaled = if exp_odd == 0 { 0x100 | (frac7 << 1) } else { 0x80 | frac7 };
+        let val = (nx2_cpu::reciprocal_root(scaled) & 0xff) << 15;
+        code.extend(val.to_le_bytes());
+    }
+    let recpe_lut = code.len();
+    for idx in 0..256_u32 {
+        let val = (nx2_cpu::reciprocal(0x100 | idx) & 0xff) << 15;
+        code.extend(val.to_le_bytes());
+    }
+    Shared { code, back, outside, atomic, miss, look_up, rsqrte_lut, recpe_lut }
 }
 
 /// ADD RDI, -[`AHEAD`]: the start of the context, for a function.
@@ -1188,6 +1218,69 @@ impl Block {
         let next = pc.wrapping_add(4);
         match op {
             Op::Hint | Op::Prfm => {}
+            Op::Clrex => {
+                self.rm(
+                    0,
+                    false,
+                    0xc6,
+                    0,
+                    Self::context(
+                        offset_of!(ThreadContext, exclusive) + offset_of!(Exclusive, size),
+                    ),
+                    false,
+                );
+                self.byte(0);
+            }
+            Op::AdcSbc => {
+                let (subtract, flags) = (bit(word, 30), bit(word, 29));
+                if !flags && self.wanted.1 {
+                    self.save_flags();
+                }
+                let a = self.x(n, RDX);
+                let b = self.x(m, RCX);
+                self.mov(true, RDX, a);
+                match self.flags {
+                    Flags::Host { inverted } => {
+                        if inverted != subtract {
+                            self.byte(0xf5); // CMC
+                        }
+                    }
+                    Flags::Memory => {
+                        self.rm(0, false, 0x8b, RAX, Self::table(WORD_FLAGS), false);
+                        self.byte(0x9e); // SAHF (loads CF = guest C)
+                        if subtract {
+                            self.byte(0xf5); // CMC (CF = !C for SBB)
+                        }
+                    }
+                }
+                self.rr(wide, if subtract { 0x1b } else { 0x13 }, RDX, b); // SBB / ADC
+                if flags {
+                    self.set_flags(subtract);
+                } else {
+                    self.flags = Flags::Memory;
+                }
+                let to = self.result(d);
+                self.mov(wide, to, RDX);
+            }
+            Op::LdrLit => {
+                let target = pc.wrapping_add_signed(sign_extend(bits(word, 5, 19), 19) << 2);
+                self.number(RDX, target);
+                self.check(RDX);
+                self.place();
+                let to = self.result(d);
+                let (wide_load, opcode) = match bits(word, 30, 2) {
+                    0 => (false, 0x8b),
+                    1 => (true, 0x8b),
+                    _ => (true, 0x63),
+                };
+                self.rm(0, wide_load, opcode, to, Self::guest(RDX, 0), false);
+            }
+            Op::LdrLitSimd => {
+                let target = pc.wrapping_add_signed(sign_extend(bits(word, 5, 19), 19) << 2);
+                self.number(RDX, target);
+                self.check(RDX);
+                self.transfer_vector(d, 4 << bits(word, 30, 2), true, Self::guest(RDX, 0));
+            }
             // It only has to be there.
             Op::DcClean => {
                 let address = self.x(d, RDX);

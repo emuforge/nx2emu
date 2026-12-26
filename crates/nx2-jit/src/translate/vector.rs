@@ -43,6 +43,7 @@ const NOT_BELOW: u8 = 3;
 const EQUAL: u8 = 4;
 pub(super) const NOT_EQUAL: u8 = 5;
 const ABOVE_OR_EQUAL: u8 = 3;
+const ABOVE: u8 = 7;
 const NEGATIVE: u8 = 8;
 const PARITY: u8 = 10;
 
@@ -65,20 +66,25 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Umov
         | Op::DupScalar => true,
         Op::PairSimd => !(bit(word, 22) && bits(word, 0, 5) == bits(word, 10, 5)),
-        FmovReg | FabsScalar | FnegScalar | FaddScalar | FsubScalar | FmulScalar | FnmulScalar
-        | FdivScalar | FsqrtScalar | FmaddScalar | Fcmp | Fcsel | FmovImm => !half,
-        FmovGen => bits(word, 22, 2) != 3,
-        Fcvt => !half && bits(word, 15, 2) < 2,
+        FmovReg | FabsScalar | FnegScalar | FaddScalar | FsubScalar | FmulScalar | FdivScalar
+        | Fcmp | Fcsel | FmovImm | FmovGen => true,
+        FnmulScalar | FsqrtScalar | FmaddScalar => !half,
+        // Single<->Double and Half<->Single (not Half<->Double).
+        Fcvt => {
+            let to = bits(word, 15, 2);
+            (!half && to < 2) || (half && to == 0) || (bits(word, 22, 2) == 0 && to == 3)
+        }
         CvtfInt => !half,
         // Not away from zero for the half, which the host does not have.
         FcvtInt => !half && bits(word, 16, 3) < 2,
         FrintScalar => !half,
-        // Of one number, or of signed ones.
-        Op::Cvtf => !bit(word, 20) && (bit(word, 28) || !bit(word, 29)),
-        Op::Fadd | Op::Fsub | Op::Fmul | Op::Fmla | Op::Fmls => bit(word, 21),
+        // Scalar and 32-bit signed/unsigned vector, plus 64-bit signed vector.
+        Op::Cvtf => !bit(word, 20) && (bit(word, 28) || !bit(word, 29) || !bit(word, 22)),
+        Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv => true,
+        Op::Fmla | Op::Fmls => bit(word, 21),
         Op::FmulElement | Op::FmlaFmlsElement => bit(word, 23),
         FmaxScalar | FminScalar | FmaxnmScalar | FminnmScalar | Op::Fccmp => !half,
-        Op::Fmax | Op::Fmin | Op::Fmaxnm | Op::Fminnm | Op::Fdiv => bit(word, 21),
+        Op::Fmax | Op::Fmin | Op::Fmaxnm | Op::Fminnm => bit(word, 21),
         Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt => bit(word, 21),
         Op::Fabs
         | Op::Fneg
@@ -87,14 +93,24 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::FcmgeZero
         | Op::FcmeqZero
         | Op::FcmleZero
-        | Op::FcmltZero => !bit(word, 20),
+        | Op::FcmltZero
+        | Op::Frintn
+        | Op::Frintp
+        | Op::Frintm
+        | Op::Frintz
+        | Op::Frintx
+        | Op::Frinti => !bit(word, 20),
         // To numbers with 32 bits.
-        Op::Fcvtzs => !bit(word, 20) && !bit(word, 22),
+        Op::Fcvtzs | Op::Fcvtns | Op::Fcvtps | Op::Fcvtms => !bit(word, 20) && !bit(word, 22),
+        Op::Fcvtl => true,
+        Op::Fcvtn => bit(word, 22),
         Op::FaddpScalar | Op::FmaxpScalar | Op::FmaxnmpScalar => bit(word, 29),
         Op::FmaxAcross | Op::FmaxnmAcross => bit(word, 29),
         Op::FaddPair | Op::FmaxPair | Op::FminPair | Op::FmaxnmPair | Op::FminnmPair | Op::Fabd => {
             bit(word, 21)
         }
+        Op::Frsqrte | Op::Frecpe => !bit(word, 20),
+        Op::Frsqrts | Op::Frecps => bit(word, 21),
         _ => integer::can(op, word),
     }
 }
@@ -301,7 +317,13 @@ impl Block {
     }
 
     /// An access of 1 to 16 bytes at a checked address.
-    fn transfer_vector(&mut self, register: u32, size: u32, load: bool, address: Address) {
+    pub(super) fn transfer_vector(
+        &mut self,
+        register: u32,
+        size: u32,
+        load: bool,
+        address: Address,
+    ) {
         let reg = self.hold_vector(register, !load);
         self.place();
         match (size, load) {
@@ -327,32 +349,10 @@ impl Block {
 
     /// Before arithmetic: the host's flags are free. What follows can have the interpreter do it with [`Block::give_up`], for
     /// as long as nothing of the guest has changed.
-    fn arithmetic(&mut self, op: Op, word: u32) {
+    fn arithmetic(&mut self, _op: Op, _word: u32) {
         self.clobber();
         self.in_arithmetic = true;
         self.can_be_given_up();
-        if self.small
-            && let Some(operands) = operands(op, word)
-        {
-            // All are held before the first check.
-            let held: Vec<Reg> = operands.iter().map(|&n| self.hold_vector(n, true)).collect();
-            self.zeros(1);
-            held.into_iter().for_each(|from| self.find_small(from, bit(word, 22)));
-            self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xc9]); // PTEST
-            self.give_up(NOT_EQUAL);
-            self.found_small = self.given_up.pop();
-        }
-    }
-
-    /// Adds to XMM1 what is small in a register, or the smallest normal number. XMM2 gets the numbers without their signs, and
-    /// XMM3 changes.
-    fn find_small(&mut self, from: Reg, double: bool) {
-        let first = WORD_NUMBERS + if double { 6 } else { 0 };
-        let (map, greater) = if double { (2, 0x37) } else { (1, 0x66) };
-        self.with_table(1, 0xdb, 2, from, first); // VPAND
-        self.with_table(map, greater, 3, 2, first + 4);
-        self.sse(0x66, false, 0x0fdf, 3, 2); // PANDN: what is not zero, and not above the smallest normal number
-        self.sse(0x66, false, 0x0feb, 1, 3);
     }
 
     /// Notes what is held now, for when the instruction is given up, or the host stops at a small number.
@@ -370,22 +370,15 @@ impl Block {
         self.sse(0x66, false, 0x0f6c, to, to); // PUNPCKLQDQ
     }
 
-    /// Stops at a small number in XMM0 when FPCR wants it to be zero. Most arithmetic does that by itself. Changes XMM1.
-    fn stop_at_small(&mut self, vector: bool, f: Format) {
-        self.sse(0, false, 0x0f57, 1, 1);
-        self.sse(if vector { f.vector() } else { f.scalar() }, false, 0x0f58, 1, 0); // ADDPS or ADDSS
-    }
-
     /// The interpreter does this instruction when the host's condition holds.
     fn give_up(&mut self, condition: u8) {
         self.code.extend([0x0f, 0x80 | condition, 0, 0, 0, 0]);
         self.given_up.push(self.here());
     }
 
-    /// Goes to the interpreter when the number in XMM0 is NaN, infinite or the smallest normal one. The host says nothing of a
-    /// small operand next to an infinite one, whose product is NaN when FPCR wants the small one to be zero. Changes RAX and
-    /// RCX.
-    fn check_number(&mut self, f: Format) {
+    /// Goes to the interpreter when the number in XMM0 is NaN or the smallest normal one.
+    /// When `reject_inf` is set, infinities also go to the interpreter. Changes RAX and RCX.
+    fn check_number_inner(&mut self, f: Format, reject_inf: bool) {
         let double = f == Double;
         self.sse(0x66, double, 0x0f7e, 0, RAX);
         self.rr(double, 0x03, RAX, RAX); // The sign goes.
@@ -398,8 +391,12 @@ impl Block {
             self.give_up(EQUAL);
             self.ri(false, 7, RAX, 0xff00_0000_u32 as i32);
         }
-        self.give_up(ABOVE_OR_EQUAL);
+        self.give_up(if reject_inf { ABOVE_OR_EQUAL } else { ABOVE });
         self.checked_result = self.here();
+    }
+
+    fn check_number(&mut self, f: Format) {
+        self.check_number_inner(f, false);
     }
 
     /// The same for each number in XMM0. Changes XMM2 and XMM3.
@@ -407,7 +404,7 @@ impl Block {
         let double = f == Double;
         let first = WORD_NUMBERS + if double { 6 } else { 0 };
         self.with_table(1, 0xdb, 2, 0, first); // VPAND
-        // VPCMPGTQ or VPCMPGTD, and VPCMPEQQ or VPCMPEQD
+        // VPCMPGTQ or VPCMPGTD (against +Inf, so only NaN matches), and VPCMPEQQ or VPCMPEQD
         let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
         self.with_table(map, greater, 3, 2, first + 2);
         self.with_table(map, equal, 2, 2, first + 4);
@@ -415,40 +412,6 @@ impl Block {
         self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST
         self.give_up(NOT_EQUAL);
         self.checked_result = self.here();
-    }
-
-    /// The result in XMM0 did not pass its check. When no operand is infinite or NaN, an infinite one is right, and so are the
-    /// host's flags: the arithmetic has overflowed, or divided by zero. Then it goes on at `back`. A small number divided by
-    /// zero is NaN when FPCR wants the small one to be zero, and the host only tells of the division. Changes XMM1 to XMM3.
-    fn allow_infinite(&mut self, op: Op, word: u32, back: i64) {
-        let double = bit(word, 22);
-        let first = WORD_NUMBERS + if double { 6 } else { 0 };
-        let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
-        // Whether the result is NaN, or the smallest normal number.
-        self.sse(0, false, 0x0f28, 1, 0);
-        self.sse(if double { 0x66 } else { 0 }, false, 0x0fc2, 1, 1); // CMPPS for unordered ones
-        self.byte(3);
-        self.with_table(1, 0xdb, 2, 0, first); // VPAND
-        self.with_table(map, equal, 2, 2, first + 4);
-        self.sse(0x66, false, 0x0feb, 1, 2); // POR
-        for guest in operands(op, word).expect("it is in the list") {
-            let held = VECTORS
-                .into_iter()
-                .find(|&r| self.held.vectors[r as usize].is_some_and(|held| held.guest == guest));
-            let from = held.unwrap_or_else(|| {
-                self.load_vector(2, 16, Self::v(guest));
-                2
-            });
-            self.with_table(1, 0xdb, 2, from, first);
-            self.with_table(map, greater, 3, 2, first + 2);
-            self.sse(0x66, false, 0x0feb, 1, 3);
-            if matches!(op, Op::Fdiv | Op::FdivScalar) {
-                self.find_small(from, double);
-            }
-        }
-        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xc9]); // PTEST
-        self.code.extend([0x75, 5, 0xe9]); // JNE, and JMP
-        self.distance(back);
     }
 
     /// An AVX instruction for 128 bits, with two words of the core's table.
@@ -510,26 +473,29 @@ impl Block {
         if small.is_some() || !self.given_up.is_empty() {
             let from = std::mem::take(&mut self.given_up);
             let back = self.here();
-            let infinite = matches!(
-                op,
-                Op::FaddScalar
-                    | Op::FsubScalar
-                    | Op::FmulScalar
-                    | Op::FnmulScalar
-                    | Op::FdivScalar
-                    | Op::FmaddScalar
-                    | Op::Fadd
-                    | Op::Fsub
-                    | Op::Fmul
-                    | Op::FmulElement
-                    | Op::Fdiv
-                    | Op::Fmla
-                    | Op::Fmls
-                    | Op::FmlaFmlsElement
-            );
-            let infinite = infinite.then_some(self.checked_result);
+            let half = match op {
+                Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fabd => !bit(word, 21),
+                Op::Fsqrt => bit(word, 20),
+                _ => bits(word, 22, 2) == 3,
+            };
+            let fast_nan = (!half
+                && matches!(
+                    op,
+                    Op::FaddScalar
+                        | Op::FsubScalar
+                        | Op::FmulScalar
+                        | Op::FnmulScalar
+                        | Op::FsqrtScalar
+                        | Op::Fadd
+                        | Op::Fsub
+                        | Op::Fmul
+                        | Op::Fdiv
+                        | Op::Fsqrt
+                        | Op::Fabd
+                ))
+            .then_some(self.checked_result);
             let (before, after) = (self.before, self.held);
-            self.cold.push(Cold { small, infinite, from, back, before, after, op, word });
+            self.cold.push(Cold { small, fast_nan, from, back, before, after, op, word });
         }
     }
 
@@ -566,8 +532,8 @@ impl Block {
             let operands = [0, 5, 10, 16].map(|field| bits(word, field, 5));
             let (before, after) = (cold.before, cold.after);
             self.held = before;
-            if let Some(back) = cold.infinite {
-                self.allow_infinite(cold.op, word, back);
+            if let Some(back) = cold.fast_nan {
+                self.allow_nan(cold.op, word, back);
             }
             cold.small.into_iter().for_each(|from| self.arrive(from));
             // The operands, and what is held no more behind the instruction.
@@ -606,11 +572,26 @@ impl Block {
             | Op::LdStSimdUnsigned
             | Op::PairSimd => self.vector_memory(op, word),
             Op::FmovReg => {
-                self.number_of(0, n, f);
-                self.set_number(d, 0, f.size());
+                if bits(word, 22, 2) == 3 {
+                    self.take_lane(RAX, n, 0, 1);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                } else {
+                    self.number_of(0, n, f);
+                    self.set_number(d, 0, f.size());
+                }
             }
             Op::FabsScalar | Op::FnegScalar => {
                 self.clobber();
+                if bits(word, 22, 2) == 3 {
+                    self.take_lane(RAX, n, 0, 1);
+                    self.opcode(0, false, 0x0fba, 0, 0, RAX, false);
+                    self.byte(if op == Op::FabsScalar { 0xf0 } else { 0xf8 } | RAX);
+                    self.byte(15);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 let double = f == Double;
                 self.take_lane(RAX, n, 0, if double { 3 } else { 2 });
                 // BTR or BTC of the sign.
@@ -621,12 +602,35 @@ impl Block {
                 self.set_number(d, 0, f.size());
             }
             Op::FmovImm => {
-                self.number(RAX, constant(f == Double, bits(word, 13, 8)));
-                self.sse(0x66, true, 0x0f6e, 0, RAX);
-                self.set_number(d, 0, f.size());
+                if bits(word, 22, 2) == 3 {
+                    let byte = bits(word, 13, 8);
+                    let (sign, exp) = (u64::from(byte >> 7), i64::from(byte >> 4 & 7));
+                    let exp = if exp & 4 != 0 { exp - 7 } else { exp + 1 };
+                    let val = sign << 15 | ((exp + 15) as u64) << 10 | u64::from(byte & 15) << 6;
+                    self.number(RAX, val);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                } else {
+                    self.number(RAX, constant(f == Double, bits(word, 13, 8)));
+                    self.sse(0x66, true, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, f.size());
+                }
             }
             Op::FmovGen => {
-                let (upper, wide) = (bits(word, 22, 2) == 2, bit(word, 31));
+                let kind = bits(word, 22, 2);
+                if kind == 3 {
+                    if !bit(word, 16) {
+                        let to = self.result(d);
+                        self.take_lane(to, n, 0, 1);
+                        return;
+                    }
+                    let from = self.x(n, RAX);
+                    self.rr(false, 0x0fb7, RAX, from); // MOVZX EAX, r16
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
+                let (upper, wide) = (kind == 2, bit(word, 31));
                 let (at, scale) = (if upper { 8 } else { 0 }, if wide { 3 } else { 2 });
                 if !bit(word, 16) {
                     let to = self.result(d);
@@ -661,6 +665,20 @@ impl Block {
                 self.hold_vector(n, true);
                 self.hold_vector(m, true);
                 let holds = self.condition(bits(word, 12, 4));
+                if bits(word, 22, 2) == 3 {
+                    self.take_lane(RAX, m, 0, 1);
+                    let start = self.code.len() + 2;
+                    if holds != CC_ALWAYS {
+                        self.code.extend([0x70 | holds ^ 1, 0]);
+                    }
+                    self.take_lane(RAX, n, 0, 1);
+                    if holds != CC_ALWAYS {
+                        self.code[start - 1] = (self.code.len() - start) as u8;
+                    }
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 self.number_of(0, m, f);
                 let start = self.code.len() + 2;
                 if holds != CC_ALWAYS {
@@ -674,7 +692,11 @@ impl Block {
             }
             Op::Fcmp => {
                 self.arithmetic(op, word);
-                self.compare(word, f);
+                if bits(word, 22, 2) == 3 {
+                    self.compare_half(word);
+                } else {
+                    self.compare(word, f);
+                }
                 self.flags = Flags::Memory;
             }
             Op::Fccmp => {
@@ -821,6 +843,11 @@ impl Block {
         self.arithmetic(op, word);
         match op {
             Op::FaddScalar | Op::FsubScalar | Op::FmulScalar | Op::FnmulScalar | Op::FdivScalar => {
+                if bits(word, 22, 2) == 3 {
+                    self.half_binary_scalar(op, n, m);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 let a = self.read(0, n, f.size(), true);
                 let b = self.read(1, m, f.size(), false);
                 let opcode = match op {
@@ -860,6 +887,15 @@ impl Block {
                 self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 1);
                 self.code.extend([0xeb, 4]);
                 self.sse(scalar, false, if max { 0x0f5f } else { 0x0f5d }, 0, 1);
+                // Flush denormal winners to signed zero when FPCR.FZ (DAZ|FTZ) is active.
+                self.rm(
+                    scalar,
+                    false,
+                    0x0f59,
+                    0,
+                    Self::table(WORD_NUMBERS + if wide { 16 } else { 14 }),
+                    false,
+                );
             }
             Op::FaddpScalar => {
                 let size = if wide { 8 } else { 4 };
@@ -868,14 +904,42 @@ impl Block {
                 self.sse(scalar, false, 0x0f58, 0, 1);
                 self.check_number(f);
             }
-            Op::Fcvtzs => {
+            Op::Fcvtzs | Op::Fcvtns | Op::Fcvtps | Op::Fcvtms => {
                 let size = match (bit(word, 28), bit(word, 30)) {
                     (true, _) => 4,
                     (_, true) => 16,
                     _ => 8,
                 };
                 self.get(0, n, 0, size);
-                if bit(word, 29) {
+                if op != Op::Fcvtzs {
+                    self.flush_denormals(0, false);
+                    let mode = match op {
+                        Op::Fcvtns => 8,
+                        Op::Fcvtps => 10,
+                        _ => 9,
+                    };
+                    self.sse(0, false, 0x0f28, 1, 0);
+                    self.code.extend([0x66, 0x0f, 0x3a, 0x08, 0xc8, mode]); // ROUNDPS xmm1, xmm0, mode
+                    if bit(word, 29) {
+                        self.four(2, 0x4eff_ffff);
+                        self.sse(0, false, 0x0f28, 3, 1);
+                        self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xda]); // PMAXUD xmm3, xmm2
+                        self.sse(0x66, false, 0x0f76, 2, 3); // PCMPEQD
+                        self.sse(0, false, 0x0f50, RAX, 2);
+                        self.ri(false, 7, RAX, 15);
+                        self.give_up(NOT_EQUAL);
+                    }
+                    // For INEXACT flag from original operand, and integer result from rounded operand.
+                    self.sse(0xf3, false, 0x0f5b, 2, 0); // CVTTPS2DQ xmm2, xmm0 (sets PE if fractional)
+                    self.sse(0xf3, false, 0x0f5b, 0, 1); // CVTTPS2DQ xmm0, xmm1
+                    if !bit(word, 29) {
+                        self.four(1, 0x8000_0000);
+                        self.sse(0x66, false, 0x0f76, 1, 0);
+                        self.sse(0, false, 0x0f50, RAX, 1);
+                        self.rr(false, 0x85, RAX, RAX);
+                        self.give_up(NOT_EQUAL);
+                    }
+                } else if bit(word, 29) {
                     // From 0 to the last number below 2^31. The host's flags would be wrong for others.
                     self.four(1, 0x4eff_ffff);
                     self.sse(0, false, 0x0f28, 2, 0);
@@ -884,10 +948,8 @@ impl Block {
                     self.sse(0, false, 0x0f50, RAX, 1);
                     self.ri(false, 7, RAX, 15);
                     self.give_up(NOT_EQUAL);
-                    self.stop_at_small(true, f);
                     self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
                 } else {
-                    self.stop_at_small(true, f);
                     self.sse(0xf3, false, 0x0f5b, 0, 0);
                     // What the host gives for all that does not fit.
                     self.four(1, 0x8000_0000);
@@ -896,6 +958,55 @@ impl Block {
                     self.rr(false, 0x85, RAX, RAX);
                     self.give_up(NOT_EQUAL);
                 }
+            }
+            Op::Frintn | Op::Frintp | Op::Frintm | Op::Frintz | Op::Frintx | Op::Frinti => {
+                let size = if bit(word, 30) { 16 } else { 8 };
+                let mode = match op {
+                    Op::Frintn => 8,
+                    Op::Frintp => 10,
+                    Op::Frintm => 9,
+                    Op::Frintz => 11,
+                    Op::Frintx => 4,
+                    _ => 12,
+                };
+                self.get(0, n, 0, size);
+                self.flush_denormals(0, wide);
+                self.code.extend([0x66, 0x0f, 0x3a, if wide { 0x09 } else { 0x08 }, 0xc0, mode]);
+                self.check_vector(f);
+                self.only(size, 0);
+            }
+            Op::Fcvtl => {
+                let upper = if bit(word, 30) { 8 } else { 0 };
+                if bit(word, 22) {
+                    self.get(0, n, upper, 8);
+                    self.sse(0, false, 0x0f5a, 0, 0); // CVTPS2PD
+                    self.check_vector(Double);
+                } else {
+                    self.hold_vector(n, true);
+                    self.give_up_on_fpcr(1 << 26); // AHP
+                    self.get(0, n, upper, 8);
+                    self.cvt_ph2ps(0, 0);
+                    self.check_vector(Single);
+                }
+                self.set_number(d, 0, 16);
+                return;
+            }
+            Op::Fcvtn => {
+                if bit(word, 30) {
+                    self.hold_vector(d, true);
+                }
+                self.get(0, n, 0, 16);
+                self.sse(0x66, false, 0x0f5a, 0, 0); // CVTPD2PS
+                self.check_vector(Single);
+                if bit(word, 30) {
+                    self.get(1, d, 0, 8);
+                    self.sse(0x66, false, 0x0f6c, 1, 0);
+                    self.set_number(d, 1, 16);
+                } else {
+                    self.only(8, 0);
+                    self.set_number(d, 0, 8);
+                }
+                return;
             }
             Op::FsqrtScalar => {
                 self.number_of(0, n, f);
@@ -916,6 +1027,13 @@ impl Block {
                 self.check_number(f);
             }
             Op::Fcvt => {
+                let from_half = bits(word, 22, 2) == 3;
+                let to_half = bits(word, 15, 2) == 3;
+                if from_half || to_half {
+                    self.convert_half(n, from_half);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 self.number_of(1, n, f);
                 self.sse(0, false, 0x0f57, 0, 0);
                 self.sse(scalar, false, 0x0f5a, 0, 1);
@@ -942,7 +1060,6 @@ impl Block {
             Op::FcvtInt => {
                 let long = bit(word, 31);
                 self.number_of(0, n, f);
-                self.stop_at_small(false, f);
                 self.sse(scalar, long, 0x0f2c, RAX, 0);
                 // What the host gives for all that does not fit.
                 self.number(RCX, if long { 1 << 63 } else { 1 << 31 });
@@ -954,14 +1071,23 @@ impl Block {
             }
             Op::FrintScalar => {
                 self.number_of(0, n, f);
+                // ROUNDSS/ROUNDSD ignore MXCSR.DAZ; multiply by 1.0 to flush denormals when FZ is set.
+                self.rm(
+                    scalar,
+                    false,
+                    0x0f59,
+                    0,
+                    Self::table(WORD_NUMBERS + if wide { 16 } else { 14 }),
+                    false,
+                );
                 // Even, up, down, zero, and twice the mode of FPCR. Only FRINTX says that it was not exact.
                 let mode = [8, 10, 9, 11, 0, 0, 4, 12][bits(word, 15, 3) as usize];
-                self.stop_at_small(false, f);
                 if bits(word, 15, 3) == 4 {
                     // Away from zero for the half: twice what is behind the point says whether it is one more. All of this is
                     // exact, but for the sign of zero, which is that of the operand.
-                    self.check_number(f);
+                    self.check_number_inner(f, true);
                     let sign = if wide { 1 << 63 } else { 0x8000_0000 };
+                    self.zeros(1);
                     self.round(f, 1, 0, 11);
                     self.sse(0, false, 0x0f28, 2, 0);
                     self.sse(scalar, false, 0x0f5c, 2, 1);
@@ -1001,7 +1127,21 @@ impl Block {
                 let one = bit(word, 28);
                 let size = if one { 4 } else { 8 << bits(word, 30, 1) };
                 self.get(0, n, 0, size);
-                self.sse(0, false, 0x0f5b, 0, 0); // CVTDQ2PS
+                if bit(word, 29) {
+                    // Unsigned 32-bit vector -> f32: split into lo 16 bits and hi 16 bits (exact), then ADDPS.
+                    self.sse(0, false, 0x0f28, 1, 0);
+                    self.code.extend([0x66, 0x0f, 0x72, 0xd1, 16]); // PSRLD xmm1, 16
+                    self.four(2, 0xffff);
+                    self.sse(0x66, false, 0x0fdb, 0, 2); // PAND xmm0, 0xffff
+                    self.sse(0, false, 0x0f5b, 0, 0); // CVTDQ2PS xmm0, xmm0
+                    self.sse(0, false, 0x0f5b, 1, 1); // CVTDQ2PS xmm1, xmm1
+                    self.four(2, 0x4780_0000); // 65536.0_f32
+                    self.sse(0, false, 0x0f59, 1, 2); // MULPS xmm1, 65536.0
+                    self.sse(0, false, 0x0f58, 0, 1); // ADDPS xmm0, xmm1
+                    self.only(size, 0);
+                } else {
+                    self.sse(0, false, 0x0f5b, 0, 0); // CVTDQ2PS
+                }
             }
             Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt => {
                 self.compare_lanes(op, word, f);
@@ -1017,6 +1157,13 @@ impl Block {
                     self.extreme_numbers(!bit(word, 23), vector);
                 }
                 self.only(4, 0);
+            }
+            Op::Frsqrte | Op::Frecpe => self.estimate(op, word, f),
+            Op::Frsqrts | Op::Frecps => self.step_op(op, word, f),
+            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv if !bit(word, 21) => {
+                self.half_binary_vector(op, word);
+                self.set_number(d, 0, 16);
+                return;
             }
             _ => self.vectors(op, word, f, vector),
         }
@@ -1075,7 +1222,15 @@ impl Block {
         let (long, unsigned) = (bit(word, 31), bit(word, 16));
         let (scalar, wide) = (f.scalar(), f == Double);
         self.number_of(0, n, f);
-        self.stop_at_small(false, f);
+        // ROUNDSS/ROUNDSD ignore MXCSR.DAZ; multiply by 1.0 to flush denormals when FZ is set.
+        self.rm(
+            scalar,
+            false,
+            0x0f59,
+            0,
+            Self::table(WORD_NUMBERS + if wide { 16 } else { 14 }),
+            false,
+        );
         self.round(f, 1, 0, [8, 10, 9, 11][bits(word, 19, 2) as usize]);
         if unsigned && long {
             self.sse(0x66, wide, 0x0f7e, 1, RAX);
@@ -1222,5 +1377,638 @@ impl Block {
         self.sse(vector, false, opcode, 2, 0);
         self.sse(vector, false, opcode, 0, 1);
         self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 2);
+        // Flush denormal winners to signed zero when FPCR.FZ (DAZ|FTZ) is active.
+        let (pp, word) =
+            if vector == 0x66 { (1, WORD_NUMBERS + 16) } else { (0, WORD_NUMBERS + 14) };
+        let offset = i8::try_from(Self::table(word).offset).expect("the numbers are near") as u8;
+        self.code.extend([0xc4, 0xc1, 0x78 | pp, 0x59, 0x47, offset]); // VMULPS / VMULPD xmm0, xmm0, [1.0]
+    }
+
+    /// Multiplies `reg` by 1.0 in place (`VMULPS` or `VMULPD`) to flush denormals under DAZ/FTZ.
+    fn flush_denormals(&mut self, reg: Reg, double: bool) {
+        let (pp, word) = if double { (1, WORD_NUMBERS + 16) } else { (0, WORD_NUMBERS + 14) };
+        let offset = i8::try_from(Self::table(word).offset).expect("the numbers are near") as u8;
+        self.code.extend([0xc4, 0xc1, (!reg & 15) << 3 | pp, 0x59, 0x47 | (reg & 7) << 3, offset]);
+    }
+
+    /// `FRSQRTE` and `FRECPE` for single and double precision, scalar and vector.
+    fn estimate(&mut self, op: Op, word: u32, f: Format) {
+        let (n, wide, one, q) = (bits(word, 5, 5), f == Double, bit(word, 28), bit(word, 30));
+        let size = match (one, wide, q) {
+            (true, true, _) => 8,
+            (true, false, _) => 4,
+            (false, _, true) => 16,
+            (false, _, false) => 8,
+        };
+        let rsqrt = op == Op::Frsqrte;
+        let lut = if rsqrt { self.around.rsqrte_lut } else { self.around.recpe_lut };
+        if !wide && one {
+            // Scalar single precision (1S).
+            self.number_of(0, n, Single);
+            self.rm(0xf3, false, 0x0f59, 0, Self::table(WORD_NUMBERS + 14), false);
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            if rsqrt {
+                self.lea(false, RCX, Address { base: RAX, index: None, offset: -0x0080_0000 });
+                self.ri(false, 7, RCX, 0x7f00_0000);
+                self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE special
+                let to_special = self.here();
+                self.mov(false, RCX, RAX);
+                self.shift(false, 5, RCX, 16);
+                self.ri(false, 4, RCX, 0xff);
+                self.shift(false, 5, RAX, 23);
+                self.rr(false, 0xf7, 3, RAX); // NEG EAX
+                self.ri(false, 0, RAX, 380);
+                self.shift(false, 5, RAX, 1);
+                self.shift(false, 4, RAX, 23);
+                self.code.extend([0x48, 0x8d, 0x15]); // LEA RDX, [RIP + lut]
+                self.distance(lut);
+                self.rm(
+                    0,
+                    false,
+                    0x0b,
+                    RAX,
+                    Address { base: RDX, index: Some((RCX, 2)), offset: 0 },
+                    false,
+                );
+                self.code.extend([0xe9, 0, 0, 0, 0]); // JMP done
+                let to_done = self.here();
+                self.arrive(to_special);
+                // Handle +/-0.0 inline: result is +/-Inf with DZC set.
+                self.mov(false, RCX, RAX);
+                self.ri(false, 4, RCX, 0x7fff_ffff);
+                self.give_up(NOT_EQUAL);
+                self.ri(false, 1, RAX, 0x7f80_0000);
+                self.rm(0, false, 0x83, 1, Self::fpsr(), false);
+                self.byte(2);
+                self.arrive(to_done);
+            } else {
+                self.mov(false, RCX, RAX);
+                self.ri(false, 4, RCX, 0x7fff_ffff);
+                self.ri(false, 5, RCX, 0x0080_0000);
+                self.ri(false, 7, RCX, 0x7e00_0000);
+                self.give_up(ABOVE_OR_EQUAL);
+                self.mov(false, RCX, RAX);
+                self.shift(false, 5, RCX, 15);
+                self.ri(false, 4, RCX, 0xff);
+                self.code.extend([0x48, 0x8d, 0x15]); // LEA RDX, [RIP + lut]
+                self.distance(lut);
+                self.rm(
+                    0,
+                    false,
+                    0x8b,
+                    RDX,
+                    Address { base: RDX, index: Some((RCX, 2)), offset: 0 },
+                    false,
+                );
+                self.mov(false, RCX, RAX);
+                self.ri(false, 4, RAX, 0x8000_0000_u32 as i32);
+                self.rr(false, 0x0b, RAX, RDX);
+                self.shift(false, 5, RCX, 23);
+                self.ri(false, 4, RCX, 0xff);
+                self.rr(false, 0xf7, 3, RCX); // NEG ECX
+                self.ri(false, 0, RCX, 253);
+                self.shift(false, 4, RCX, 23);
+                self.rr(false, 0x0b, RAX, RCX);
+            }
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            return;
+        }
+        if !wide {
+            // Vector single precision (2S / 4S).
+            self.get(0, n, 0, size);
+            if size == 8 {
+                self.sse(0x66, false, 0x0f6c, 0, 0); // PUNPCKLQDQ
+            }
+            self.flush_denormals(0, false);
+            if rsqrt {
+                // Check whether all 4 lanes are positive normal (0x0080_0000 <= lane <= 0x7f7f_ffff).
+                self.with_table(1, 0xfa, 1, 0, WORD_NUMBERS + 4); // VPSUBD xmm1, xmm0, [0x0080_0000]
+                self.four(2, 0x7eff_ffff);
+                self.sse(0, false, 0x0f28, 3, 2);
+                self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xd9]); // PMAXUD xmm3, xmm1
+                self.sse(0x66, false, 0x0f76, 3, 2); // PCMPEQD xmm3, xmm2
+                self.sse(0, false, 0x0f50, RAX, 3);
+                self.ri(false, 7, RAX, 15);
+                self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNE special
+                let to_special = self.here();
+                self.rsqrte_4s_body(lut);
+                self.code.extend([0xe9, 0, 0, 0, 0]); // JMP done
+                let to_done = self.here();
+                self.arrive(to_special);
+                // Allow +/-0.0 lanes (e.g. (x, y, z, 0.0) vectors): blend +/-Inf and set DZC.
+                self.with_table(1, 0xdb, 1, 0, WORD_NUMBERS); // VPAND xmm1, xmm0, [0x7fff_ffff]
+                self.zeros(2);
+                self.sse(0x66, false, 0x0f76, 1, 2); // PCMPEQD xmm1, xmm2 (zero_mask)
+                self.sse(0x66, false, 0x0feb, 3, 1); // POR xmm3, xmm1 (normal | zero)
+                self.sse(0, false, 0x0f50, RAX, 3);
+                self.ri(false, 7, RAX, 15);
+                self.give_up(NOT_EQUAL);
+                self.rm(0, false, 0x83, 1, Self::fpsr(), false);
+                self.byte(2);
+                self.rsqrte_4s_body(lut);
+                // Re-read Vn (already held in a vector register) to recover zero mask & sign bits.
+                self.get(1, n, 0, size);
+                if size == 8 {
+                    self.sse(0x66, false, 0x0f6c, 1, 1);
+                }
+                self.flush_denormals(1, false);
+                self.with_table(1, 0xdb, 2, 1, WORD_NUMBERS); // |orig|
+                self.zeros(3);
+                self.sse(0x66, false, 0x0f76, 2, 3); // xmm2 = zero_mask
+                self.four(3, 0x8000_0000);
+                self.sse(0x66, false, 0x0fdb, 1, 3); // xmm1 = sign of orig
+                self.with_table(1, 0xeb, 3, 1, WORD_NUMBERS + 2); // VPOR xmm3, xmm1, [+Inf]
+                self.sse(0x66, false, 0x0fdb, 3, 2); // xmm3 = zero_mask ? +/-Inf : 0
+                self.sse(0x66, false, 0x0fdf, 2, 0); // PANDN xmm2, xmm0 = ~zero_mask & lut_res
+                self.sse(0x66, false, 0x0feb, 2, 3); // POR xmm2, xmm3
+                self.sse(0, false, 0x0f28, 0, 2);
+                self.arrive(to_done);
+            } else {
+                // FRECPE 2S / 4S: all lanes must have 1 <= exp <= 252.
+                self.with_table(1, 0xdb, 1, 0, WORD_NUMBERS); // |x|
+                self.with_table(1, 0xfa, 2, 1, WORD_NUMBERS + 4); // |x| - 0x0080_0000
+                self.four(3, 0x7dff_ffff);
+                self.sse(0, false, 0x0f28, 1, 3);
+                self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xca]); // PMAXUD xmm1, xmm2
+                self.sse(0x66, false, 0x0f76, 1, 3); // PCMPEQD xmm1, xmm3
+                self.sse(0, false, 0x0f50, RAX, 1);
+                self.ri(false, 7, RAX, 15);
+                self.give_up(NOT_EQUAL);
+                self.sse(0, false, 0x0f28, 1, 0);
+                self.code.extend([0x66, 0x0f, 0x72, 0xd1, 15]); // PSRLD xmm1, 15
+                self.four(3, 0xff);
+                self.sse(0x66, false, 0x0fdb, 1, 3); // PAND xmm1, 0xff
+                self.code.extend([0x48, 0x8d, 0x15]); // LEA RDX, [RIP + lut]
+                self.distance(lut);
+                self.sse(0x66, false, 0x0f76, 3, 3); // PCMPEQD xmm3, xmm3
+                self.code.extend([0xc4, 0xe2, 0x61, 0x90, 0x14, 0x8a]); // VPGATHERDD xmm2, [rdx+xmm1*4], xmm3
+                self.sse(0, false, 0x0f28, 1, 0);
+                self.code.extend([0x66, 0x0f, 0x72, 0xd1, 23]); // PSRLD xmm1, 23
+                self.four(3, 0xff);
+                self.sse(0x66, false, 0x0fdb, 1, 3);
+                self.four(3, 253);
+                self.sse(0x66, false, 0x0ffa, 3, 1); // PSUBD xmm3, xmm1
+                self.code.extend([0x66, 0x0f, 0x72, 0xf3, 23]); // PSLLD xmm3, 23
+                self.sse(0x66, false, 0x0feb, 2, 3);
+                self.four(3, 0x8000_0000);
+                self.sse(0x66, false, 0x0fdb, 0, 3);
+                self.sse(0x66, false, 0x0feb, 0, 2);
+            }
+            self.only(size, 0);
+            return;
+        }
+        // Double precision (1D / 2D).
+        let lanes = if one { 1 } else { 2 };
+        self.get(0, n, 0, size);
+        self.flush_denormals(0, true);
+        self.zeros(1);
+        for lane in 0..lanes {
+            if lane == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RAX); // MOVQ RAX, xmm0
+            } else {
+                self.sse_3a(true, 0x16, 0, RAX, 1); // PEXTRQ RAX, xmm0, 1
+            }
+            if rsqrt {
+                self.mov(true, RCX, RAX);
+                self.shift(true, 5, RCX, 52);
+                self.ri(false, 5, RCX, 1); // exp - 1
+                self.ri(false, 7, RCX, 2046);
+                self.give_up(ABOVE_OR_EQUAL);
+                self.mov(true, RCX, RAX);
+                self.shift(true, 5, RCX, 45);
+                self.ri(false, 4, RCX, 0xff);
+                self.shift(true, 5, RAX, 52);
+                self.rr(false, 0xf7, 3, RAX); // NEG EAX
+                self.ri(false, 0, RAX, 3068);
+                self.shift(false, 5, RAX, 1);
+                self.shift(true, 4, RAX, 52);
+                self.code.extend([0x48, 0x8d, 0x15]); // LEA RDX, [RIP + lut]
+                self.distance(lut);
+                self.rm(
+                    0,
+                    false,
+                    0x8b,
+                    RDX,
+                    Address { base: RDX, index: Some((RCX, 2)), offset: 0 },
+                    false,
+                );
+                self.shift(true, 4, RDX, 29);
+                self.rr(true, 0x0b, RAX, RDX);
+            } else {
+                self.mov(true, RCX, RAX);
+                self.shift(true, 5, RCX, 52);
+                self.ri(false, 4, RCX, 0x7ff);
+                self.ri(false, 5, RCX, 1); // exp - 1
+                self.ri(false, 7, RCX, 2044); // 1 <= exp <= 2044
+                self.give_up(ABOVE_OR_EQUAL);
+                self.mov(true, RCX, RAX);
+                self.shift(true, 5, RCX, 44);
+                self.ri(false, 4, RCX, 0xff);
+                self.code.extend([0x48, 0x8d, 0x15]); // LEA RDX, [RIP + lut]
+                self.distance(lut);
+                self.rm(
+                    0,
+                    false,
+                    0x8b,
+                    RDX,
+                    Address { base: RDX, index: Some((RCX, 2)), offset: 0 },
+                    false,
+                );
+                self.shift(true, 4, RDX, 29);
+                self.mov(true, RCX, RAX);
+                self.shift(true, 5, RAX, 63);
+                self.shift(true, 4, RAX, 63); // sign bit only
+                self.rr(true, 0x0b, RAX, RDX);
+                self.shift(true, 5, RCX, 52);
+                self.ri(false, 4, RCX, 0x7ff);
+                self.rr(false, 0xf7, 3, RCX);
+                self.ri(false, 0, RCX, 2045);
+                self.shift(true, 4, RCX, 52);
+                self.rr(true, 0x0b, RAX, RCX);
+            }
+            if lane == 0 {
+                self.sse(0x66, true, 0x0f6e, 1, RAX); // MOVQ xmm1, RAX
+            } else {
+                self.sse_3a(true, 0x22, 1, RAX, 1); // PINSRQ xmm1, RAX, 1
+            }
+        }
+        self.sse(0, false, 0x0f28, 0, 1);
+    }
+
+    /// Computes 4-lane single-precision `FRSQRTE` on `XMM0` into `XMM0`. Clobbers `XMM1..3`, `RAX`, `RDX`.
+    fn rsqrte_4s_body(&mut self, lut: i64) {
+        self.sse(0, false, 0x0f28, 1, 0);
+        self.code.extend([0x66, 0x0f, 0x72, 0xd1, 16]); // PSRLD xmm1, 16
+        self.four(3, 0xff);
+        self.sse(0x66, false, 0x0fdb, 1, 3); // PAND xmm1, 0xff
+        self.code.extend([0x66, 0x0f, 0x72, 0xd0, 23]); // PSRLD xmm0, 23
+        self.four(2, 380);
+        self.sse(0x66, false, 0x0ffa, 2, 0); // PSUBD xmm2, xmm0
+        self.code.extend([0x66, 0x0f, 0x72, 0xd2, 1]); // PSRLD xmm2, 1
+        self.code.extend([0x66, 0x0f, 0x72, 0xf2, 23]); // PSLLD xmm2, 23
+        self.code.extend([0x48, 0x8d, 0x15]); // LEA RDX, [RIP + lut]
+        self.distance(lut);
+        self.sse(0x66, false, 0x0f76, 3, 3); // PCMPEQD xmm3, xmm3
+        self.code.extend([0xc4, 0xe2, 0x61, 0x90, 0x04, 0x8a]); // VPGATHERDD xmm0, [rdx+xmm1*4], xmm3
+        self.sse(0x66, false, 0x0feb, 0, 2); // POR xmm0, xmm2
+    }
+
+    /// `FRSQRTS` (`(3 - a * b) / 2`) and `FRECPS` (`2 - a * b`) for single and double precision, scalar and vector.
+    fn step_op(&mut self, op: Op, word: u32, f: Format) {
+        let (n, m, wide, one, q) =
+            (bits(word, 5, 5), bits(word, 16, 5), f == Double, bit(word, 28), bit(word, 30));
+        let size = match (one, wide, q) {
+            (true, true, _) => 8,
+            (true, false, _) => 4,
+            (false, _, true) => 16,
+            (false, _, false) => 8,
+        };
+        let root = op == Op::Frsqrts;
+        let first = WORD_NUMBERS + if wide { 6 } else { 0 };
+        let (map, greater, equal) = if wide { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
+        self.get(0, n, 0, size);
+        self.get(1, m, 0, size);
+        // Flush denormal inputs under DAZ/FTZ so 0 * Inf checks see flushed zeros.
+        self.flush_denormals(0, wide);
+        self.flush_denormals(1, wide);
+        self.with_table(1, 0xdb, 2, 0, first); // |a|
+        if root {
+            // For FRSQRTS = 1.5 - (a * 0.5) * b, bail if 0 < |a| < 2 * FLT_MIN / DBL_MIN so a * 0.5 is exact.
+            if wide {
+                self.number(RAX, 2 << 52);
+                self.xmm_from(3, RAX);
+                self.sse(0x66, false, 0x0f6c, 3, 3);
+                self.code.extend([0x66, 0x0f, 0x38, 0x37, 0xda]); // PCMPGTQ xmm3, xmm2
+            } else {
+                self.four(3, 0x0100_0000);
+                self.sse(0x66, false, 0x0f66, 3, 2); // PCMPGTD xmm3, xmm2
+            }
+            self.sse(0x66, false, 0x0fdb, 3, 2); // PAND xmm3, xmm2
+            self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xdb]); // PTEST xmm3, xmm3
+            self.give_up(NOT_EQUAL);
+        }
+        // Check if any lane of a or b is +/-Inf (only then can 0 * Inf occur).
+        self.with_table(1, 0xdb, 3, 1, first); // |b|
+        self.with_table(map, equal, 2, 2, first + 2); // a_inf
+        self.with_table(map, equal, 3, 3, first + 2); // b_inf
+        self.sse(0x66, false, 0x0feb, 2, 3); // a_inf | b_inf
+        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST xmm2, xmm2
+        self.code.extend([0x0f, 0x84, 0, 0, 0, 0]); // JZ normal_fma
+        let to_fma = self.here();
+        // Zero out (0, Inf) and (Inf, 0) lane pairs so VFNMADD yields +1.5 / +2.0 without setting INVALID.
+        let _ = greater;
+        for zero_second in [true, false] {
+            let (z_reg, i_reg) = if zero_second { (0, 1) } else { (1, 0) };
+            self.with_table(1, 0xdb, 2, z_reg, first);
+            self.zeros(3);
+            if wide {
+                self.code.extend([0x66, 0x0f, 0x38, 0x29, 0xd3]); // PCMPEQQ xmm2, xmm3
+            } else {
+                self.sse(0x66, false, 0x0f76, 2, 3); // PCMPEQD xmm2, xmm3
+            }
+            self.with_table(1, 0xdb, 3, i_reg, first);
+            self.with_table(map, equal, 3, 3, first + 2);
+            self.sse(0x66, false, 0x0fdb, 2, 3);
+            self.sse(0x66, false, 0x0fdf, 2, i_reg); // PANDN xmm2, i_reg
+            self.sse(0, false, 0x0f28, i_reg, 2);
+        }
+        self.arrive(to_fma);
+        if root {
+            if wide {
+                self.number(RAX, 0x3fe0_0000_0000_0000); // 0.5_f64
+                self.xmm_from(2, RAX);
+                self.sse(0x66, false, 0x0f6c, 2, 2);
+                self.sse(0x66, false, 0x0f59, 0, 2); // MULPD xmm0, xmm2
+                self.number(RAX, 0x3ff8_0000_0000_0000); // 1.5_f64
+                self.xmm_from(2, RAX);
+                self.sse(0x66, false, 0x0f6c, 2, 2);
+            } else {
+                self.four(2, 0x3f00_0000); // 0.5_f32
+                self.sse(0, false, 0x0f59, 0, 2); // MULPS xmm0, xmm2
+                self.four(2, 0x3fc0_0000); // 1.5_f32
+            }
+        } else if wide {
+            self.number(RAX, 0x4000_0000_0000_0000); // 2.0_f64
+            self.xmm_from(2, RAX);
+            self.sse(0x66, false, 0x0f6c, 2, 2);
+        } else {
+            self.four(2, 0x4000_0000); // 2.0_f32
+        }
+        // xmm2 = (1.5 or 2.0) - a * b (VFNMADD231PS / VFNMADD231PD)
+        self.fused(wide, 0xbc, 2, 0, 1);
+        self.sse(0, false, 0x0f28, 0, 2);
+        self.check_vector(f);
+        self.only(size, 0);
+    }
+
+    /// Patches a forward 32-bit jump inside the current buffer (body or far code).
+    fn arrive_local(&mut self, from_len: usize) {
+        let distance = (self.code.len() - from_len) as i32;
+        self.code[from_len - 4..from_len].copy_from_slice(&distance.to_le_bytes());
+    }
+
+    /// `VCVTPH2PS dst, src` (4 half lanes -> 4 single lanes).
+    fn cvt_ph2ps(&mut self, dst: Reg, src: Reg) {
+        self.vex(false, 1, 2, dst, src, 0);
+        self.code.extend([0x13, 0xc0 | (dst & 7) << 3 | (src & 7)]);
+    }
+
+    /// `VCVTPS2PH dst, src, 4` (4 single lanes -> 4 half lanes using MXCSR rounding mode).
+    fn cvt_ps2ph(&mut self, dst: Reg, src: Reg) {
+        self.vex(false, 1, 3, src, dst, 0);
+        self.code.extend([0x1d, 0xc0 | (src & 7) << 3 | (dst & 7), 4]);
+    }
+
+    /// Gives up to the interpreter if any bit of `mask` is set in `ThreadContext::fpcr`.
+    fn give_up_on_fpcr(&mut self, mask: u32) {
+        self.rm(0, false, 0xf7, 0, Self::context(offset_of!(ThreadContext, fpcr)), false);
+        self.code.extend(mask.to_le_bytes());
+        self.give_up(NOT_EQUAL);
+    }
+
+    /// Compares two half-precision scalars (`FCMP Hn, Hm` or `#0.0`).
+    fn compare_half(&mut self, word: u32) {
+        let (n, m, zero) = (bits(word, 5, 5), bits(word, 16, 5), bit(word, 3));
+        self.hold_vector(n, true);
+        if !zero {
+            self.hold_vector(m, true);
+        }
+        self.give_up_on_fpcr(1 << 19); // FZ16
+        self.take_lane(RAX, n, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+        self.cvt_ph2ps(0, 0);
+        if zero {
+            self.zeros(1);
+        } else {
+            self.take_lane(RAX, m, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 1, RAX);
+            self.cvt_ph2ps(1, 1);
+        }
+        let opcode = if bit(word, 4) { 0x0f2f } else { 0x0f2e };
+        self.sse(0, false, opcode, 0, 1);
+        self.number(RAX, Self::flag_bits(2));
+        for (condition, flags) in [(4, 6), (2, 8), (10, 3)] {
+            self.number(RCX, Self::flag_bits(flags));
+            self.rr(false, 0x0f40 | condition, RAX, RCX);
+        }
+        self.store_flags(RAX);
+    }
+
+    /// `FCVT Sd, Hn` (`from_half`) or `FCVT Hd, Sn` (`!from_half`).
+    fn convert_half(&mut self, n: u32, from_half: bool) {
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr(1 << 26); // AHP
+        if from_half {
+            self.take_lane(RAX, n, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 1, RAX);
+            self.cvt_ph2ps(0, 1);
+            self.check_number(Single);
+        } else {
+            self.number_of(1, n, Single);
+            self.sse(0x66, false, 0x0f7e, 1, RAX);
+            self.ri(false, 4, RAX, 0x7fff_ffff); // |x|
+            // Allow 0.0 or 0x3880_0000 < |x| <= 0x7f80_0000 (normal/overflow f16, no NaN/subnormal f16).
+            self.rr(false, 0x85, RAX, RAX);
+            self.code.extend([0x74, 0]);
+            let is_zero = self.code.len();
+            self.ri(false, 5, RAX, 0x3880_0001);
+            self.ri(false, 7, RAX, 0x7f80_0000 - 0x3880_0001);
+            self.give_up(ABOVE);
+            self.code[is_zero - 1] = (self.code.len() - is_zero) as u8;
+            self.cvt_ps2ph(0, 1);
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+        }
+    }
+
+    /// Scalar half-precision `FADD`, `FSUB`, `FMUL`, `FDIV`.
+    fn half_binary_scalar(&mut self, op: Op, n: u32, m: u32) {
+        self.hold_vector(n, true);
+        self.hold_vector(m, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        self.take_lane(RAX, n, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+        self.cvt_ph2ps(0, 0);
+        self.take_lane(RAX, m, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 1, RAX);
+        self.cvt_ph2ps(1, 1);
+        let opcode = match op {
+            Op::FaddScalar => 0x0f58,
+            Op::FsubScalar => 0x0f5c,
+            Op::FdivScalar => 0x0f5e,
+            _ => 0x0f59,
+        };
+        self.sse(0xf3, false, opcode, 0, 1);
+        self.sse(0x66, false, 0x0f7e, 0, RAX);
+        self.ri(false, 4, RAX, 0x7fff_ffff);
+        self.rr(false, 0x85, RAX, RAX);
+        self.code.extend([0x74, 0]);
+        let is_zero = self.code.len();
+        self.ri(false, 5, RAX, 0x3880_0001);
+        self.ri(false, 7, RAX, 0x7f80_0000 - 0x3880_0001);
+        self.give_up(ABOVE);
+        self.code[is_zero - 1] = (self.code.len() - is_zero) as u8;
+        self.cvt_ps2ph(0, 0);
+        self.sse(0x66, false, 0x0f7e, 0, RAX);
+        self.rr(false, 0x0fb7, RAX, RAX);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+    }
+
+    /// Vector half-precision `FADD`, `FSUB`, `FMUL`, `FDIV` (4H and 8H).
+    fn half_binary_vector(&mut self, op: Op, word: u32) {
+        let (n, m, q) = (bits(word, 5, 5), bits(word, 16, 5), bit(word, 30));
+        self.hold_vector(n, true);
+        self.hold_vector(m, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let opcode = match op {
+            Op::Fadd => 0x0f58,
+            Op::Fsub => 0x0f5c,
+            Op::Fdiv => 0x0f5e,
+            _ => 0x0f59,
+        };
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            let at = 8 * half;
+            self.get(0, n, at, 8);
+            self.get(1, m, at, 8);
+            self.cvt_ph2ps(0, 0);
+            self.cvt_ph2ps(1, 1);
+            self.sse(0, false, opcode, 0, 1);
+            // Check every lane is 0.0 or 0x3880_0000 < |res| <= 0x7f80_0000 (no NaN, no subnormal f16).
+            self.with_table(1, 0xdb, 2, 0, WORD_NUMBERS); // |res|
+            self.with_table(1, 0x66, 3, 2, WORD_NUMBERS + 2); // |res| > +Inf (NaN)
+            self.four(1, 0x3880_0000);
+            self.sse(0x66, false, 0x0f66, 1, 2); // 0x3880_0000 > |res| (subnormal f16 or 0)
+            self.sse(0x66, false, 0x0fdb, 1, 2); // non-zero where 0 < |res| < 0x3880_0000
+            self.sse(0x66, false, 0x0feb, 3, 1);
+            self.four(1, 0x3880_0000);
+            self.sse(0x66, false, 0x0f76, 1, 2); // |res| == 0x3880_0000 (HALF_MIN)
+            self.sse(0x66, false, 0x0feb, 3, 1);
+            self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xdb]); // PTEST xmm3, xmm3
+            self.give_up(NOT_EQUAL);
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX); // save low 4 half lanes in RDX
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0); // PUNPCKLQDQ xmm1, xmm0
+            self.sse(0, false, 0x0f28, 0, 1);
+        }
+    }
+
+    /// Fast cold-code NaN handler: handles default-NaN (`FPCR.DN == 1`) and non-SNaN propagation (`FPCR.DN == 0`)
+    /// directly in x86-64 without calling `outside`. Falls through to `outside` on `FLT_MIN` or SNaN operands.
+    fn allow_nan(&mut self, op: Op, word: u32, back: i64) {
+        let double = bit(word, 22);
+        let first = WORD_NUMBERS + if double { 6 } else { 0 };
+        let (map, greater, equal) = if double { (2, 0x37, 0x29) } else { (1, 0x66, 0x76) };
+        let mut fail = Vec::new();
+        // Bail to outside if any lane is FLT_MIN / DBL_MIN (tininess before/after rounding).
+        self.with_table(1, 0xdb, 2, 0, first);
+        self.with_table(map, equal, 2, 2, first + 4);
+        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST xmm2, xmm2
+        self.code.extend([0x0f, 0x85, 0, 0, 0, 0]);
+        fail.push(self.code.len());
+
+        // Check FPCR.DN (bit 25).
+        self.rm(0, false, 0xf7, 0, Self::context(offset_of!(ThreadContext, fpcr)), false);
+        self.code.extend((1_u32 << 25).to_le_bytes());
+        self.code.extend([0x0f, 0x84, 0, 0, 0, 0]);
+        let to_prop = self.code.len();
+
+        // DN == 1: replace every NaN lane with +QNaN.
+        self.sse(0, false, 0x0f28, 1, 0);
+        self.sse(if double { 0x66 } else { 0 }, false, 0x0fc2, 1, 1);
+        self.byte(3);
+        if double {
+            self.number(RAX, 0x7ff8_0000_0000_0000);
+            self.xmm_from(2, RAX);
+            self.sse(0x66, false, 0x0f6c, 2, 2);
+        } else {
+            self.four(2, 0x7fc0_0000);
+        }
+        self.sse(0x66, false, 0x0fdb, 2, 1);
+        self.sse(0x66, false, 0x0fdf, 1, 0);
+        self.sse(0x66, false, 0x0feb, 1, 2);
+        self.sse(0, false, 0x0f28, 0, 1);
+        self.byte(0xe9);
+        self.distance(back);
+
+        // DN == 0: fast-path when no operand lane has an SNaN.
+        self.arrive_local(to_prop);
+        let scalar_op = matches!(
+            op,
+            Op::FaddScalar
+                | Op::FsubScalar
+                | Op::FmulScalar
+                | Op::FnmulScalar
+                | Op::FdivScalar
+                | Op::FsqrtScalar
+        ) || (op == Op::Fabd && bit(word, 28));
+        let size = match (scalar_op, double, bit(word, 30)) {
+            (true, true, _) => 8,
+            (true, false, _) => 4,
+            (false, _, true) => 16,
+            (false, _, false) => 8,
+        };
+        let (n, m) = (bits(word, 5, 5), bits(word, 16, 5));
+        let unary = matches!(op, Op::Fsqrt | Op::FsqrtScalar);
+        self.zeros(1); // xmm1 accumulates op_nan mask across operands
+        let ops = [n, m];
+        for &guest in &ops[..if unary { 1 } else { 2 }] {
+            let held = VECTORS
+                .into_iter()
+                .find(|&r| self.held.vectors[r as usize].is_some_and(|held| held.guest == guest));
+            if let Some(reg) = held {
+                self.sse(0, false, 0x0f28, 2, reg);
+                self.only(size, 2);
+            } else {
+                self.load_vector(2, size, Self::v(guest));
+            }
+            self.with_table(1, 0xdb, 2, 2, first); // |op|
+            self.with_table(map, greater, 3, 2, first + 2); // is_nan = |op| > +Inf
+            self.sse(0x66, false, 0x0feb, 1, 3); // op_nan |= is_nan
+            // |op| is SNaN iff is_nan && (qnan > |op|), using VPCMPGT with +QNaN!
+            if double {
+                self.number(RAX, 0x7ff8_0000_0000_0000);
+                self.xmm_from(3, RAX);
+                self.sse(0x66, false, 0x0f6c, 3, 3);
+                self.code.extend([0x66, 0x0f, 0x38, 0x37, 0xda]); // PCMPGTQ xmm3, xmm2 (qnan > |op|)
+            } else {
+                self.four(3, 0x7fc0_0000);
+                self.sse(0x66, false, 0x0f66, 3, 2); // PCMPGTD xmm3, xmm2 (qnan > |op|)
+            }
+            self.with_table(map, greater, 2, 2, first + 2); // xmm2 = is_nan
+            self.sse(0x66, false, 0x0fdb, 3, 2); // is_snan = is_nan & (qnan > |op|)
+            self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xdb]); // PTEST xmm3, xmm3
+            self.code.extend([0x0f, 0x85, 0, 0, 0, 0]);
+            fail.push(self.code.len());
+        }
+        // Clear sign bit of any newly generated NaN lane (res_nan & ~op_nan).
+        self.sse(0, false, 0x0f28, 2, 0);
+        self.sse(if double { 0x66 } else { 0 }, false, 0x0fc2, 2, 2);
+        self.byte(3); // xmm2 = res_nan
+        self.sse(0x66, false, 0x0fdf, 1, 2); // xmm1 = ~op_nan & res_nan (generated_nan)
+        if double {
+            self.number(RAX, 1 << 63);
+            self.xmm_from(3, RAX);
+            self.sse(0x66, false, 0x0f6c, 3, 3);
+        } else {
+            self.four(3, 0x8000_0000);
+        }
+        self.sse(0x66, false, 0x0fdb, 1, 3); // sign bit of generated NaN lanes only
+        self.sse(0x66, false, 0x0fdf, 1, 0); // xmm1 = ~mask & xmm0
+        self.sse(0, false, 0x0f28, 0, 1);
+        self.byte(0xe9);
+        self.distance(back);
+
+        for from in fail {
+            self.arrive_local(from);
+        }
     }
 }

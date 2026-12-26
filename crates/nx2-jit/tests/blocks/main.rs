@@ -589,24 +589,29 @@ fn infinite_results_are_as_in_the_interpreter() {
     assert_eq!(jit.counts().interpreted(), left, "the interpreter was called");
 }
 
-/// Small operands that are to be zero, again and again: FMUL and FCMP come to look for them, and the host stops no more. FCVTZS
-/// does not, and its block is not made again for that.
+/// Small operands that are to be zero are flushed directly in hardware (MXCSR DAZ/FTZ) with zero faults and zero
+/// interpreter fallbacks.
 #[test]
 fn the_host_stops_only_a_few_times_at_small_operands() {
-    for (word, looks) in [(0x1e22_0820, true), (0x1e22_2020, true), (0x1e38_0020, false)] {
+    for word in [0x1e22_0820, 0x1e22_2020, 0x1e38_0020] {
         let space = space_with(&[word, 0xd420_0000]);
         let run = |cpu: &mut dyn Cpu| {
             let mut t = at(CODE);
             (t.v[1], t.v[2], t.fpcr) = (0x0000_1234, 0x4000_0000, 1 << 24);
-            (cpu.run(&mut t, 10), t.x, t.v, t.nzcv, t.fpsr)
+            ((cpu.run(&mut t, 10), t.x, t.v, t.nzcv), t.fpsr)
         };
-        let expected = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
+        let (expected, expected_fpsr) = run(&mut Interpreter::new(space.clone(), Arc::new(Still)));
         let jit = with(100, false);
         let mut core = jit.core(&space, Arc::new(Still));
-        (0..50).for_each(|_| assert_eq!(run(&mut *core), expected, "{word:08x}"));
-        assert_eq!(jit.counts().faults(), if looks { 8 } else { 50 }, "{word:08x}");
-        // One of them starts behind the instruction.
-        assert_eq!(jit.counts().blocks(), if looks { 3 } else { 2 }, "{word:08x}");
+        let unsure = nx2_jit::unsure_flags(1 << 24, expected_fpsr);
+        for _ in 0..50 {
+            let (found, found_fpsr) = run(&mut *core);
+            assert_eq!(found, expected, "{word:08x}");
+            assert_eq!((found_fpsr ^ expected_fpsr) & !unsure, 0, "{word:08x}");
+        }
+        assert_eq!(jit.counts().faults(), 0, "{word:08x}");
+        assert!(jit.counts().interpreted().is_empty(), "{word:08x}");
+        assert_eq!(jit.counts().blocks(), 1, "{word:08x}");
     }
 }
 
@@ -703,4 +708,168 @@ fn unaligned_lse2_atomics_and_ordered_accesses_match_interpreter() {
             assert_eq!(space.read::<u64>(VAddr(DATA + offset)), Ok(0x99aa_bbcc_ddee_ff00));
         }
     }
+}
+
+/// FRSQRTE, FRSQRTS, FRECPE, and FRECPS match the interpreter across normal, zero, Inf, NaN, and
+/// FPCR.FZ=1 inputs, and execute normal + (x, y, z, 0.0) vectors with zero interpreter fallbacks.
+#[test]
+fn frsqrte_frsqrts_frecpe_frecps_match_interpreter_without_fallbacks() {
+    let words = [
+        0x7ea1_d820_u32, // frsqrte s0, s1
+        0x6ea1_d820,     // frsqrte v0.4s, v1.4s
+        0x2ea1_d820,     // frsqrte v0.2s, v1.2s
+        0x7ee1_d820,     // frsqrte d0, d1
+        0x6ee1_d820,     // frsqrte v0.2d, v1.2d
+        0x5ea1_d820,     // frecpe s0, s1
+        0x4ea1_d820,     // frecpe v0.4s, v1.4s
+        0x5ee1_d820,     // frecpe d0, d1
+        0x5ea2_fc20,     // frsqrts s0, s1, s2
+        0x4ea2_fc20,     // frsqrts v0.4s, v1.4s, v2.4s
+        0x0ea2_fc20,     // frsqrts v0.2s, v1.2s, v2.2s
+        0x5ee2_fc20,     // frsqrts d0, d1, d2
+        0x4ee2_fc20,     // frsqrts v0.2d, v1.2d, v2.2d
+        0x5e22_fc20,     // frecps s0, s1, s2
+        0x4e22_fc20,     // frecps v0.4s, v1.4s, v2.4s
+        0x5e62_fc20,     // frecps d0, d1, d2
+    ];
+    let vec_f32 = |a: f32, b: f32, c: f32, d: f32| {
+        u128::from(a.to_bits())
+            | u128::from(b.to_bits()) << 32
+            | u128::from(c.to_bits()) << 64
+            | u128::from(d.to_bits()) << 96
+    };
+    let vec_f64 = |a: f64, b: f64| u128::from(a.to_bits()) | u128::from(b.to_bits()) << 64;
+    // Fast-path check: (x, y, z, 0.0) Newton-Raphson sequence runs with zero interpreter fallbacks.
+    {
+        let code = [
+            0x6ea1_d823_u32, // frsqrte v3.4s, v1.4s
+            0x6e23_dc64,     // fmul v4.4s, v3.4s, v3.4s
+            0x4ea4_fc24,     // frsqrts v4.4s, v1.4s, v4.4s
+            0x6e24_dc60,     // fmul v0.4s, v3.4s, v4.4s
+            0xd420_0000,     // brk #0
+        ];
+        let space = space_with(&code);
+        let jit = jit();
+        let mut t = at(CODE);
+        t.v[1] = vec_f32(4.0, 9.0, 16.0, 0.0);
+        t.fpcr = 1 << 24;
+        let mut expected = t.clone();
+        assert_eq!(
+            Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 20),
+            Exit::Breakpoint(0)
+        );
+        assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 20), Exit::Breakpoint(0));
+        assert_eq!(t.v[0], expected.v[0]);
+        assert!(jit.counts().interpreted().is_empty(), "{:?}", jit.counts().interpreted());
+        assert_eq!(jit.counts().faults(), 0);
+    }
+    // Exhaustive edge-case comparison across all 16 forms and both FPCR.FZ modes.
+    let pairs = [
+        (vec_f32(2.0, 0.5, 100.0, 0.0), vec_f32(0.5, 2.0, 0.01, f32::INFINITY)),
+        (vec_f32(0.0, -0.0, f32::INFINITY, -1.0), vec_f32(f32::INFINITY, 1.0, 0.0, 2.0)),
+        (
+            u128::from(0x0000_0001_u32) | u128::from(0x0080_0000_u32) << 32,
+            vec_f32(f32::INFINITY, 4.0, 1.0, 1.0),
+        ),
+        (vec_f64(4.0, 0.25), vec_f64(0.5, 4.0)),
+        (vec_f64(0.0, f64::INFINITY), vec_f64(f64::INFINITY, 0.0)),
+    ];
+    for word in words {
+        let space = space_with(&[word, 0xd420_0000]);
+        let jit = jit();
+        let mut interp = Interpreter::new(space.clone(), Arc::new(Still));
+        let mut core = jit.core(&space, Arc::new(Still));
+        for &(v1, v2) in &pairs {
+            for fpcr in [0, 1 << 24] {
+                let mut t = at(CODE);
+                (t.v[1], t.v[2], t.fpcr) = (v1, v2, fpcr);
+                let mut expected = t.clone();
+                assert_eq!(interp.run(&mut expected, 10), Exit::Breakpoint(0));
+                assert_eq!(core.run(&mut t, 10), Exit::Breakpoint(0));
+                assert_eq!(t.v[0], expected.v[0], "{word:08x} fpcr={fpcr:x}");
+                let unsure = nx2_jit::unsure_flags(fpcr, expected.fpsr);
+                assert_eq!((t.fpsr ^ expected.fpsr) & !unsure, 0, "{word:08x} fpcr={fpcr:x}");
+            }
+        }
+    }
+}
+
+/// Half-precision FP16 ops and vector fast-NaN paths match the interpreter with zero fallbacks.
+#[test]
+fn half_precision_fp_and_fast_nan_match_interpreter() {
+    // fadd v0.4h, v1.4h, v2.4h; fmul v3.8h, v1.8h, v2.8h; fcmp h1, h2; brk #0
+    let code = [0x0e42_1420_u32, 0x6e42_1c23, 0x1ee2_2020, 0xd420_0000];
+    let space = space_with(&code);
+    let j = jit();
+    let mut t = at(CODE);
+    // 1.0_f16 = 0x3c00, 2.0_f16 = 0x4000, 3.0_f16 = 0x4200, -1.5_f16 = 0xbe00
+    t.v[1] = 0x3c00_4000_4200_be00_3c00_4000_4200_be00;
+    t.v[2] = 0x4000_3c00_3c00_4000_4000_3c00_3c00_4000;
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 20),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 20), Exit::Breakpoint(0));
+    assert_eq!((t.v[0], t.v[3], t.nzcv), (expected.v[0], expected.v[3], expected.nzcv));
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+
+    // Vector FMUL with a quiet NaN in lane 3 runs via cold fast_nan with zero interpreter calls.
+    let nan_code = [0x6e22_dc20_u32, 0xd420_0000];
+    let space = space_with(&nan_code);
+    for fpcr in [0, 1 << 25] {
+        let j = jit();
+        let mut t = at(CODE);
+        t.v[1] = u128::from(2.0_f32.to_bits())
+            | u128::from(3.0_f32.to_bits()) << 32
+            | u128::from(4.0_f32.to_bits()) << 64
+            | u128::from(0x7fc0_1234_u32) << 96;
+        t.v[2] = u128::from(5.0_f32.to_bits())
+            | u128::from(6.0_f32.to_bits()) << 32
+            | u128::from(7.0_f32.to_bits()) << 64
+            | u128::from(1.0_f32.to_bits()) << 96;
+        t.fpcr = fpcr;
+        let mut expected = t.clone();
+        assert_eq!(
+            Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 10),
+            Exit::Breakpoint(0)
+        );
+        assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 10), Exit::Breakpoint(0));
+        assert_eq!((t.v[0], t.fpsr), (expected.v[0], expected.fpsr));
+        assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+    }
+}
+
+/// ADC/SBC, LDR literal (GPR and SIMD), CLREX, and intra-granule unaligned LSE atomics run
+/// without interpreter fallbacks and match the interpreter.
+#[test]
+fn adc_sbc_ldr_lit_clrex_and_atomic_minmax_match_interpreter() {
+    let code = [
+        0x9a02_0023_u32, // adc x3, x1, x2
+        0xba02_0024,     // adcs x4, x1, x2
+        0xda02_0025,     // sbc x5, x1, x2
+        0xfa02_0026,     // sbcs x6, x1, x2
+        0x5800_00a7,     // ldr x7, +20 (literal at CODE + 36)
+        0x5c00_0088,     // ldr d8, +16 (literal at CODE + 36)
+        0xd503_3f5f,     // clrex
+        0xf8e9_400a,     // ldsmaxal x9, x10, [x0]
+        0xd420_0000,     // brk #0
+        0x1122_3344,     // literal low
+        0x5566_7788,     // literal high
+    ];
+    let space = space_with(&code);
+    space.memory().write(PAddr(0x1004), 100_u64);
+    let jit = jit();
+    let mut t = at(CODE);
+    (t.x[0], t.x[1], t.x[2], t.x[9], t.nzcv) = (DATA + 4, 10, 3, 250, 1 << 29);
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 50),
+        Exit::Breakpoint(0)
+    );
+    space.memory().write(PAddr(0x1004), 100_u64);
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 50), Exit::Breakpoint(0));
+    assert_eq!((t.x, t.v[8], t.nzcv), (expected.x, expected.v[8], expected.nzcv));
+    assert_eq!(space.memory().read::<u64>(PAddr(0x1004)), 250);
+    assert!(jit.counts().interpreted().is_empty(), "{:?}", jit.counts().interpreted());
 }

@@ -18,6 +18,7 @@ use nx2_types::VAddr;
 
 pub use context::{Exclusive, ThreadContext};
 pub use decoder::{Decoder, Op, decode, patterns};
+pub use float::{reciprocal, reciprocal_root};
 pub use interpreter::{Interpreter, arithmetic, atomic_access};
 
 /// Why [`Cpu::run`] returned.

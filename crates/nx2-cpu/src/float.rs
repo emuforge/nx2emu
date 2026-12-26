@@ -702,17 +702,31 @@ impl Float {
     }
 }
 
+/// Precomputed `reciprocal_root` lookup table for `a` in `128..512`.
+const RECIP_ROOT_TABLE: [u16; 384] = {
+    let mut table = [0u16; 384];
+    let mut idx = 0usize;
+    while idx < 384 {
+        let a = (idx + 128) as u64;
+        let scaled = if a < 256 { 2 * a + 1 } else { ((a >> 1 << 1) + 1) * 2 };
+        let mut b = 512u64;
+        while scaled * (b + 1) * (b + 1) < 1 << 28 {
+            b += 1;
+        }
+        table[idx] = ((b as u32).div_ceil(2)) as u16;
+        idx += 1;
+    }
+    table
+};
+
 /// The estimate of 1 / x: `a` is x * 512 for x from 1/2 to 1, and the result is from 256 to 511.
-pub fn reciprocal(a: u32) -> u32 {
+#[must_use]
+pub const fn reciprocal(a: u32) -> u32 {
     ((1_u32 << 19) / (2 * a + 1)).div_ceil(2)
 }
 
 /// The estimate of 1 / the root of x: `a` is x * 512 for x from 1/4 to 1, and the result is from 256 to 511.
-pub fn reciprocal_root(a: u32) -> u32 {
-    let a = u64::from(if a < 256 { 2 * a + 1 } else { ((a >> 1 << 1) + 1) * 2 });
-    let mut b = 512;
-    while a * (b + 1) * (b + 1) < 1 << 28 {
-        b += 1;
-    }
-    (b as u32).div_ceil(2)
+#[must_use]
+pub const fn reciprocal_root(a: u32) -> u32 {
+    RECIP_ROOT_TABLE[(a - 128) as usize] as u32
 }

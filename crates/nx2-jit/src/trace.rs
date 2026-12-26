@@ -66,12 +66,12 @@ fn may_write_link(word: u32) -> bool {
 }
 
 pub fn reads_flags(op: Op) -> bool {
-    matches!(op, Op::BCond | Op::CondCmp | Op::CondSel | Op::Fccmp | Op::Fcsel)
+    matches!(op, Op::AdcSbc | Op::BCond | Op::CondCmp | Op::CondSel | Op::Fccmp | Op::Fcsel)
 }
 
 pub fn writes_flags(op: Op, word: u32) -> bool {
     match op {
-        Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
+        Op::AdcSbc | Op::AddSubImm | Op::AddSubShift | Op::AddSubExt => bit(word, 29),
         Op::LogicImm | Op::LogicShift => bits(word, 29, 2) == 3,
         _ => matches!(op, Op::CondCmp | Op::Fccmp | Op::Fcmp),
     }
