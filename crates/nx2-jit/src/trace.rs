@@ -83,7 +83,7 @@ impl Trace {
     pub fn new(
         pc: u64,
         word: impl Fn(u64) -> Option<u32>,
-        allowed: impl Fn(Op) -> bool,
+        allowed: impl Fn(Op, u32) -> bool,
         exact: bool,
         usual: &Usual,
     ) -> Self {
@@ -91,7 +91,9 @@ impl Trace {
         let (mut at, mut jumps, mut link) = (pc, 0, None);
         while trace.steps.len() < LONGEST {
             let Some(word_here) = word(at) else { break };
-            let Some(op) = supported(word_here).filter(|&op| allowed(op)) else { break };
+            let Some(op) = supported(word_here).filter(|&op| allowed(op, word_here)) else {
+                break;
+            };
             let mut step = Step {
                 pc: at,
                 word: word_here,

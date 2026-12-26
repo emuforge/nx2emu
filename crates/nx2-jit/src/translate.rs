@@ -41,11 +41,13 @@ pub const WORD_VERSIONS: usize = 6;
 /// What the interpreter's arithmetic is done with: a function, which is an [`Outside`], and its counts.
 pub const WORD_ARITHMETIC: usize = 7;
 pub const WORD_COUNTS: usize = 8;
+/// Reads the guest counter ticks, which is a [`Ticks`].
+pub const WORD_TICKS: usize = 9;
 /// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign,
 /// infinity (above which are NaNs), and the smallest normal number. Then for one 64-bit number:
 /// infinity and the smallest normal number, both shifted left by one bit. Finally 1.0 in 32 and 64 bits
 /// for flushing denormal winners of FMAX/FMIN under DAZ/FTZ.
-pub const WORD_NUMBERS: usize = 9;
+pub const WORD_NUMBERS: usize = 10;
 pub const NUMBERS: [u64; 18] = {
     let (all, inf, least, one) = (0x7fff_ffff, 0x7f80_0000, 0x0080_0000, 0x3f80_0000);
     let (all_64, inf_64, least_64, one_64) =
@@ -73,10 +75,10 @@ pub const NUMBERS: [u64; 18] = {
 };
 /// The guest's flags while generated code runs, as LAHF and SETO give them: N, Z, C and V are bits 15, 14, 8 and 0, and the
 /// others are anything. The context gets them when it leaves, and for the interpreter's arithmetic.
-pub const WORD_FLAGS: usize = 27;
+pub const WORD_FLAGS: usize = 28;
 const FLAG_BITS: u32 = 0xc101;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = 28;
+pub const WORD_ENTRIES: usize = 29;
 pub const ENTRIES: usize = 0x1_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -109,6 +111,9 @@ pub const ATOMIC: [Op; 7] =
 
 /// Does an arithmetic instruction, whose operation is given by its number.
 pub type Outside = unsafe extern "C" fn(t: *mut ThreadContext, *const Counts, usize, word: u32);
+
+/// Reads the guest counter ticks (`CNTPCT_EL0` / `CNTVCT_EL0`).
+pub type Ticks = unsafe extern "C" fn(*const Core) -> u64;
 
 /// The longest block, in instructions.
 pub const LONGEST: usize = 64;
@@ -147,6 +152,7 @@ pub struct Around {
     pub look_up: i64,
     pub outside: i64,
     pub atomic: i64,
+    pub ticks: i64,
     pub rsqrte_lut: i64,
     pub recpe_lut: i64,
     /// Where it counts, when it does: 32 bits for its runs, which go down, and then for each conditional jump how often the
@@ -237,9 +243,36 @@ fn bit_mask(word: u32) -> u64 {
     mask.rotate_right(rotate)
 }
 
-/// TPIDR_EL0 is 0, TPIDRRO_EL0 is 1.
-fn system_register(word: u32) -> Option<usize> {
-    [0xd53b_d040, 0xd53b_d060].iter().position(|&known| known == word & !31)
+/// Instruction and data cache lines of 64 bytes, matching `nx2_cpu::Interpreter`.
+const CTR_EL0_VALUE: u64 = 0x8444_c004;
+/// `DC ZVA` clears 64 bytes, matching `nx2_cpu::Interpreter`.
+const DCZID_EL0_VALUE: u64 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SystemRegister {
+    TpidrEl0,
+    TpidrroEl0,
+    CtrEl0,
+    DczidEl0,
+    CntfrqEl0,
+    Cntpct,
+}
+
+fn system_register(word: u32) -> Option<SystemRegister> {
+    match word & !31 {
+        0xd53b_d040 => Some(SystemRegister::TpidrEl0),
+        0xd53b_d060 => Some(SystemRegister::TpidrroEl0),
+        0xd53b_0020 => Some(SystemRegister::CtrEl0),
+        0xd53b_00e0 => Some(SystemRegister::DczidEl0),
+        0xd53b_e000 => Some(SystemRegister::CntfrqEl0),
+        0xd53b_e020 | 0xd53b_e040 => Some(SystemRegister::Cntpct),
+        _ => None,
+    }
+}
+
+/// Whether `word` is an `MRS` of the wall-clock counter (`CNTPCT_EL0` or `CNTVCT_EL0`).
+pub fn is_counter_mrs(word: u32) -> bool {
+    system_register(word) == Some(SystemRegister::Cntpct)
 }
 
 pub fn ends_a_block(op: Op) -> bool {
@@ -514,6 +547,8 @@ pub struct Shared {
     /// The same for the interpreter's atomic accesses, with the word and the number in [`ATOMIC`] in RDX and RCX. EAX is not 0
     /// when it could not be done.
     pub atomic: usize,
+    /// Reads the guest counter ticks, returning the value in RAX while preserving all [`POOL`] and [`VECTORS`] registers.
+    pub ticks: usize,
     /// For a lookup that finds nothing: the address is in RDX.
     pub miss: usize,
     /// Goes to the block at the address in RDX.
@@ -612,6 +647,21 @@ pub fn shared() -> Shared {
     };
     let outside = calls(WORD_ARITHMETIC, WORD_COUNTS, true);
     let atomic = calls(WORD_ATOMIC, WORD_CORE, false);
+    let ticks = {
+        let start = code.len();
+        code.extend([0x57, 0x56]); // PUSH RDI and RSI
+        code.extend([0x48, 0x81, 0xec, 0xe0, 0, 0, 0]); // SUB RSP, 224
+        keep(&mut code, false);
+        table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
+        table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
+        table(&mut code, &[0x49, 0x8b, 0xbf], WORD_CORE); // MOV RDI, [R15 + WORD_CORE]
+        table(&mut code, &[0x41, 0xff, 0x97], WORD_TICKS); // CALL [R15 + WORD_TICKS]
+        table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR);
+        keep(&mut code, true);
+        code.extend([0x48, 0x81, 0xc4, 0xe0, 0, 0, 0]); // ADD RSP, 224
+        code.extend([0x5e, 0x5f, 0xc3]); // POP RSI, POP RDI, RET
+        start
+    };
     // As in `look_up`: MOV EAX, EDX, SHL and AND EAX, CMP RDX, JNE, and JMP.
     let look_up = code.len();
     code.extend([0x8b, 0xc2, 0xc1, 0xe0, 2, 0x25]);
@@ -636,7 +686,7 @@ pub fn shared() -> Shared {
         let val = (nx2_cpu::reciprocal(0x100 | idx) & 0xff) << 15;
         code.extend(val.to_le_bytes());
     }
-    Shared { code, back, outside, atomic, miss, look_up, rsqrte_lut, recpe_lut }
+    Shared { code, back, outside, atomic, ticks, miss, look_up, rsqrte_lut, recpe_lut }
 }
 
 /// ADD RDI, -[`AHEAD`]: the start of the context, for a function.
@@ -1606,12 +1656,44 @@ impl Block {
                 // ARMv8.4-A FEAT_LSE2: STLR does not alignment-fault.
                 let base = self.base(n);
                 self.store(bits(word, 30, 2), d, Self::guest(base, 0));
-                self.code.extend([0x0f, 0xae, 0xf0]); // MFENCE
+                self.clobber();
+                // Full StoreLoad barrier without MFENCE serializing penalty on x86-64.
+                self.code.extend([0xf0, 0x83, 0x04, 0x24, 0x00]); // LOCK ADD DWORD PTR [RSP], 0
             }
             Op::Mrs => {
                 let register = system_register(word).expect("it is supported");
-                let to = self.result(d);
-                self.rm(0, true, 0x8b, to, Self::slot(REG_TPIDR + register), false);
+                match register {
+                    SystemRegister::TpidrEl0 | SystemRegister::TpidrroEl0 => {
+                        let to = self.result(d);
+                        let slot = if register == SystemRegister::TpidrEl0 {
+                            REG_TPIDR
+                        } else {
+                            REG_TPIDR + 1
+                        };
+                        self.rm(0, true, 0x8b, to, Self::slot(slot), false);
+                    }
+                    SystemRegister::CtrEl0 => {
+                        let to = self.result(d);
+                        self.number(to, CTR_EL0_VALUE);
+                    }
+                    SystemRegister::DczidEl0 => {
+                        let to = self.result(d);
+                        self.number(to, DCZID_EL0_VALUE);
+                    }
+                    SystemRegister::CntfrqEl0 => {
+                        let to = self.result(d);
+                        self.number(to, nx2_types::COUNTER_HZ);
+                    }
+                    SystemRegister::Cntpct => {
+                        self.clobber();
+                        let to = self.result(d);
+                        self.byte(0xe8); // CALL rel32
+                        self.distance(self.around.ticks);
+                        if d != 31 {
+                            self.mov(true, to, RAX);
+                        }
+                    }
+                }
             }
             Op::BranchReg => {
                 let kind = bits(word, 21, 2);

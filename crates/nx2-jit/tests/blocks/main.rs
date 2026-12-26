@@ -1065,3 +1065,65 @@ fn spilled_registers_sp_and_sysregs_match_interpreter_without_fallbacks() {
         assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
     }
 }
+
+/// System registers CTR_EL0, DCZID_EL0, CNTFRQ_EL0, CNTPCT_EL0 and CNTVCT_EL0 (including XZR and
+/// live flags/GPRs/SIMD across the counter call and STLR) match the interpreter.
+#[test]
+fn counter_and_id_mrs_and_stlr_preserve_state_and_match_interpreter() {
+    use std::sync::atomic::AtomicU64;
+
+    struct SteppingClock(AtomicU64);
+    impl nx2_types::Clock for SteppingClock {
+        fn ticks(&self) -> u64 {
+            self.0.fetch_add(100, Ordering::Relaxed)
+        }
+        fn unix_seconds(&self) -> i64 {
+            0
+        }
+    }
+
+    let code = [
+        0xeb02_0025_u32, // subs x5, x1, x2  (sets flags in host)
+        0xd53b_0026,     // mrs x6, ctr_el0
+        0xd53b_00e7,     // mrs x7, dczid_el0
+        0xd53b_e008,     // mrs x8, cntfrq_el0
+        0xd53b_e029,     // mrs x9, cntpct_el0
+        0xd53b_e05f,     // mrs xzr, cntvct_el0 (advances clock, discards result)
+        0xd53b_e04a,     // mrs x10, cntvct_el0
+        0xc89f_fc0b,     // stlr x11, [x0] (preserves live host flags across LOCK ADD)
+        0x9a82_b02c,     // csel x12, x1, x2, lt (consumes flags set by subs above)
+        0xd420_0000,     // brk #0
+    ];
+    let (space, code_addr, data_addr) = space_with_16k(&code);
+    let mut t = at(code_addr);
+    t.x[0] = data_addr;
+    t.x[1] = 10;
+    t.x[2] = 25;
+    t.x[3] = 0x1234_5678_9abc_def0;
+    t.x[4] = 0xfedc_ba98_7654_3210;
+    t.x[11] = 0xdead_beef_cafe_babe;
+    t.v[4] = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+    t.v[15] = 0xf1f2_f3f4_f5f6_f7f8_f9fa_fbfc_fdfe_ff00;
+
+    let mut expected = t.clone();
+    let interp_clock = Arc::new(SteppingClock(AtomicU64::new(1000)));
+    assert_eq!(
+        Interpreter::new(space.clone(), interp_clock).run(&mut expected, 100),
+        Exit::Breakpoint(0)
+    );
+    let expected_mem: u64 = space.memory().read(PAddr(0x4000));
+
+    // Reset memory before JIT run.
+    space.memory().write(PAddr(0x4000), 0_u64);
+    let j = jit();
+    let jit_clock = Arc::new(SteppingClock(AtomicU64::new(1000)));
+    assert_eq!(j.core(&space, jit_clock).run(&mut t, 100), Exit::Breakpoint(0));
+    let jit_mem: u64 = space.memory().read(PAddr(0x4000));
+
+    assert_eq!((t.x, t.v, t.nzcv, jit_mem), (expected.x, expected.v, expected.nzcv, expected_mem));
+    assert_eq!(t.x[9], 1000);
+    assert_eq!(t.x[10], 1200);
+    assert_eq!(t.x[12], 10);
+    #[cfg(target_arch = "x86_64")]
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+}

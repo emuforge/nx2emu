@@ -280,7 +280,9 @@ impl HostClock {
     }
     /// Ticks since the start, pauses included.
     fn all(&self) -> u64 {
-        let ticks = self.start.elapsed().as_nanos() * u128::from(COUNTER_HZ) / 1_000_000_000;
+        // 31_250_000 Hz * 32 == 1_000_000_000 ns/s, so shifting right by 5 is exact without u128 division.
+        const _: () = assert!(COUNTER_HZ * 32 == 1_000_000_000);
+        let ticks = self.start.elapsed().as_nanos() >> 5;
         u64::try_from(ticks).expect("a machine does not run for centuries")
     }
     fn go_on(&self) {

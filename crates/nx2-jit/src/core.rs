@@ -29,6 +29,7 @@ const AT_ONCE: u64 = 0x1_0000;
 
 pub struct Core {
     pub space: AddressSpace,
+    clock: Arc<dyn Clock>,
     pub cache: Arc<Cache>,
     table: Arc<Table>,
     pub interpreter: Interpreter,
@@ -77,6 +78,12 @@ unsafe extern "C" fn atomic(
     atomic_access(&core.space, t, ATOMIC[kind], word).is_err().into()
 }
 
+/// A [`Ticks`](crate::translate::Ticks).
+unsafe extern "C" fn ticks(core: *const Core) -> u64 {
+    // SAFETY: generated code gets `core` from `run_code`, which keeps `self` alive while the code runs.
+    unsafe { (*core).clock.ticks() }
+}
+
 /// How generated code came back.
 pub enum Back {
     /// To go on at PC, and the link that can go there from now on.
@@ -98,7 +105,8 @@ impl Core {
     ) -> Self {
         fault::catch();
         Self {
-            interpreter: Interpreter::new(space.clone(), clock),
+            interpreter: Interpreter::new(space.clone(), Arc::clone(&clock)),
+            clock,
             table: cache.table(),
             space,
             cache,
@@ -126,9 +134,19 @@ impl Core {
 
     /// The instructions of the block at `pc`. Without any, the first one is for the interpreter.
     pub fn trace(&self, pc: u64, usual: &Usual) -> Trace {
-        // An exclusive store works only once, and the mode that checks does everything twice.
-        let once = |op| matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp);
-        Trace::new(pc, |at| self.word(at), |op| !(self.check && once(op)), self.check, usual)
+        // An exclusive store works only once, and counter reads advance in wall time between
+        // the interpreter and generated code in checking mode.
+        let once = |op, word| {
+            matches!(op, Op::Ldxr | Op::Ldxp | Op::Stxr | Op::Stxp)
+                || (op == Op::Mrs && translate::is_counter_mrs(word))
+        };
+        Trace::new(
+            pc,
+            |at| self.word(at),
+            |op, word| !(self.check && once(op, word)),
+            self.check,
+            usual,
+        )
     }
 
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
@@ -139,6 +157,7 @@ impl Core {
         self.table.control().store(control(t.fpcr), Relaxed);
         self.table.arithmetic(outside, &self.counts);
         self.table.atomic(atomic, self);
+        self.table.ticks(ticks);
         let found = if link.is_none() { self.table.find(pc) } else { None };
         let code = found.unwrap_or_else(|| {
             self.cache.block(&self.table, pc, link, |usual| self.trace(pc, usual))

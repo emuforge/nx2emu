@@ -20,9 +20,9 @@ use nx2_cpu::ThreadContext;
 use crate::core::Core;
 use crate::trace::{Step, Trace, Usual, jump};
 use crate::translate::{
-    self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, WORD_ARITHMETIC, WORD_ATOMIC,
-    WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS, WORD_STACK,
-    WORD_VERSIONS, WORDS,
+    self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, Ticks, WORD_ARITHMETIC,
+    WORD_ATOMIC, WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS,
+    WORD_STACK, WORD_TICKS, WORD_VERSIONS, WORDS,
 };
 use crate::{Counts, Options};
 
@@ -107,6 +107,11 @@ impl Table {
         self.entries[WORD_COUNTS].store(&raw const *counts as u64, Relaxed);
     }
 
+    /// Reads the guest counter ticks. `WORD_CORE` holds the core passed to `function`.
+    pub fn ticks(&self, function: Ticks) {
+        self.entries[WORD_TICKS].store(function as usize as u64, Relaxed);
+    }
+
     /// The host's stack pointer where generated code returns.
     pub fn stack(&self) -> &AtomicU64 {
         &self.entries[WORD_STACK]
@@ -187,6 +192,7 @@ pub struct Cache {
     /// What blocks call and jump to, as in [`translate::Shared`].
     outside: usize,
     atomic: usize,
+    ticks: usize,
     miss: usize,
     look_up: usize,
     rsqrte_lut: usize,
@@ -232,6 +238,7 @@ impl Cache {
             back: start + shared.back,
             outside: start + shared.outside,
             atomic: start + shared.atomic,
+            ticks: start + shared.ticks,
             miss: start + shared.miss,
             look_up: start + shared.look_up,
             rsqrte_lut: start + shared.rsqrte_lut,
@@ -428,6 +435,7 @@ impl Cache {
             look_up: self.look_up as i64 - start,
             outside: self.outside as i64 - start,
             atomic: self.atomic as i64 - start,
+            ticks: self.ticks as i64 - start,
             rsqrte_lut: self.rsqrte_lut as i64 - start,
             recpe_lut: self.recpe_lut as i64 - start,
             tally: tally.as_ref().map(|tally| tally.at as i64 - start),
