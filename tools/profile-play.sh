@@ -215,31 +215,46 @@ if os.path.exists(threads_file):
 if os.path.exists(log_file):
     log = open(log_file, errors="replace").read().splitlines()
     print("\n[GPU Profile & Trace Highlights]")
-    for pat, label, limit in [
-        ("DKB gpu_frame ", "DKB gpu_frame (last 10)", 10),
-        ("DKB gpu_passes ", "DKB gpu_passes (last 6)", 6),
-        ("DKB gpu_pass ", "Slowest DKB gpu_pass lines (last 8)", 8),
-        ("Scheduler per second:", "Scheduler per second (last 6)", 6),
-        ("Render pass ends ", "Render pass end callers (last 16)", 16),
-        ("Submits ", "Submit callers (last 12)", 12),
-        ("Render follower drains ", "Render follower drains/s (last 12)", 12),
-        ("Render follower drain us ", "Render follower drain us/s (last 12)", 12),
-        ("Fence decisions/s:", "Fence decisions/s (last 6)", 6),
-        ("MasterSemaphore waits", "MasterSemaphore waits (last 6)", 6),
-        ("the front slept for:", "GPU split front waits", 4),
-        ("the back slept:", "GPU split back waits", 4),
-        (" ms in ", "GPU split wait breakdown", 16),
-        ("Runtime pipelines", "Runtime pipeline summary", 4),
-        ("Bounded pipeline wait", "Bounded pipeline waits", 4),
-        ("GPURender unlend stats", "GPURender unlend stats", 2),
-        ("Buffer arena:", "Buffer arena stats", 2),
-        ("sampled by its own draw", "Self-sampled target copies", 4),
+    for pat, label, limit, last_block in [
+        ("DKB gpu_frame ", "DKB gpu_frame (last 10)", 10, False),
+        ("DKB gpu_passes ", "DKB gpu_passes (last 6)", 6, False),
+        ("DKB gpu_pass ", "Slowest DKB gpu_pass lines (last 8)", 8, False),
+        ("Scheduler per second:", "Scheduler per second (last 6)", 6, False),
+        ("Render pass ends ", "Render pass end callers (last window)", 20, True),
+        ("Submits ", "Submit callers (last window)", 16, True),
+        ("Render follower drains ", "Render follower drains/s (last window)", 16, True),
+        ("Render follower drain us ", "Render follower drain us/s (last window)", 16, True),
+        ("Fence decisions/s:", "Fence decisions/s (last 6)", 6, False),
+        ("MasterSemaphore waits", "MasterSemaphore waits (last 6)", 6, False),
+        ("the front slept for:", "GPU split front waits", 4, False),
+        ("the back slept:", "GPU split back waits", 4, False),
+        (" ms in ", "GPU split wait breakdown", 18, False),
+        ("Runtime pipelines", "Runtime pipeline summary", 4, False),
+        ("Bounded pipeline wait", "Bounded pipeline waits", 4, False),
+        ("GPURender unlend stats", "GPURender unlend stats", 2, False),
+        ("Buffer arena:", "Buffer arena stats", 2, False),
+        ("sampled by its own draw", "Self-sampled target copies", 4, False),
     ]:
-        matches = [l for l in log if pat in l]
-        if matches:
-            print(f"  -- {label} ({len(matches)} total) --")
-            for m in matches[-limit:]:
-                print(f"    {m}")
+        if last_block:
+            # Extract the last contiguous block of matching lines so the top-ranked callers
+            # (printed first in each descending window) are never truncated off the top.
+            block = []
+            for idx in range(len(log) - 1, -1, -1):
+                if pat in log[idx]:
+                    block.append(log[idx])
+                elif block:
+                    break
+            block.reverse()
+            if block:
+                print(f"  -- {label} ({len(block)} entries) --")
+                for m in block[:limit]:
+                    print(f"    {m}")
+        else:
+            matches = [l for l in log if pat in l]
+            if matches:
+                print(f"  -- {label} ({len(matches)} total) --")
+                for m in matches[-limit:]:
+                    print(f"    {m}")
 
 # 5. perf report (steady-state 35%-95% window by comm+dso and top symbols)
 if os.path.exists(perf_data) and os.path.getsize(perf_data) > 0:
