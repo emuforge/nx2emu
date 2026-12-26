@@ -67,11 +67,21 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::MinPair
         | Op::MaxAcross
         | Op::MinAcross
-        | Op::Logic => true,
-        Op::Mul | Op::MlaMls | Op::AddPair | Op::AddAcross => scale != 0,
+        | Op::Logic
+        | Op::Mul
+        | Op::MlaMls
+        | Op::AddPair
+        | Op::AddAcross
+        | Op::AddLongAcross
+        | Op::Dot
+        | Op::DotElement
+        | Op::AbalAbdl
+        | Op::AddSubHighNarrow
+        | Op::RbitVector
+        | Op::ClsClz
+        | Op::Pmull => true,
         // The host shifts these by a number for each lane, but signed ones of 64 bits.
         Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
-        Op::AddLongAcross => scale == 0 && bit(word, 29),
         Op::Qadd | Op::Qsub => !bit(word, 28) && scale < 3,
         // Of vectors, and not from 64 bits, which the host does not have.
         Op::Qxtn | Op::Qxtun => scale < 2 && !bit(word, 28),
@@ -282,10 +292,12 @@ impl Block {
             | Op::Shll
             | Op::AddSubLong
             | Op::AddSubWide
+            | Op::AbalAbdl
             | Op::Mull
             | Op::MlalMlsl
             | Op::MullElement
-            | Op::MlalMlslElement => {
+            | Op::MlalMlslElement
+            | Op::Pmull => {
                 return self.long(op, word);
             }
             Op::Uzp
@@ -327,6 +339,7 @@ impl Block {
                 | Op::Hadd
                 | Op::Rhadd
                 | Op::Hsub
+                | Op::Dot
         );
         if second {
             self.get(1, m, 0, size);
@@ -620,21 +633,172 @@ impl Block {
                 self.shuffle_words(1, 0, 0x4e);
                 self.packed(0xd4, 0, 1);
             }
-            Op::AddPair => {
-                if size == 8 {
-                    self.packed(0x6c, 0, 1);
-                    self.copy(1, 0);
+            Op::Dot | Op::DotElement => {
+                if op == Op::DotElement {
+                    let index = bits(word, 11, 1) << 1 | bits(word, 21, 1);
+                    let from = self.hold_vector(m, true);
+                    self.sse(0x66, false, 0x0f70, 1, from); // PSHUFD (with REX for xmm8..15)
+                    self.byte(0x55 * index as u8);
                 }
-                if scale == 3 {
-                    self.copy(2, 0);
-                    self.packed(0x6c, 0, 1);
-                    self.packed(0x6d, 2, 1);
-                    self.packed(0xd4, 0, 2);
+                let widen_op = if u { 0x30 } else { 0x20 }; // PMOVZXBW / PMOVSXBW
+                // Low 8 bytes -> 4 x i32 pair-products in xmm2.
+                self.packed_more(widen_op, 2, 0);
+                self.packed_more(widen_op, 3, 1);
+                self.packed(0xf5, 2, 3); // PMADDWD xmm2, xmm3
+                if size == 16 {
+                    // High 8 bytes -> 4 x i32 pair-products in xmm0.
+                    self.code.extend([0x66, 0x0f, 0x73, 0xd8, 8]); // PSRLDQ xmm0, 8
+                    self.code.extend([0x66, 0x0f, 0x73, 0xd9, 8]); // PSRLDQ xmm1, 8
+                    self.packed_more(widen_op, 0, 0);
+                    self.packed_more(widen_op, 1, 1);
+                    self.packed(0xf5, 0, 1); // PMADDWD xmm0, xmm1
+                    self.packed_more(0x02, 2, 0); // PHADDD xmm2, xmm0 -> 4 dot sums
                 } else {
-                    self.packed_more(scale as u8, 0, 1);
+                    self.packed_more(0x02, 2, 2); // PHADDD xmm2, xmm2 -> 2 dot sums
+                }
+                self.get(0, d, 0, size);
+                self.add_lanes(2, 0, 2);
+            }
+            Op::AddSubHighNarrow => {
+                self.get(0, n, 0, 16);
+                self.get(1, m, 0, 16);
+                if bit(word, 13) {
+                    self.subtract_lanes(scale + 1, 0, 1);
+                } else {
+                    self.add_lanes(scale + 1, 0, 1);
+                }
+                if u {
+                    let half = 1_u64 << ((8 << scale) - 1);
+                    let width = 16 << scale;
+                    let word_const =
+                        (0..64 / width).fold(0_u64, |all, k| all | half << (k * width));
+                    self.constant(1, (word_const, word_const));
+                    self.add_lanes(scale + 1, 0, 1);
+                }
+                self.shuffled(0, Self::narrow_mask(scale, true));
+                return self.set_half(d, bit(word, 30));
+            }
+            Op::RbitVector => {
+                self.constant(1, (0x0f0f_0f0f_0f0f_0f0f, 0x0f0f_0f0f_0f0f_0f0f));
+                self.copy(2, 0);
+                self.code.extend([0x66, 0x0f, 0x71, 0xd2, 4]); // PSRLW xmm2, 4
+                self.packed(0xdb, 0, 1); // low nibbles
+                self.packed(0xdb, 2, 1); // high nibbles
+                self.constant(1, (0x0e06_0a02_0c04_0800, 0x0f07_0b03_0d05_0901));
+                self.copy(3, 1);
+                self.packed_more(0, 1, 0); // PSHUFB(lut, lo)
+                self.code.extend([0x66, 0x0f, 0x71, 0xf1, 4]); // PSLLW xmm1, 4
+                self.packed_more(0, 3, 2); // PSHUFB(lut, hi)
+                self.copy(0, 1);
+                self.packed(0xeb, 0, 3);
+            }
+            Op::ClsClz => {
+                let lane = 8 << scale;
+                if !u {
+                    // CLS(x) = CLZ(x ^ (x >>s (lane - 1))) - 1.
+                    self.copy(1, 0);
+                    self.shift_signed(scale, 1, lane - 1);
+                    self.packed(0xef, 0, 1);
+                }
+                // Per-byte CLZ via two nibble lookups: clz(byte) = clz(hi) + (hi == 0 ? clz(lo) : 0).
+                self.constant(1, (0x0f0f_0f0f_0f0f_0f0f, 0x0f0f_0f0f_0f0f_0f0f));
+                self.copy(2, 0);
+                self.code.extend([0x66, 0x0f, 0x71, 0xd2, 4]); // PSRLW xmm2, 4
+                self.packed(0xdb, 0, 1); // xmm0 = lo nibble
+                self.packed(0xdb, 2, 1); // xmm2 = hi nibble
+                self.constant(1, (0x0101_0101_0202_0304, 0x0000_0000_0000_0000));
+                self.copy(3, 1);
+                self.packed_more(0, 1, 2); // xmm1 = clz(hi)
+                self.packed_more(0, 3, 0); // xmm3 = clz(lo)
+                self.zeros(0);
+                self.equal(0, 0, 2); // xmm0 = (hi == 0)
+                self.packed(0xdb, 3, 0); // xmm3 = (hi == 0) ? clz(lo) : 0
+                self.copy(0, 1);
+                self.add_lanes(0, 0, 3); // xmm0 = byte CLZ (0..=8)
+                if scale >= 1 {
+                    // Combine byte pairs -> 16-bit CLZ: hi_clz + (hi_clz == 8 ? lo_clz : 0).
+                    self.copy(1, 0);
+                    self.code.extend([0x66, 0x0f, 0x71, 0xd1, 8]); // PSRLW xmm1, 8 -> hi_clz
+                    self.constant(2, (0x0008_0008_0008_0008, 0x0008_0008_0008_0008));
+                    self.equal(1, 2, 1); // xmm2 = (hi_clz == 8)
+                    self.code.extend([0x66, 0x0f, 0x71, 0xf0, 8]); // PSLLW xmm0, 8
+                    self.code.extend([0x66, 0x0f, 0x71, 0xd0, 8]); // PSRLW xmm0, 8 -> lo_clz
+                    self.packed(0xdb, 0, 2);
+                    self.add_lanes(1, 0, 1); // xmm0 = 16-bit CLZ (0..=16)
+                }
+                if scale == 2 {
+                    // Combine 16-bit pairs -> 32-bit CLZ: hi_clz + (hi_clz == 16 ? lo_clz : 0).
+                    self.copy(1, 0);
+                    self.code.extend([0x66, 0x0f, 0x72, 0xd1, 16]); // PSRLD xmm1, 16 -> hi_clz
+                    self.constant(2, (0x0000_0010_0000_0010, 0x0000_0010_0000_0010));
+                    self.equal(2, 2, 1); // xmm2 = (hi_clz == 16)
+                    self.code.extend([0x66, 0x0f, 0x72, 0xf0, 16]); // PSLLD xmm0, 16
+                    self.code.extend([0x66, 0x0f, 0x72, 0xd0, 16]); // PSRLD xmm0, 16 -> lo_clz
+                    self.packed(0xdb, 0, 2);
+                    self.add_lanes(2, 0, 1); // xmm0 = 32-bit CLZ (0..=32)
+                }
+                if !u {
+                    let one =
+                        [0x0101_0101_0101_0101_u64, 0x0001_0001_0001_0001, 0x0000_0001_0000_0001]
+                            [scale as usize];
+                    self.constant(1, (one, one));
+                    self.subtract_lanes(scale, 0, 1);
+                }
+            }
+            Op::AddPair => {
+                if scale == 0 {
+                    let even = Self::narrow_mask(0, false);
+                    let odd = Self::narrow_mask(0, true);
+                    if size == 16 {
+                        self.shuffled(0, even);
+                        self.packed_more(0, 1, 2);
+                        self.packed(0x6c, 0, 1);
+                        self.sse(0x66, true, 0x0f7e, 0, RDX);
+                        self.sse_3a(true, 0x16, 0, RCX, 1);
+                        self.get(0, n, 0, 16);
+                        self.get(1, m, 0, 16);
+                        self.shuffled(0, odd);
+                        self.packed_more(0, 1, 2);
+                        self.packed(0x6c, 0, 1);
+                        self.copy(1, 0);
+                        self.sse(0x66, true, 0x0f6e, 0, RDX);
+                        self.sse_3a(true, 0x22, 0, RCX, 1);
+                    } else {
+                        self.packed(0x6c, 0, 1);
+                        self.copy(1, 0);
+                        self.shuffled(0, even);
+                        self.shuffled(1, odd);
+                    }
+                    self.add_lanes(0, 0, 1);
+                } else {
+                    if size == 8 {
+                        self.packed(0x6c, 0, 1);
+                        self.copy(1, 0);
+                    }
+                    if scale == 3 {
+                        self.copy(2, 0);
+                        self.packed(0x6c, 0, 1);
+                        self.packed(0x6d, 2, 1);
+                        self.packed(0xd4, 0, 2);
+                    } else {
+                        self.packed_more(scale as u8, 0, 1);
+                    }
                 }
             }
             Op::AddAcross => {
+                if scale == 0 {
+                    self.zeros(1);
+                    self.packed(0xf6, 0, 1); // PSADBW
+                    if size == 16 {
+                        self.shuffle_words(1, 0, 0x4e);
+                        self.packed(0xd4, 0, 1);
+                    }
+                    self.sse(0x66, false, 0x0f7e, 0, RAX);
+                    self.opcode_byte(false, 0x0fb6, RAX, RAX);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_v(d, 0);
+                    return;
+                }
                 if size == 16 {
                     self.shuffle_words(1, 0, 0x4e);
                     self.add_lanes(scale, 0, 1);
@@ -729,10 +893,60 @@ impl Block {
                 return;
             }
             Op::AddLongAcross => {
-                self.zeros(1);
-                self.packed(0xf6, 0, 1); // PSADBW
-                self.shuffle_words(1, 0, 0x4e);
-                self.packed(0xd4, 0, 1);
+                match scale {
+                    0 => {
+                        if !u {
+                            self.constant(1, (0x8080_8080_8080_8080, 0x8080_8080_8080_8080));
+                            self.packed(0xef, 0, 1);
+                            self.only(size, 0);
+                        }
+                        self.zeros(1);
+                        self.packed(0xf6, 0, 1); // PSADBW
+                        self.shuffle_words(1, 0, 0x4e);
+                        self.packed(0xd4, 0, 1);
+                        if !u {
+                            self.sse(0x66, false, 0x0f7e, 0, RAX);
+                            self.lea(
+                                false,
+                                RAX,
+                                super::Address {
+                                    base: RAX,
+                                    index: None,
+                                    offset: -(128 * size as i32),
+                                },
+                            );
+                            self.rr(false, 0x0fb7, RAX, RAX);
+                            self.sse(0x66, false, 0x0f6e, 0, RAX);
+                        } else {
+                            self.only(8, 0);
+                        }
+                    }
+                    1 => {
+                        self.widen(1, u, 0);
+                        if size == 16 {
+                            self.get(1, n, 8, 8);
+                            self.widen(1, u, 1);
+                            self.add_lanes(2, 0, 1);
+                        }
+                        self.shuffle_words(1, 0, 0x4e);
+                        self.add_lanes(2, 0, 1);
+                        self.shuffle_words(1, 0, 0xb1);
+                        self.add_lanes(2, 0, 1);
+                        self.only(4, 0);
+                    }
+                    _ => {
+                        // scale == 2 (4S -> 64-bit sum; 2S is unallocated).
+                        self.widen(2, u, 0);
+                        self.get(1, n, 8, 8);
+                        self.widen(2, u, 1);
+                        self.add_lanes(3, 0, 1);
+                        self.shuffle_words(1, 0, 0x4e);
+                        self.add_lanes(3, 0, 1);
+                        self.only(8, 0);
+                    }
+                }
+                self.set_v(d, 0);
+                return;
             }
             _ => unreachable!("{op:?} is not one that `can` allows"),
         }
@@ -779,7 +993,19 @@ impl Block {
     }
 
     fn multiply(&mut self, scale: u32, to: Reg, from: Reg) {
-        if scale == 1 {
+        if scale == 0 {
+            // 8-bit lane multiply via even/odd PMULLW (clobbers xmm2, xmm3, `from`).
+            self.copy(2, to);
+            self.copy(3, from);
+            self.packed(0xd5, 2, 3); // PMULLW even bytes
+            self.code.extend([0x66, 0x0f, 0x71, 0xf2, 8]); // PSLLW xmm2, 8
+            self.code.extend([0x66, 0x0f, 0x71, 0xd2, 8]); // PSRLW xmm2, 8
+            self.code.extend([0x66, 0x0f, 0x71, 0xd0 | to, 8]); // PSRLW to, 8
+            self.code.extend([0x66, 0x0f, 0x71, 0xd0 | from, 8]); // PSRLW from, 8
+            self.packed(0xd5, to, from); // PMULLW odd bytes
+            self.code.extend([0x66, 0x0f, 0x71, 0xf0 | to, 8]); // PSLLW to, 8
+            self.packed(0xeb, to, 2); // POR to, xmm2
+        } else if scale == 1 {
             self.packed(0xd5, to, from);
         } else {
             self.packed_more(0x40, to, from);
@@ -926,11 +1152,17 @@ impl Block {
         if op == Op::Shll2 {
             scale = bits(word, 16, 7).ilog2() - 3;
         }
+        if op == Op::Pmull && scale == 3 {
+            self.get(0, n, half, 8);
+            self.get(1, m, half, 8);
+            self.code.extend([0x66, 0x0f, 0x3a, 0x44, 0xc1, 0x00]); // PCLMULQDQ xmm0, xmm1, 0
+            return self.set_v(d, 0);
+        }
         if op == Op::AddSubWide {
             self.get(0, n, 0, 16);
         } else {
             self.get(0, n, half, 8);
-            self.widen(scale, u, 0);
+            self.widen(scale, u || op == Op::Pmull, 0);
         }
         if matches!(op, Op::Shll2 | Op::Shll) {
             let lane = 8 << scale;
@@ -956,11 +1188,44 @@ impl Block {
         } else {
             self.get(1, m, half, 8);
         }
-        self.widen(scale, u, 1);
+        self.widen(scale, u || op == Op::Pmull, 1);
         let subtract = if element { bit(word, 14) } else { bit(word, 13) };
         match op {
             Op::AddSubLong | Op::AddSubWide if subtract => self.subtract_lanes(scale + 1, 0, 1),
             Op::AddSubLong | Op::AddSubWide => self.add_lanes(scale + 1, 0, 1),
+            Op::AbalAbdl => {
+                self.subtract_lanes(scale + 1, 0, 1);
+                if scale + 1 == 3 {
+                    self.zeros(1);
+                    self.greater(3, 1, 0);
+                    self.packed(0xef, 0, 1);
+                    self.subtract_lanes(3, 0, 1);
+                } else {
+                    self.packed_more(0x1c + (scale + 1) as u8, 0, 0);
+                }
+                if !bit(word, 13) {
+                    self.get(1, d, 0, 16);
+                    self.add_lanes(scale + 1, 0, 1);
+                }
+            }
+            Op::Pmull => {
+                // scale == 0 (8B -> 8H): 8-bit carryless multiply across 8 x u16 lanes.
+                self.zeros(2);
+                for bit_i in 0..8_u32 {
+                    self.copy(3, 1);
+                    if bit_i != 0 {
+                        self.code.extend([0x66, 0x0f, 0x71, 0xd3, bit_i as u8]); // PSRLW xmm3, bit_i
+                    }
+                    self.code.extend([0x66, 0x0f, 0x71, 0xf3, 15]); // PSLLW xmm3, 15
+                    self.code.extend([0x66, 0x0f, 0x71, 0xe3, 15]); // PSRAW xmm3, 15 (mask)
+                    self.packed(0xdb, 3, 0); // PAND xmm3, xmm0
+                    if bit_i != 0 {
+                        self.code.extend([0x66, 0x0f, 0x71, 0xf3, bit_i as u8]); // PSLLW xmm3, bit_i
+                    }
+                    self.packed(0xef, 2, 3); // PXOR xmm2, xmm3
+                }
+                self.copy(0, 2);
+            }
             _ => {
                 match (scale, u) {
                     (2, true) => self.packed(0xf4, 0, 1),
