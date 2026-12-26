@@ -39,10 +39,10 @@ fetch. A processor that is set up to ignore that byte does the access. How the c
 - Mappings are kept as ranges. The host only gives memory for pages that are written.
 - **Exchanges** of 1 to 16 bytes are one operation of the host, also against plain stores and exchanges of other sizes.
   A plain load or store of 16 bytes is two of 8.
-- **For a recompiler**, `AddressSpace::host_view` reserves the whole 39-bit space in the host and maps the same memory
-  there, with the guest's permissions. A page that the renderer watches cannot be written there, and one that only the
-  graphics card has cannot be read, so generated code faults and does the access the slow way.
-- This needs Linux on x86-64. Everywhere else a slow version with safe code runs, and the tests compare the two.
+- **For a recompiler**, `nx2-mem::fast` runs on Linux (`x86_64` and `aarch64`), Android (`aarch64`), and macOS Apple Silicon (`aarch64`):
+  - On 4 KiB hosts (Linux `x86_64`, Linux `aarch64`, Android `aarch64`), `PhysicalMemory` uses `memfd_create` with `MADV_DONTDUMP`, and `AddressSpace::host_view` reserves the whole 39-bit space (512 GiB) and maps guest pages directly with guest permissions. A page that the renderer watches cannot be written there, and one that only the graphics card has cannot be read, so generated code faults (`SIGSEGV`) and falls back to `AddressSpace` / `Tracker`.
+  - On 16 KiB hosts (macOS Apple Silicon `aarch64`), `PhysicalMemory` uses Mach VM (`mach_make_memory_entry_64` + `mach_vm_map`) and `host_view` coalesces 16 KiB host pages whenever all four constituent 4 KiB guest pages are contiguous and 16 KiB-aligned. In addition, `AddressSpace` maintains exact per-4 KiB `TABLE_FAST_READ_BIT` (bit 63) and `TABLE_FAST_WRITE_BIT` (bit 62) flags in its flat page table (`AddressSpace::fast_table()`) alongside the contiguous physical base (`AddressSpace::phys_base()`), letting the macOS ARM64 JIT perform exact 4 KiB inline Soft-TLB translations without 16 KiB permission-conflict `SIGBUS` traps.
+- On Windows and other unsupported hosts, the `#![forbid(unsafe_code)]` `slow` backend runs with the same interface, and the `compare` test suite verifies `fast` against `slow` on all `fast` targets.
 
 ### Exclusive accesses
 STXR has to fail after another thread has written there, also when the value is the same as before. A list without locks
@@ -58,10 +58,19 @@ relies on it: others can take its head and put it back meanwhile, with another e
   interpreter that is 0.3% more instructions in a game's start, and in generated code 17% more code and roughly 7% more
   time in its most frequent blocks. Dynarmic has the same difference.
 
-## The recompiler
+## The recompilers
 
-`nx2-jit` makes x86-64 code out of blocks of up to 64 instructions, with an emitter of its own. It needs Linux and a
-processor with BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2 and FMA. `nx2emu-dev boot FILE --jit` uses it.
+`nx2-jit` implements two native dynamic recompilers behind `nx2_cpu::Cpu`: a Linux `x86_64`
+recompiler (plus a compiled MME macro JIT in `nx2-jit::macros`) and an ARM64-on-ARM64 passthrough
+recompiler (`crates/nx2-jit/src/arm64/`) for Linux `aarch64`, Android `aarch64`, and macOS Apple
+Silicon (`aarch64-apple-darwin`). Both match `nx2-cpu::Interpreter` and are selected automatically
+by `nx2_core::fastest_cpu()` (or explicitly via `nx2emu-dev boot FILE --jit`).
+
+### Linux x86-64 recompiler
+
+`nx2-jit` makes x86-64 code out of blocks of up to 64 instructions, with an emitter of its own. It
+needs Linux on `x86_64` and a processor with BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2, FMA, and
+F16C.
 
 **Why our own emitter.** Ours and one with Cranelift ran the same blocks in the same small recompiler, on a busy
 computer, three rounds each. In a game's start, ours took 108 to 132 ns to translate an instruction, and Cranelift 7,000 to
@@ -119,6 +128,40 @@ are the safety against it: an operation goes in only together with them.
   operation or a division by zero. All results are the same. `nx2_jit::unsure_flags` says when.
 - When the instructions of a run are used up, NZCV can be old if the program overwrites it before it reads it.
 - A store is seen by other cores later than a load behind it, as Arm allows. The interpreter never shows that.
+
+### ARM64-on-ARM64 passthrough recompiler (`crates/nx2-jit/src/arm64/`)
+
+On `aarch64` hosts (macOS Apple Silicon, Linux ARM64, and Android `arm64-v8a`), `nx2-jit` rewrites
+A64 blocks into native A64 instructions with near-1:1 hardware execution:
+
+- **Register contract:** all 32 NEON/FP registers (`V0..V31`), `NZCV`, `FPCR`, `FPSR`, and 21 hot
+  guest GPRs (`X0..X15`, `X19..X23`) stay 1:1 in hardware registers. `X28` holds the memory base
+  (`host_view` on Linux/Android, `phys_base` on macOS), `X27` holds `&mut ThreadContext`, `X26`
+  holds the per-core 64K-entry lookup table (`&table.entries[0]`, with `fast_table` at `[X26, #-8]`
+  on macOS), `X25` holds the slice budget, and `X16`, `X17`, `X24` are scratch temporaries. Apple's
+  platform register `X18`, host `X29` (FP), host `X30` (LR), and host `SP` are never clobbered.
+- **Verbatim passthrough and GPR remapping:** pure FP, FP16, NEON SIMD, and crypto instructions
+  (gated by runtime `HostFeatures` detection via `sysctlbyname` on macOS and `getauxval` on
+  Linux/Android) emit verbatim; integer instructions touching spilled guest registers (`X16..X18`,
+  `X24..X30`, `SP`) remap operands through the 3 scratch registers while preserving `NZCV`.
+- **Memory fast paths:**
+  - On Linux and Android (4 KiB host pages), loads, stores, pairs, SIMD structures, literal loads,
+    and `LDAR`/`STLR` strip TBI0, bounds-check against 39 bits (guarding out-of-range accesses with
+    a `PROT_NONE` guard page), add `X28` (`host_view`), and execute directly. `SIGSEGV`/`SIGBUS`
+    redirects to `exit_jit` with `EXIT_FAULT` while leaving all resident registers intact.
+  - On macOS Apple Silicon (16 KiB host pages), every memory access runs an `NZCV`-preserving exact
+    4 KiB inline Soft-TLB sequence against `AddressSpace::fast_table()` (checking TBI0, 39-bit
+    bounds, 4 KiB page crossing for multi-byte accesses, and `TABLE_FAST_READ_BIT`/`TABLE_FAST_WRITE_BIT`),
+    then indexes directly into contiguous `PhysicalMemory::Shared` (`phys_base`). Any miss branches
+    to a cold `EXIT_MEM_MISS` stub without triggering a kernel `SIGBUS` signal.
+- **Code cache and chaining:** executable cache clamped to `<= 120 MiB` so every direct branch
+  reaches any block or trampoline in a single `B #imm26`, with macOS `MAP_JIT` +
+  `pthread_jit_write_protect_np` + `sys_icache_invalidate` and Linux/Android `dc cvau`/`ic ivau`
+  cache maintenance, direct two-way block chaining, and lock-free 6-instruction indirect dispatch
+  (`BR`/`BLR`/`RET`).
+- **Clean fallbacks:** exclusives and LSE atomics (`LDXR`/`STXR`/`CAS`/`AtomicOp`), `ISB`,
+  `IC IVAU`, `DC ZVA`, and PAuth/MTE flush resident registers and fall back to
+  `nx2-cpu::Interpreter::step`.
 
 ## Where the facts are from
 

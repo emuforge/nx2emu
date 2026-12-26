@@ -26,6 +26,7 @@ else may be done with it (`k_memory_block.h`).
 
 | What | Value | From |
 |---|---|---|
+| backing physical pool (`MEMORY_SIZE`) | 20 GiB (12 GiB console RAM + 8 GiB graphics server headroom; host pages allocated on first write) | `nx2-kernel`, row N80 in Lichii |
 | memory for applications | 9809 MiB | `k_system_control.cpp`, for a console with 12 GiB |
 | what a program may use of it | all but what its metadata sets aside | row N37: it is not limited to the size of the heap region |
 | the region for the program's own placing (`GetInfo` 29 and 30) | the upper half of the alias region | row N7, a guess in Lichii |
@@ -33,13 +34,21 @@ else may be done with it (`k_memory_block.h`).
 | the step of mappings (33) | 4 KiB | row N8, a guess in Lichii |
 | page tables in use (17) | 0 | a guess of nx2emu |
 
+On 16 KiB-page hosts (macOS Apple Silicon), `crates/nx2-kernel/src/pages.rs` (`Pool::take_aligned`)
+aligns fresh physical allocations of 16 KiB or more to the target virtual address modulo 16 KiB so
+interior guest pages coalesce into contiguous 16 KiB host pages without wasting the small 4 to
+12 KiB alignment gaps (which are returned to the free pool).
+
 Lichii gives two games other values for the alias region and the remote memory, by their program IDs. nx2emu gives
 all games the same.
 
 ## Threads
 
-There are six cores for a program, and one thread of the host runs each. A system call returns to the kernel's
-loop, so a thread that waits is an entry in a table and takes no thread of the host.
+There are six cores for a program (`CORES = 6`), and one thread of the host (`core 0` through
+`core 5`) runs each. On Linux, each core thread applies `nx2_types::affinity::pin_cpu_core` to keep
+guest cores off the dedicated GPU pipeline cores and within the primary L3 cache domain on
+8+-core CCDs. A system call returns to the kernel's loop, so a thread that waits is an entry in a
+table and takes no thread of the host.
 
 - A core runs the first thread of the best priority in its queue. A thread that becomes ready with a better
   priority takes the core.

@@ -2,78 +2,150 @@
 
 ## Starting a game
 
-nx2emu opens `.nx` and `.nup` files. The file is only read. No firmware, key file or font of the console is needed.
+nx2emu opens `.nx` and `.nup` files directly without unpacking them, and only reads the file.
+Loose folders, `.nsp`, `.xci`, and `.nca` files are refused, and there is no decryption or key
+handling code. No console firmware, key file, or system font is needed.
 
-- **File dialog:** start `nx2emu` without arguments.
+- **File picker:** start `nx2emu` with no game path.
 - **Command line:** `nx2emu path/to/game.nx [options]`
 
-Until the game's first picture the window shows the game's name, the seconds since the start, and how many programs were
-compiled for the graphics card. The game waits for each program that it uses for the first time. When one takes more than two
-seconds, a line under the last picture says so. What was compiled is kept in the data folder for the
-next start.
+Until the game's first frame arrives, the window displays the title name, elapsed seconds, and how
+many graphics programs have been compiled. When a shader pipeline blocks drawing for more than two
+seconds, a status line appears under the last picture. Compiled shaders and driver pipeline caches
+are saved in the data folder for subsequent starts.
 
 | Option | Effect |
 |---|---|
-| `--data-dir DIR` | Another data folder |
-| `--fullscreen` | Starts in full screen and keeps the setting |
-| `--volume N` | Volume for this run, `0` to `100` |
-| `--log LEVEL` | `off`, `error`, `warn`, `info` (default), `debug`, `trace` |
-| `--frames N` | Ends after `N` pictures |
-| `--screenshot-at N`, `--screenshot-dir DIR` | Saves a screenshot at picture `N`, and where screenshots go |
-| `--control[=PATH]` | A socket through which programs control the game |
-| `--version`, `--help` | The version, and all options |
+| `--data-dir DIR` | Use a custom data folder |
+| `--fullscreen` | Start in full screen and save the setting |
+| `--volume N` | Set output volume for this run (`0` to `100`) |
+| `--log LEVEL` | Set log level: `off`, `error`, `warn`, `info` (default), `debug`, `trace` |
+| `--frames N` | Exit automatically after `N` presented pictures |
+| `--screenshot-at N`, `--screenshot-dir DIR` | Save a screenshot at picture `N`, and set the screenshot folder |
+| `--control[=PATH]` | Open a control socket for external automation |
+| `--version`, `--help` | Print version information or all command-line options |
 
-The status at the end is `0`, `1` when the game did not start, `2` when the command line is wrong, or `3` when the game
-stopped with an error. The reason is on standard error, and in the window when the game ran.
+Exit codes are `0` on normal exit, `1` when the game failed to open or start, `2` on invalid
+command-line arguments, and `3` when the running machine stopped with an error. Error details are
+printed to standard error and shown in the window when a game was running.
 
 ## Controls
 
-The first player has the keyboard and the first gamepad, the players 2 to 4 the next gamepads. The menu's **Controls** page
-changes each button, also while a game runs.
+Player 1 is bound to the keyboard and the first gamepad; players 2 through 4 use additional
+gamepads, hot-plugged at any time. The **Controls** page in the menu remaps every button and axis
+while a game is running. On mobile platforms, `forge-app` provides portrait and landscape touch
+overlays matching the Switch 2 controller layout.
+
+### Hotkeys
 
 | Key | Action |
 |---|---|
-| `F1`, `Escape`, or a gamepad's Guide button | Opens or closes the menu. The game stands still behind it |
-| `F11`, `Alt+Enter`, or a double click | Full screen |
-| `F12` | Saves a screenshot |
+| `F1`, `Escape`, or gamepad `Guide` | Open or close the menu overlay (pauses the console and its clock) |
+| `F11`, `Alt+Enter`, or double-click | Toggle full screen |
+| `F12` | Save a screenshot |
 
-| Console | Gamepad, by position | Keyboard |
-|---|---|---|
-| A, B, X, Y | East, south, north, west | `X`, `Z`, `V`, `C` |
-| L, R | Shoulder buttons | `1`, `2` |
-| ZL, ZR | Triggers | `Q`, `E` |
-| Plus, Minus | Start, Select | `Enter`, `Backspace` |
-| Directions | D-pad | Arrow keys |
-| Left stick, right stick | Sticks | `W A S D`, `I J K L` |
-| Sticks pressed | Sticks pressed | `F`, `H` |
+### Controller buttons and axes
 
-There are no savestates, no fast forward and no reset button. **Reset game** in the menu turns the console off and on.
+nx2emu exposes 16 digital buttons and 4 analog stick axes (`left_x`, `left_y`, `right_x`,
+`right_y`), mapped by physical position on standard gamepads (so `A` is East and `B` is South):
+
+| Console control | Mapping name | Gamepad (by position) | Default keyboard |
+|---|---|---|---|
+| A, B, X, Y | `a`, `b`, `x`, `y` | East, South, North, West | `X`, `Z`, `V`, `C` |
+| Left stick press, Right stick press | `left_stick`, `right_stick` | `L3`, `R3` | `F`, `H` |
+| L, R | `l`, `r` | `L1`, `R1` (shoulders) | `1`, `2` |
+| ZL, ZR | `zl`, `zr` | `L2`, `R2` (triggers) | `Q`, `E` |
+| Plus, Minus | `plus`, `minus` | `Start`, `Select` | `Enter`, `Backspace` |
+| D-pad | `left`, `up`, `right`, `down` | D-pad | Arrow keys |
+| Left stick | `left_stick_left`/`right`/`down`/`up` | Left stick (`left_x`, `left_y`) | `W A S D` |
+| Right stick | `right_stick_left`/`right`/`down`/`up` | Right stick (`right_x`, `right_y`) | `I J K L` |
+
+There are no savestate hotkeys, no fast-forward toggle, and no rewind buffer (nx2emu is a live
+core). **Reset game** in the menu shuts down and restarts the console.
 
 ## Settings
 
-Besides forge-app's settings (full screen, aspect, integer scaling, VSync, FPS, volume):
+Alongside `forge-app`'s standard display and audio settings (full screen, aspect ratio, integer
+scaling, VSync, on-screen FPS, volume), `apps/nx2emu` defines 7 core settings in a single flat
+list:
 
-| Setting | Values | Applies |
-|---|---|---|
-| Console in its dock | On (default): the game draws for a TV. Off: for the console's own screen, in fewer pixels. A game can show black for a second or two while it changes | At once, for this game |
-| FPS limit | The most pictures a second: Off (default), 30, 40, 60 | At once, for this game |
-| Anisotropic filter | Textures seen at an angle. Automatic (default): as the game asks, and more above Native. Game: as it asks. 2x to 16x: more than it asks for | After a reset, for all games |
-| Graphics memory | Normal (default): leaves room for other programs. High: up to nearly all of the card's memory | After a reset, for all games |
-| Don't wait for shaders | On (default): what needs a program that is still compiled can be missing for a few pictures. Off: the game waits | After a reset, for all games |
+| Setting key | Menu label | Values (default bold) | Applies | Scope | Menu visibility |
+|---|---|---|---|---|---|
+| `render_scale` | Resolution | `1/2`, `3/4`, **Native**, `1.5x` | After reset | All games | Hidden (fixed to `Native` in standalone) |
+| `docked` | Console in its dock | Off, **On** | Live | Per game | Shown |
+| `fps_limit` | FPS limit | **Off**, `30`, `40`, `60` | Live | Per game | Shown |
+| `anisotropy` | Anisotropic filter | **Automatic**, `Game`, `2x`, `4x`, `8x`, `16x` | After reset | All games | Shown |
+| `texture_compression` | Texture compression | `Off`, **BC3** | After reset | All games | Hidden (`BC3` used under 20 GiB VRAM) |
+| `memory_use` | Graphics memory | **Normal**, `High` | After reset | All games | Shown |
+| `async_shaders` | Don't wait for shaders | Off, **On** | After reset | All games | Shown |
+
+Notes on individual settings:
+
+- **Console in its dock (`docked`):** On runs the game in TV mode; Off switches to handheld mode
+  (capped at `1920x1080` in the display compositor). Toggling this live notifies the applet
+  operation mode immediately; a title may show black briefly while resizing swapchains.
+- **FPS limit (`fps_limit`):** Caps presentation rate in `nx2-gpu`'s `Display` pacer (`Off` leaves
+  pacing to the game's own presentation interval).
+- **Anisotropic filter (`anisotropy`):** `Automatic` follows the game at native scale and increases
+  filtering above native; `Game` always follows the sampler; `2x` to `16x` overrides the sampler.
+- **Graphics memory (`memory_use`):** `Normal` (conservative) leaves headroom for the host desktop;
+  `High` (aggressive) allows the renderer to retain more GPU memory before evicting caches.
+- **Don't wait for shaders (`async_shaders`):** When On, draws whose graphics pipeline is still
+  compiling are skipped briefly instead of stalling gameplay; when Off, every draw waits for its
+  pipeline.
+- **Hidden settings (`render_scale`, `texture_compression`):** Both exist in `SETTINGS` and in
+  `nx2-core`, but `shows_setting` currently hides them in standalone mode while non-native
+  rescaling edge cases are resolved and because cards under 20 GiB VRAM always recompress ASTC to
+  BC3. Both remain directly configurable via `nx2emu-dev` ([Development](development.md)).
 
 ## Data folder
 
-`$XDG_DATA_HOME/nx2emu` or `~/.local/share/nx2emu`.
+On Linux, the default data folder is `$XDG_DATA_HOME/nx2emu` (or `~/.local/share/nx2emu`). On
+macOS and Windows, `forge-app` uses the standard per-user application data location (overrideable
+with `--data-dir DIR`).
 
 | Path | Contents |
 |---|---|
-| `settings.txt`, `controls.txt` | Settings and controls. Without the file, the defaults |
-| `games/` | Settings that are kept for a game |
-| `saves/<program>/` | Saved games, as [Saves](hw/saves.md) says |
-| `screenshots/` | Screenshots |
-| `programs/<program>/` | Programs that were compiled for the graphics card. Without it they are compiled again |
+| `settings.txt`, `controls.txt` | Global settings and button mappings (defaults used if absent) |
+| `games/` | Per-game settings overrides |
+| `saves/<program>/` | Atomic per-title console saves ([Saves](hw/saves.md)) |
+| `screenshots/` | Saved PNG/JPEG screenshots |
+| `programs/<program>/` | Persistent shader translations and driver pipeline cache (safe to delete) |
+
+On Linux (non-Android), nx2emu also isolates NVIDIA's driver shader disk cache before loading
+Vulkan by setting `__GL_SHADER_DISK_CACHE_PATH` to `$XDG_CACHE_HOME/nx2emu/nvidia` (or
+`~/.cache/nx2emu/nvidia`) and `__GL_SHADER_DISK_CACHE_SIZE` to 10 GiB, unless either environment
+variable is already set by the user.
 
 ## Platforms
 
-Linux on x86-64, with a graphics card and a driver for Vulkan 1.3. When the card or the driver lacks something, nx2emu does
-not start, and names what is missing on each card.
+- **Linux (`x86_64` and `aarch64`, glibc 2.28+ and musl):** Primary desktop platform. Requires a
+  Vulkan 1.3 GPU and driver (missing device features or extensions are reported clearly per card).
+  Uses the native x86-64 JIT (requiring BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2, FMA, and F16C)
+  or ARM64-on-ARM64 passthrough JIT, 4 KiB fastmem (`nx2-mem`), L3 CCD thread pinning, and
+  zero-copy external-memory frame sharing (`Screen::share`) when the window and renderer run on the
+  same Vulkan device.
+- **macOS (`arm64`, Apple Silicon, macOS 12+):** Runs natively with the ARM64-on-ARM64 passthrough
+  JIT (`MAP_JIT`), an exact 4 KiB inline Soft-TLB over contiguous guest RAM (`nx2-mem` Mach VM
+  backing), and Vulkan over bundled MoltenVK (`libMoltenVK.dylib`) with Metal portability handling.
+- **Windows (`x86_64`, MSVC):** Requires a Vulkan 1.3 GPU and driver. The portable release ships
+  with the static MSVC CRT. Note: the x86-64 JIT and fastmem backends are currently Linux-only, so
+  Windows runs the A64 interpreter (`nx2-cpu`) and safe memory backend (`nx2-mem::slow`) until a
+  Windows JIT/fastmem backend is added.
+- **Android (`arm64-v8a`):** Uses the ARM64-on-ARM64 passthrough JIT, 4 KiB AArch64 fastmem,
+  Vulkan 1.3, and `forge-app` touch controls.
+
+## Using the `forge-c` live core (`nx2emu-core`)
+
+`apps/nx2emu-core` exports the emuforge C ABI (`forge-c` v0.2) as a shared library
+(`libnx2emu_core.so` on Linux/Android, `libnx2emu_core.dylib` on macOS, `nx2emu_core.dll` on
+Windows) so external front ends such as `emuforge/frontend` can load nx2emu dynamically. The core
+library embeds:
+
+- the brand-free Switch 2 controller SVG (`assets/controller/nx2emu-controller.svg`),
+- the 16-button, 2-stick normalized layout TOML (`assets/controller/nx2emu-layout.toml`),
+- the application icon PNG, and
+- canonical title identification (`identify`) for `.nx` and `.nup` files.
+
+Because nx2emu is a live core (`Pace::Own`) requiring Vulkan 1.3, there is no libretro adapter and
+no WebAssembly build.

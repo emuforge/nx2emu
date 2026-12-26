@@ -1,40 +1,53 @@
 # Features
 
-nx2emu has the
-[base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base)
-that every emuforge core has, and emulates the Nintendo Switch 2's hardware. **State** is
-*done*, *planned*, *to be surveyed*, or *not for this console* with the reason.
+nx2emu targets the
+[base](https://github.com/emuforge/harness/blob/main/guides/commandments.md#the-base) that every
+emuforge core shares and emulates the Nintendo Switch 2's hardware. **State** is *done*, *in
+progress*, *planned*, or *not for this console* with the reason.
 
 ## The base
 
 | Feature | State |
 |---|---|
-| One binary with standard wrapping: standalone, `--core`, C API and libretro | planned |
-| A game from its file on the command line, and the base's options | planned |
-| The menu overlay, from forge: pause, savestates, controls, settings, reset and quit | planned |
-| Window and fullscreen, aspect ratio, VSync, frame rate on screen, screenshots | planned |
-| Sound and volume | planned |
-| Gamepads on every port, plugged in at any time, and the keyboard | planned |
-| Standard button mapping, with every control able to be mapped again | planned |
-| The console's own saves | planned |
-| Ten savestate slots for each game, with pictures, and starting from a state | planned |
-| Settings kept between runs, and changed while a game runs | planned |
-| Rewind and fast forward, from forge | *not for this console*: it is a live core with its own threads |
-| What the base has for some consoles (3D picture options, widescreen, rumble, disc speed, CPU choice, host performance) | to be surveyed |
+| Standalone app (`apps/nx2emu`) with window, menu, sound, gamepads, and hotkeys | done |
+| Shared `forge-c` v0.2 live core (`apps/nx2emu-core`) with embedded controller SVG, layout TOML, icon, and canonical `identify` | done |
+| Single multi-mode binary (`--core` alongside standalone) | planned |
+| Libretro core | *not for this console*: live `Pace::Own` Vulkan 1.3 core |
+| WebAssembly build | *not for this console*: live multi-threaded Vulkan 1.3 core |
+| Opening a game directly from the command line or file picker with base CLI options | done |
+| Menu overlay (`forge-menu`): pause, controls, settings, reset, and quit | done |
+| Window and fullscreen, aspect ratio, integer scaling, VSync, on-screen FPS, screenshots | done |
+| Sound output (`48 kHz` / `32 kHz` mixer + Opus) and volume | done |
+| Gamepads on ports 1 to 4 (hot-plugged), keyboard, and mobile touch overlays | done |
+| Standard emuforge button mapping with live per-control remapping | done |
+| Persistent atomic per-title console saves (`saves/<program>/`) | done |
+| Ten savestate slots with thumbnails and `--state` startup | planned ([Savestates](savestates.md)) |
+| Flat settings kept between runs, applied live where possible | in progress (5 of 7 exposed in menu; `render_scale` and `texture_compression` hidden in standalone) |
+| Rewind and fast forward | *not for this console*: live core with its own threads (`Pace::Own`) |
+| 3D picture options (render scale, anisotropic filtering, graphics memory budget, async shaders) | in progress (anisotropic filtering, graphics memory, and async shaders done; render scale hidden in standalone) |
+| Controller rumble | planned |
+| Disc drive speed | *not for this console*: Switch 2 uses solid-state game cards and flash storage, not an optical drive |
+| CPU backend selection (`--cpu`) | planned (`nx2-core::fastest_cpu` selects JIT automatically where supported; `nx2emu-dev` provides `--jit` / `--check-jit`) |
+| Host performance profile / thread pinning | done (Linux L3 cache-domain and physical-core thread pinning in `nx2-types::affinity`) |
 
 ## The console's hardware
 
 | Hardware | State |
 |---|---|
-| `.nx` and `.nup` files | planned |
-| Each region | *not for this console*: games are not tied to one |
-| Six ARM cores, the graphics processor with mesh shaders, sound, video decoding | planned |
-| The Joy-Con 2, the Pro Controller, motion and rumble | planned |
+| `.nx` (v0.2/v0.3) and `.nup` (v1) game containers, `main.npdm`, NSO (LZ4 and ZBIC), RomFS, NACP | done |
+| Console regions | *not for this console*: Switch 2 titles are not region-locked (profile region/language is configurable in services) |
+| Six A64 CPU cores (`nx2-cpu` interpreter; `nx2-jit` x86-64 and ARM64-on-ARM64 passthrough JITs; `nx2-mem` fastmem and 4 KiB macOS Soft-TLB) | in progress (Linux x86-64, Linux/Android ARM64, and macOS Apple Silicon JITs done; Windows x86-64 JIT planned) |
+| Switch 2 HLE kernel (`nx2-kernel`) and system/graphics services (`nx2-services`) | in progress (core boot, memory, IPC, filesystem, saves, graphics sessions, audio, video, HID, and applet services implemented; secondary services ongoing) |
+| Graphics front end (GPFIFO, MME macros, 3D/Compute/2D/DMA engines, QMD v3.0, sparse GMMU/SMMU, `PresentPacer`) | done |
+| Maxwell and Ampere shader recompiler (`nx2-shader-lichii`, safe Rust) | done (compute, vertex, tessellation, geometry, task, mesh, and fragment stages) |
+| Vulkan 1.3 hardware renderer (`nx2-lichii`) with split pipeline, descriptor buffers, shader/pipeline caches, and MoltenVK portability | done |
+| Sound processor mixer (`nx2-audio`) and hardware Opus (`hwopus` / `hwacod`) | done |
+| Hardware video decoding (`nx2-video`: AV1, H.264/AVC, VP9) | in progress (AV1, H.264, and VP9 done; HEVC and VP8 emit blank fallback frames) |
+| Joy-Con 2 and Pro Controller buttons and dual sticks | done |
+| Motion sensors (gyroscope/accelerometer), HD rumble, NFC/amiibo, local wireless / network | planned |
 
 ## Extras
 
-Everything else is an
-[extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras):
-an optional crate that plugs in. The plug points that nx2emu has are named here.
-There are none yet. Playing back movies to test
-the core is the lab's work.
+Everything outside the base is an
+[extra](https://github.com/emuforge/harness/blob/main/guides/commandments.md#extras): an optional
+crate that plugs in without changing the core. nx2emu has no extras or extra plug points yet.

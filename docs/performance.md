@@ -1,0 +1,105 @@
+# Performance
+
+How nx2emu achieves high throughput across CPU, GPU, memory, and media decoding without altering
+guest-visible behavior, how equivalence is verified, and how to reproduce headless benchmarks.
+
+Per-game frame rates and compatibility outcomes belong in the
+[compatibility database](https://emuforge.org/emulators/nx2emu/compatibility/), never here.
+
+## Optimization architecture
+
+| Area | Optimization | Why output stays equivalent |
+|---|---|---|
+| GPU pipeline | **Four-stage split GPU pipeline** (`graphics` -> `draws` -> `GPURender` -> `VulkanWorker`) plus `GPUSnapshot` and `GPUFencingThread`, connected by a lock-free 1024-slot SPSC ring (`nx2_render_follower`) with cache-line-padded atomics and short spin-then-park wakeups (`30 us` engine / `40 us` render) | Front-to-back hazard tracking (`Writes`) and `Semaphores` serialize list dependencies; synchronous `Lent` calls drain `GPURender` whenever guest-visible readbacks or cross-thread state transitions occur |
+| GPU draw/dispatch | **Unlent draws, clears, and compute dispatches** with `RenderInlineRing` deferred uniform streaming, `UniformStreamReuse` for clean uniform slots, and asynchronous command-list page copies (`SharedListPages`) | `draws` snapshots draw parameters and modified inline uniform bytes before posting; `GPURender` applies them in strict FIFO order on its exclusive `RenderUniformResolver` and staging pool |
+| Shaders and pipelines | **1:1 safe-Rust shader recompiler (`nx2-shader-lichii`)**, parallel background shader/pipeline compilation pool, persistent on-disk shader and pipeline caches (`ShaderCacheWriter`, `VK_KHR_pipeline_binary`), and isolated Linux NVIDIA shader disk cache (`__GL_SHADER_DISK_CACHE_PATH`, 10 GiB limit) | Cache entries are keyed by shader bytecode hashes, pipeline state, and device/driver capabilities; stale or mismatched entries are discarded and recompiled cleanly |
+| Vulkan descriptors and presentation | **Native `VK_EXT_descriptor_buffer`** (`DescriptorBufferRing`, falling back to push descriptors or update-after-bind pools where unsupported) and Unix zero-copy external-memory frame sharing (`Screen::share` via `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd`) | Descriptor buffers carry the exact same binding addresses and descriptors with lower driver CPU overhead; `Screen::share` displays the exact presented Vulkan image without a GPU-to-CPU copy |
+| Thread scheduling | **L3 cache-domain and physical-core thread pinning** (`nx2-types::affinity`) on Linux: dedicates physical cores (exclusive of SMT siblings) to `graphics`, `draws`, and `GPURender`, keeps `core 0..5` in the same primary L3 domain on 8+-core CCDs, and offloads `VulkanWorker` to the secondary L3 domain on multi-CCD CPUs | Changes only host OS core affinity (`sched_setaffinity`); eliminates cross-CCD L3 cache traffic and involuntary preemption spikes without altering synchronization semantics |
+| x86-64 CPU JIT | **Custom low-latency x86-64 emitter (`nx2-jit`)** using BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2, FMA, and F16C: 64-instruction trace blocks, register caching (8 GPR + 12 SIMD), dead-flag elimination, hot-path trace recompilation after 4,096 runs, host call/return prediction, 39-bit fastmem (`host_view`), and compiled MME macros (`nx2-jit::macros`) | Exact NaN, underflow, and denormal edge cases fall back to `nx2-cpu::Interpreter`; `SIGSEGV` fastmem faults unwind exact pre-instruction registers for `Tracker` readbacks, write-tracking, and guest faults |
+| ARM64-on-ARM64 JIT and fastmem | **1:1 ARM64 passthrough JIT (`nx2-jit::arm64`)** on Linux, Android, and macOS Apple Silicon: keeps `V0..V31`, `NZCV`, `FPCR`, `FPSR`, and 21 GPRs (`X0..X15`, `X19..X23`) in hardware, emits FP/FP16/NEON/crypto verbatim, chains blocks directly via 1-instruction `B #imm26` inside a `<= 120 MiB` cache, and uses lock-free 6-instruction indirect dispatch (`shared_lookup`) | Spilled guest registers are remapped with 3 scratch registers preserving `NZCV`; exclusives, LSE atomics, `ISB`, `IC IVAU`, `DC ZVA`, and PAuth/MTE fall back cleanly to `nx2-cpu::Interpreter` |
+| macOS 16 KiB memory fast path | **Exact 4 KiB inline Soft-TLB + zero-signal `EXIT_MEM_MISS`** on macOS Apple Silicon (`nx2-jit::arm64` + `nx2-mem::fast`): looks up per-4 KiB `TABLE_FAST_READ_BIT` (bit 63) and `TABLE_FAST_WRITE_BIT` (bit 62) directly in `AddressSpace::fast_table()`, maps straight into contiguous `PhysicalMemory::Shared` (`phys_base`), and pairs with 16 KiB phase-aligned physical allocation in `nx2-kernel::pages::Pool::take_aligned` | Avoids 16 KiB host-page permission conflicts (such as 4 KiB thread stacks adjacent to guard pages or `.rodata`/`.data` boundaries) that would otherwise trigger millions of `SIGBUS` kernel traps, while preserving exact 4 KiB read/write/GPU-tracker semantics |
+| Video decoding | **Multi-threaded frame-pipelined AV1 decoding (`nx2-video`)** via `glycin-ng-rav1d` with `asm` enabled (up to 6 threads, 4-frame pipeline delay) plus 16-sample auto-vectorized NV12 UV interleaving | `PendingPts` preserves display-order timestamps across delayed frames without dropping or reordering pictures |
+
+## How equivalence is verified
+
+Every optimization is gated by automated verification suites before acceptance:
+
+1. **CPU and JIT lockstep verification:**
+   - `cargo test -p nx2-jit` runs 4,000 random blocks, 2,000 random control-flow programs, 2,000
+     loops, self-modifying 6-core code, cache-reset stress, and 32 multi-threaded ARM memory-model
+     `litmus` tests against `nx2-cpu::Interpreter` on both `x86_64` and `aarch64`.
+   - `nx2emu-dev boot FILE --check-jit` executes every block in both `nx2-jit` and
+     `nx2-cpu::Interpreter` and panics on the first register, flag, store, or exit mismatch.
+2. **Memory backend parity:**
+   - `cargo test -p nx2-mem` runs the `compare` suite verifying `nx2-mem::fast` (including
+     `host_view`, `fast_table` 4 KiB permission bits, 16 KiB macOS coalescing, watch traps, and
+     read-back traps) bit-for-bit against the pure-safe `nx2-mem::slow` reference backend.
+3. **Validated Vulkan trace replays:**
+   - `nx2emu-dev replay TRACE --frames DIR` runs with `VK_LAYER_KHRONOS_validation` enabled by
+     default and asserts zero validation errors (`VUID`s) and zero panics across synthetic and
+     captured `.lxtrace` workloads.
+   - Comparing rendered PNG outputs with and without split/unlent paths checks for `max_diff = 0`
+     pixel parity on deterministic `.lxtrace` replays.
+4. **Static and agnostic checks:**
+   - `tools/check.sh` runs formatting, strict clippy (`-D warnings`), workspace tests,
+     `tools/agnostic.sh` (ensuring no title-specific optimizations or unsafe escapes), `cargo deny`,
+     and `forge-docs check .`.
+
+## Reproducing benchmarks
+
+Always build with the standard release profile (`cargo build --release`), record the commit SHA,
+host CPU, GPU, driver version, and operating system, and run each measurement sequentially on an
+idle machine.
+
+### Headless graphics trace replay benchmark
+
+Warm the shader cache once, then time the second run with validation and PNG readback disabled:
+
+```text
+cargo build --release -p nx2emu-dev
+
+# Cold warm-up pass (populates cache folder)
+target/release/nx2emu-dev replay path/to/recording.lxtrace \
+  --frames /tmp/bench-frames --times --no-validation --cache /tmp/bench-cache
+
+# Warm timed pass
+target/release/nx2emu-dev replay path/to/recording.lxtrace \
+  --frames /tmp/bench-frames --times --no-validation --cache /tmp/bench-cache
+```
+
+Add `--card-times FROM-TO` to measure GPU-side duration between two frame indices, or `--card NAME`
+to pin a specific Vulkan device on multi-GPU systems.
+
+### Headless boot benchmark
+
+To measure end-to-end CPU, kernel, services, audio/video, and GPU frame pacing on your own `.nx`
+or `.nup` title with a repeatable input script:
+
+```text
+target/release/nx2emu-dev boot path/to/game.nx \
+  --jit --frames /tmp/boot-frames --every 600 \
+  --cache /tmp/boot-cache --times /tmp/boot-times.txt \
+  --inputs path/to/script.inputs --seconds 120
+```
+
+`--times` records the monotonic clock start and every presented frame timestamp so median, p95,
+p99, and frame-rate statistics can be computed offline without perturbing frame pacing.
+
+### Whole-app frame timing
+
+In standalone `nx2emu`, setting `NX2EMU_TIMES=/tmp/app-times.txt` logs clock start, frame ready,
+and `shown` presentation timestamps across the full `forge-app` presentation loop (including
+`Screen::share` zero-copy or CPU readback).
+
+## What these measurements do not show
+
+- **No cross-project comparisons:** benchmarks compare one nx2emu commit or configuration against
+  another on the same machine, never against other emulators.
+- **No automatic CI speed gate yet:** headless replay and boot benchmarks require local Vulkan
+  hardware and (for boot benchmarks) the developer's own game files; an automated cross-commit
+  speed standard on self-contained synthetic workloads is planned (Commandment 8).
+- **Warm vs cold shader compilation:** `--cache` runs measure steady-state throughput after
+  pipelines are cached; cold-start stutter depends strongly on host GPU driver compiler speed and
+  CPU thread count.
+- **Windows x86-64 performance:** Windows currently executes on `nx2-cpu::Interpreter` and
+  `nx2-mem::slow`, so Linux/macOS/Android JIT measurements do not apply to Windows builds yet.

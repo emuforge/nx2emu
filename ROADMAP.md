@@ -1,16 +1,40 @@
 # Roadmap
 
-Where nx2emu is going. `docs/status.md` says where it is.
+Where nx2emu is going. [Status](docs/status.md) says where it is today.
 
-1. **The reference:** the base built and run, with recordings of its calls and of what its graphics processor consumes.
-2. **Two tracks side by side:** the console's processor, kernel and services until a game opens the graphics server;
-   and the graphics processor, shaders and renderer from recorded frames.
-3. **The first command list** from our own boot, then the first picture, menus with input, sound and movies.
-4. **In game,** then a second game that nothing was tuned for.
-5. **Speed** on modest hardware.
-6. **The rest of the base,** the lab, documentation, a logo, and the first results.
-7. **More platforms.**
+## Completed milestones
 
-It is complete when it keeps all of
+1. **Formats, memory, and A64 reference core:** `.nx`/`.nup`/NSO/ZBIC readers (`nx2-formats`),
+   atomic guest memory (`nx2-mem` `fast` and `slow`), and the 265-op A64 interpreter (`nx2-cpu`).
+2. **HLE kernel, services, audio, and video:** 6-core scheduler, 39-bit address space, CMIF/TIPC
+   IPC, atomic per-title saves, 5 ms audio mixer (`nx2-audio`) + `hwopus`/`hwacod`, and
+   AV1/H.264/VP9 video decoding (`nx2-video`).
+3. **GPU front end, safe-Rust shader recompiler, and Vulkan 1.3 renderer:** GPFIFO/MME/QMD front
+   end (`nx2-gpu`), 1:1 safe-Rust Maxwell/Ampere shader recompiler (`nx2-shader-lichii`), and
+   Vulkan 1.3 renderer (`nx2-lichii`) with native `VK_EXT_descriptor_buffer` and persistent caches.
+4. **Split GPU pipeline and native JITs:** concurrent `graphics` -> `draws` -> `GPURender` ->
+   `VulkanWorker` pipeline with unlent draws/dispatches and L3 CCD pinning; Linux `x86_64` JIT
+   (AVX2/FMA/F16C) and ARM64-on-ARM64 passthrough JIT for Linux/Android (4 KiB fastmem) and macOS
+   Apple Silicon (4 KiB inline Soft-TLB + MoltenVK).
+5. **Standalone app, `forge-c` live core, controller art, and CI packaging:** `apps/nx2emu`,
+   `apps/nx2emu-core`, Switch 2 controller SVG/layout, mobile touch controls, and cross-platform CI
+   packaging (Linux glibc/musl `x86_64`/`aarch64`, Android `arm64`, macOS `arm64`, Windows
+   `x86_64`).
+
+## What comes next
+
+6. **Logo and initial alpha release:** owner selection of the `assets/logo/` SVGs, final packaging
+   icons, and the first tagged alpha release (`docs/releases.md`).
+7. **Windows `x86_64` JIT and fastmem:** native Windows `x86_64` code cache, SEH fault handler,
+   and fastmem mapping so Windows runs at JIT speed instead of the interpreter.
+8. **Lab and compatibility sweeps (`apps/nx2emu-lab`):** unattended batch runner and public
+   compatibility database publishing on `emuforge.org`.
+9. **Savestates (`forge-state`):** coordinated live-core quiescence, GPU-to-guest coherence, and
+   versioned, layout-pinned savestate sections while keeping console saves separate.
+10. **Remaining base and hardware features:** exposing non-native resolution scaling in standalone
+    mode, motion sensors and HD rumble, HEVC/VP8 video decoders, remaining HLE services, and an
+    automated cross-commit speed standard.
+
+nx2emu is complete when it keeps all ten of
 [the commandments](https://github.com/emuforge/harness/blob/main/guides/commandments.md).
-`docs/status.md` lists those it does not keep yet.
+[Status](docs/status.md) tracks every commandment that still has open items.

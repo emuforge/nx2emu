@@ -4,7 +4,9 @@ A game does not mix its sound itself. Two hundred times in a second it tells the
 which voices play, through which mixes and effects they go, and which device plays the result. The renderer
 answers how far each voice is. `crates/nx2-audio` does what the console's sound processor does with that. It
 has no thread, no clock and no output of its own: it takes an update, reads the voices' data in the game's memory, and returns
-the samples of a frame of 5 ms for each device. The requests around it are on [the page of the services](services.md).
+the samples of a frame of 5 ms for each device. The requests around it (`audren:u`, `audout:u`, `auddmg`,
+and hardware Opus decoding via `hwopus` and Switch 2 async `hwacod`) live in `crates/nx2-services`
+([The services](services.md)).
 
 The rules and formulas are ported from Lichii's `audio_core/renderer`. How they were checked is below.
 
@@ -64,8 +66,14 @@ how an update is read. They follow its source, and have tests of their own. **No
 - **Data that repeats without a range** repeats as a whole, which is a guess. Lichii plays it once, and then silence.
 - A pitch of 0 is silent, numbers outside a table are refused or ignored, and memory that is not mapped is silence.
 
+## Hardware Opus (`hwopus` and `hwacod`)
+
+Hardware Opus decoding is handled in `crates/nx2-services/src/opus.rs` using the `opus` crate over
+`opusic-sys` (libopus), supporting single-stream and multi-stream Opus packets at 8, 12, 16, 24,
+and 48 kHz as well as Switch 2's async hardware audio codec interface (`hwacod`), following Lichii's
+`hardware_opus_decoder_manager.cpp` and `hardware_audio_codec.cpp`.
+
 ## Missing
 
-- Voices are never dropped when time is short, and no times are measured for the game.
-- Data is not checked against the memory pools that a game attached.
-- Opus.
+- Voices are never dropped when time is short, and no DSP performance times are measured for the game.
+- Voice data pointers are not checked against the memory pools that a game attached.

@@ -1,8 +1,26 @@
 # Shader instructions
 
-The graphics processor runs programs of 128-bit instructions, of the generation that NVIDIA calls shader model 86.
-`nx2_shader::isa` reads them, prints them and makes them from text. `nx2_shader::translate` makes SPIR-V of compute,
-vertex and pixel shaders. [Missing](#missing) says what it refuses.
+The Switch 2 graphics processor runs 128-bit shader instructions (NVIDIA Ampere / shader model 86,
+alongside Maxwell-compatible encodings). nx2emu has two safe-Rust (`#![forbid(unsafe_code)]`)
+shader crates:
+
+- **`crates/nx2-shader-lichii` (active production recompiler):** a 1:1 safe-Rust port of Lichii's
+  Maxwell and Ampere shader recompiler wired directly into `crates/nx2-lichii`. It covers both
+  Maxwell (`frontend/maxwell/`) and Switch 2 Ampere (`frontend/ampere/`) front-end decoders, SSA
+  IR construction (Braun et al. 2013) and optimization passes (`ir_opt/`: constant propagation,
+  dead-code elimination, identity removal, texture pass, global-memory-to-storage-buffer pass,
+  shared-memory bounds, conditional barrier lowering, warp shared ordering, FP64/FP16/INT64
+  lowering, layer/position/rescaling/dual-vertex/geometry-compaction passes, vendor workarounds,
+  and structural IR verification), and a Sirit-style SPIR-V emitter (`backend/sirit.rs` and
+  `backend/spirv/`) supporting compute, vertex, tessellation, geometry, task, mesh, and fragment
+  stages.
+- **`crates/nx2-shader` (ISA table, disassembler, assembler, and reference translator):** a
+  clean-sheet SM86 128-bit instruction table (`nx2_shader::isa`) verified against Mesa NAK's
+  encoder, plus an earlier IR and SPIR-V translator (`nx2_shader::translate`) used by `crates/nx2-vk`
+  and its randomized device shader tests.
+
+The sections below document the SM86 128-bit instruction format, program headers, task/mesh
+execution model, and the `nx2-shader` ISA table and test suite.
 
 ## An instruction
 
@@ -362,7 +380,12 @@ Guesses:
 - Atomics on an image declare the format `R32ui` or `R32i`, by the kind of the bound texture. A texture of another size of texel would need a view of its own.
 - `SUST.P` with fewer than four components writes 0 to the others. For formats that lack them it makes no difference.
 
-## Missing
+## Missing (in `nx2-shader`)
+
+The limitations below apply to the earlier clean-sheet translator in `crates/nx2-shader`. The
+active production recompiler `crates/nx2-shader-lichii` supports tessellation, geometry, full
+task/mesh, FP64/FP16/INT64 lowering, and the broader Maxwell/Ampere instruction set ported from
+Lichii.
 
 - Tessellation and geometry stages.
 - Of task and mesh programs: more than 256 vertices or primitives, clip distances, the regions `PATCH` and `PRIM`, bytes of attributes, and reading its own lines with `SKEW`.

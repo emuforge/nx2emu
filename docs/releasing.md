@@ -1,33 +1,88 @@
 # Releasing
 
-What the repository's workflows build, and where it ends up. Keep this page aligned with
+What the repository's workflows build, and where it ends up. This page stays aligned with
 `.github/workflows/ci.yml` and `.github/workflows/report.yml`.
 
 ## Pre-releases and stable releases
 
 A push to `main` runs `ci.yml`, which calls `emuforge/forge`'s shared `emulator.yml` and
-`emulator-release.yml` workflows. When every job passes, CI publishes a GitHub pre-release named by
-the 7-character commit SHA (`nx2emu-<commit>-...`). Pushing a version tag (such as `0.1.0`) through
-`./harness release nx2emu <version> --yes` publishes a stable release with clean filenames
-(`nx2emu-<platform>...`) and build provenance attestations (`gh attestation verify --signer-repo emuforge/forge`).
+`emulator-release.yml` workflows (with `linux_arm64: true`, `linux_musl: true`, `macos: true`,
+`macos_archs: arm64`, `macos_moltenvk: true`, and `windows: true`). When every job passes, CI
+publishes a GitHub pre-release named by the 7-character commit SHA (`nx2emu-<commit>-...`).
 
-Update [Releases](releases.md) with a `## <version>` section on `main` before cutting any version
-tag.
+Pushing a version tag (such as `0.1.0`) through `./harness release nx2emu <version> --yes`
+publishes a stable release with clean filenames (`nx2emu-...`, omitting the commit SHA so
+`/releases/latest/download/...` stays constant) and GitHub SLSA build provenance attestations.
+Verify any downloaded release artifact with:
+
+```text
+gh attestation verify <file> --repo emuforge/nx2emu --signer-repo emuforge/forge
+```
+
+Update [Releases](releases.md) with a `## <version>` section on `main` and wait for `main` CI to
+pass before cutting any version tag.
 
 ## Published artifacts
 
-Replace this section with a table of every artifact published by `ci.yml` (Linux glibc/musl
-x86-64/arm64, macOS, Windows, iOS, Android, libretro / `forge-c` cores, WebAssembly, `SHA256SUMS`,
-and `ci-report.json`).
+In the table below, `<prefix>` is `nx2emu-<commit>` on pre-releases from `main` (or
+`nx2emu-<tag>` on pre-release tags containing `-`), and `nx2emu` on stable version tags.
+
+| Platform | Artifact | Contents |
+|---|---|---|
+| Linux x86_64 (glibc 2.28+) | `<prefix>-x86_64-linux-glibc.AppImage` | Standalone `nx2emu` AppImage with desktop entry, icon, and license texts |
+| Linux x86_64 (glibc 2.28+) | `<prefix>-x86_64-linux-glibc.tar.gz` | Standalone `nx2emu` tarball with license texts |
+| Linux x86_64 (glibc 2.28+) | `<prefix>-x86_64-linux-core.zip` | Pure `forge-c` v0.2 live core (`libnx2emu_core.so`) |
+| Linux aarch64 (glibc 2.28+) | `<prefix>-aarch64-linux-glibc.AppImage` | Standalone `nx2emu` AppImage |
+| Linux aarch64 (glibc 2.28+) | `<prefix>-aarch64-linux-glibc.tar.gz` | Standalone `nx2emu` tarball |
+| Linux aarch64 (glibc 2.28+) | `<prefix>-aarch64-linux-core.zip` | Pure `forge-c` v0.2 live core (`libnx2emu_core.so`) |
+| Linux x86_64 (musl) | `<prefix>-x86_64-linux-musl.AppImage` | Standalone musl `nx2emu` AppImage |
+| Linux x86_64 (musl) | `<prefix>-x86_64-linux-musl.tar.gz` | Standalone musl `nx2emu` tarball |
+| Linux x86_64 (musl) | `<prefix>-x86_64-linux-musl-core.zip` | Pure `forge-c` v0.2 musl core (`libnx2emu_core.so`) |
+| Linux aarch64 (musl) | `<prefix>-aarch64-linux-musl.AppImage` | Standalone musl `nx2emu` AppImage |
+| Linux aarch64 (musl) | `<prefix>-aarch64-linux-musl.tar.gz` | Standalone musl `nx2emu` tarball |
+| Linux aarch64 (musl) | `<prefix>-aarch64-linux-musl-core.zip` | Pure `forge-c` v0.2 musl core (`libnx2emu_core.so`) |
+| Android arm64 | `<prefix>-arm64-android.apk` | Signed Android APK (`org.emuforge.nx2emu`) |
+| Android arm64 | `<prefix>-arm64-android-core.zip` | Pure `forge-c` v0.2 Android core (`libnx2emu_core.so`) |
+| macOS arm64 (Apple Silicon) | `<prefix>-arm64-macos.zip` | Ad-hoc signed `nx2emu.app` bundle (macOS 12+) with bundled `libMoltenVK.dylib` and `packaging/macos/nx2emu.entitlements` (`com.apple.security.cs.allow-jit` for `MAP_JIT`) |
+| macOS arm64 (Apple Silicon) | `<prefix>-arm64-macos-core.zip` | Pure `forge-c` v0.2 arm64 core (`libnx2emu_core.dylib`) |
+| Windows x86_64 | `<prefix>-x86_64-windows.zip` | Portable `nx2emu/nx2emu.exe` folder (static MSVC CRT) |
+| Windows x86_64 | `<prefix>-x86_64-windows-core.zip` | Pure `forge-c` v0.2 Windows core (`nx2emu_core.dll`) |
+| Checksums | `SHA256SUMS` | SHA-256 checksums for every published artifact |
+| CI report | `ci-report.json` | Attached by `report.yml` after `ci.yml` finishes |
+| Provenance | GitHub attestations | Signed SLSA build provenance for `dist/*`, verified via `gh attestation verify` |
+
+Because `nx2emu` is a live Vulkan 1.3 core (`apps/nx2emu-core`) with no `apps/nx2emu-libretro` or
+`apps/nx2emu-wasm` crate, `emulator-release.yml` publishes `-core.zip` archives in place of
+libretro zips and skips WebAssembly packaging. Lab tarballs are omitted until `apps/nx2emu-lab` is
+implemented, and iOS packaging is not enabled in `ci.yml`.
 
 ## Local release builds
 
-Document the sibling `../forge/release/build-*.sh` and `check-*.sh` commands for reproducing
-release packages locally.
+With a sibling checkout of `emuforge/forge` at `../forge`, every release package can be built and
+smoke-tested locally (nothing is uploaded or pushed):
+
+```text
+# Linux glibc (x86_64 or aarch64, matching host architecture)
+../forge/release/build-linux.sh .
+../forge/release/check-linux.sh nx2emu target/release-linux/dist "$(git rev-parse --short=7 HEAD)-local"
+
+# Linux musl
+LIBC=musl ../forge/release/build-linux.sh .
+LIBC=musl ../forge/release/check-linux.sh nx2emu target/release-linux-musl/dist "$(git rev-parse --short=7 HEAD)-local"
+
+# Android arm64 (requires ANDROID_HOME)
+../forge/release/build-android.sh . "$(git rev-parse --short=7 HEAD)-local"
+
+# macOS (run on Apple Silicon macOS with Homebrew molten-vk)
+ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh .
+
+# Windows (run on Windows in Git Bash / MSYS2 with cmake and nasm installed)
+../forge/release/build-windows.sh .
+```
 
 ## Workflows
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` and `emulator-release.yml` |
-| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, notify Discord, and refresh hub and site |
+| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, agnostic check, cargo-deny, `forge-docs`) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `macos_archs: arm64`, `macos_moltenvk: true`, `windows: true`) |
+| `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, notify Discord, and refresh the hub and site |
