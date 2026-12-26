@@ -15,7 +15,7 @@
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering, fence};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 
 use nx2_types::{PAGE_BITS, PAGE_SIZE, PAddr};
 
@@ -73,8 +73,9 @@ pub struct Tracker {
     /// The state of each page of main memory.
     pages: Table<AtomicU8>,
     read_back: Mutex<Option<Arc<dyn ReadBack>>>,
-    /// Held while something is brought back: another thread that needs the page waits here.
+    /// Coordinates per-page `COMING` transitions without serializing independent pages during GPU waits.
     coming: Mutex<()>,
+    coming_cv: Condvar,
     /// The address spaces with a view for generated code. Whoever changes a view's protection has the lock.
     views: Mutex<Vec<Weak<Space>>>,
     has_views: AtomicBool,
@@ -93,6 +94,7 @@ impl Tracker {
             pages: Table::new(usize::try_from(pages).expect("a size of the host")),
             read_back: Mutex::default(),
             coming: Mutex::default(),
+            coming_cv: Condvar::new(),
             views: Mutex::default(),
             has_views: AtomicBool::new(false),
             journal: Mutex::default(),
@@ -180,17 +182,29 @@ impl Tracker {
         if state.load(Ordering::Acquire) & (ON_CARD | COMING) == 0 {
             return;
         }
-        let _one_at_a_time = lock(&self.coming);
-        if state.load(Ordering::Acquire) & ON_CARD == 0 {
-            return;
+        {
+            let mut guard = lock(&self.coming);
+            loop {
+                let cur = state.load(Ordering::Acquire);
+                if cur & COMING != 0 {
+                    guard = self.coming_cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                if cur & ON_CARD == 0 {
+                    return;
+                }
+                state.fetch_or(COMING, Ordering::SeqCst);
+                state.fetch_and(!ON_CARD, Ordering::SeqCst);
+                break;
+            }
         }
-        state.fetch_or(COMING, Ordering::SeqCst);
-        state.fetch_and(!ON_CARD, Ordering::SeqCst);
         let read_back = lock(&self.read_back).clone();
         if let Some(read_back) = read_back {
             read_back.read_back(PAddr((page as u64) << PAGE_BITS));
         }
+        let _guard = lock(&self.coming);
         state.fetch_and(!COMING, Ordering::SeqCst);
+        self.coming_cv.notify_all();
     }
 
     /// After the guest's write is in memory.
