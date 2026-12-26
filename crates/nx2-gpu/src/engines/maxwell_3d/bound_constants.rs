@@ -17,8 +17,8 @@ use crate::gpu::Context;
 use crate::memory_manager::{DAddr, GPUVAddr, MemoryManager};
 use crate::nx2_fast_draw::{self, DeviceSpans};
 
-/// `BoundConstBufferSlots`
-const SLOTS: usize = 4;
+/// `BoundConstBufferSlots` (expanded to 8 to avoid thrashing across active graphics/compute stages).
+const SLOTS: usize = 8;
 
 /// Addresses and sizes of the texture and sampler header tables.
 type Headers = [(GPUVAddr, u64); 2];
@@ -107,9 +107,12 @@ impl BoundConstantBuffers {
         let serial = (space_id as usize, memory.mapping_changes(space));
         let channel_mem = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
         let device = translate(&channel_mem, address, size, headers, header_spans, sampler_spans);
+        // Round-robin evict slots[1..SLOTS] and promote the new entry into slots[0] (MRU)
+        // so the hottest constant buffer is never evicted by a cold lookup.
+        let evict = 1 + (self.next % (SLOTS - 1));
         self.next = self.next.wrapping_add(1);
-        let idx = self.next & (SLOTS - 1);
-        self.slots[idx] = Slot {
+        self.slots[evict] = self.slots[0];
+        self.slots[0] = Slot {
             valid: true,
             address,
             size,
@@ -120,7 +123,7 @@ impl BoundConstantBuffers {
             cached_page: DAddr::MAX,
             cached_place: None,
         };
-        &mut self.slots[idx]
+        &mut self.slots[0]
     }
 }
 
