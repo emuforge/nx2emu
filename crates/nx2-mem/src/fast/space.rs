@@ -840,7 +840,7 @@ impl Inner {
 
     /// Allows this in the view and fast page table, where these pages of main memory are and the
     /// mapping allows it, too.
-    pub(super) fn protect_view(&self, pages: Range<u64>, access: Access) {
+    pub(super) fn protect_view(&self, pages: Range<u64>, access: Access, tightening: bool) {
         let view = self.view.get();
         let update_table = self.fast_table_active.load(Ordering::Acquire);
         if view.is_none() && !update_table {
@@ -850,6 +850,12 @@ impl Inner {
         let mappings = self.mappings.read().expect("no panic under the lock");
         let tracker = self.memory.tracker();
         mappings.places.for_each_within(&pages, |first, part| {
+            // When tightening write-watch (`Read`), a mapping that already forbids writes needs no
+            // `mprotect` syscall or fast-table rewrite (its pages already deny writes, and none in
+            // this run are `SHUT` since `tighten` groups `SHUT` pages under `Access::None`).
+            if tightening && access == Access::Read && !part.permission.write {
+                return;
+            }
             if update_table {
                 let base_page = part.physical.page_index();
                 let mut phys = part.physical;
@@ -857,7 +863,10 @@ impl Inner {
                     self.table[first as usize..(first + part.pages) as usize].iter().enumerate()
                 {
                     let effective = tracker.access(base_page + i as u64, part.permission);
-                    slot.store(entry(phys, part.permission, effective), Ordering::SeqCst);
+                    let next_entry = entry(phys, part.permission, effective);
+                    if slot.load(Ordering::Relaxed) != next_entry {
+                        slot.store(next_entry, Ordering::SeqCst);
+                    }
                     phys = phys.add(PAGE_SIZE);
                 }
             }

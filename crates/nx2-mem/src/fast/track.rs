@@ -250,14 +250,20 @@ impl Tracker {
 
     /// Changes the state of pages so that it needs more of the views, or the same. When it returns, they do it.
     fn tighten(&self, pages: Range<usize>, change: impl Fn(u8) -> u8) {
+        const MAX_TIGHT_BRIDGE: usize = 16;
         let mut open: Option<Range<usize>> = None;
         for page in pages {
-            let update = |old| Some(change(old));
-            let old = match self.pages[page].try_update(Ordering::SeqCst, Ordering::SeqCst, update)
-            {
-                Ok(old) | Err(old) => old,
+            let cur = self.pages[page].load(Ordering::SeqCst);
+            let next_state = change(cur);
+            let final_state = if next_state == cur {
+                cur
+            } else {
+                let update = |old| Some(change(old));
+                match self.pages[page].try_update(Ordering::SeqCst, Ordering::SeqCst, update) {
+                    Ok(old) | Err(old) => change(old),
+                }
             };
-            if needed(change(old)) & !old != 0 {
+            if needed(final_state) & !final_state != 0 {
                 open = Some(open.map_or(page, |open| open.start)..page + 1);
             }
         }
@@ -266,28 +272,37 @@ impl Tracker {
         let protection = self.protection();
         let mut next = pages.start;
         while next < pages.end {
-            let first = next;
-            let wanted = self.wanted(first);
-            let mut is_open = false;
-            while next < pages.end && self.wanted(next) == wanted {
-                is_open |= self.pages[next].load(Ordering::SeqCst) & wanted != wanted;
+            let state = self.pages[next].load(Ordering::SeqCst);
+            let wanted = needed(state) | state & (NO_WRITES | SHUT);
+            if state & wanted == wanted {
                 next += 1;
+                continue;
             }
-            // Another thread can change the state between two looks.
-            next = next.max(first + 1);
-            if is_open {
-                protection.protect(first..next, access(wanted));
-                for page in &self.pages[first..next] {
+            let first = next;
+            let mut last_open = next + 1;
+            next += 1;
+            while next < pages.end {
+                let s = self.pages[next].load(Ordering::SeqCst);
+                let w = needed(s) | s & (NO_WRITES | SHUT);
+                if w != wanted {
+                    break;
+                }
+                if s & w != w {
+                    last_open = next + 1;
+                    next += 1;
+                } else if next - last_open < MAX_TIGHT_BRIDGE {
+                    next += 1;
+                } else {
+                    break;
+                }
+            }
+            protection.protect(first..last_open, access(wanted), true);
+            for page in &self.pages[first..last_open] {
+                if page.load(Ordering::SeqCst) & wanted != wanted {
                     page.fetch_or(wanted, Ordering::SeqCst);
                 }
             }
         }
-    }
-
-    /// The promises for a page once its views are tight enough.
-    fn wanted(&self, page: usize) -> u8 {
-        let state = self.pages[page].load(Ordering::SeqCst);
-        needed(state) | state & (NO_WRITES | SHUT)
     }
 
     /// The guest is at this page. Its views allow what the state does when this returns, and those of pages near it do, too.
@@ -312,7 +327,7 @@ impl Tracker {
         let block = page / BLOCK * BLOCK..((page / BLOCK + 1) * BLOCK).min(self.pages.len());
         let before = (block.start..page).rev().take_while(give_up).count();
         let after = (page + 1..block.end).take_while(give_up).count();
-        protection.protect(page - before..page + 1 + after, access(needs));
+        protection.protect(page - before..page + 1 + after, access(needs), false);
     }
 }
 
@@ -320,9 +335,9 @@ impl Tracker {
 pub(super) struct Protection<'a>(MutexGuard<'a, Vec<Weak<Space>>>);
 
 impl Protection<'_> {
-    fn protect(&self, pages: Range<usize>, access: Access) {
+    fn protect(&self, pages: Range<usize>, access: Access, tightening: bool) {
         for space in self.0.iter().filter_map(Weak::upgrade) {
-            space.protect_view(pages.start as u64..pages.end as u64, access);
+            space.protect_view(pages.start as u64..pages.end as u64, access, tightening);
         }
     }
 }
