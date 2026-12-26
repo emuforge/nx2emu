@@ -3,7 +3,7 @@
 //! The session gives an address space a number (33), and the driver makes one (`AllocAsEx`). No value that ties the two
 //! together is known, so the first number goes with the first space, and so on. That is a guess.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -60,7 +60,143 @@ struct Map {
     offset: u64,
 }
 
-type Maps = BTreeMap<u64, Map>;
+#[derive(Default)]
+struct Maps {
+    by_start: BTreeMap<u64, Map>,
+    /// GPU VA starts grouped by `Map::memory` handle for O(log N) lookup in `Spaces::find`
+    /// and O(K log N) removal in `take_memory`.
+    by_memory: HashMap<u32, BTreeSet<u64>>,
+}
+
+impl Maps {
+    fn insert(&mut self, start: u64, map: Map) {
+        if let Some(old) = self.by_start.insert(start, map)
+            && old.memory != map.memory
+            && let Some(set) = self.by_memory.get_mut(&old.memory)
+        {
+            set.remove(&start);
+            if set.is_empty() {
+                self.by_memory.remove(&old.memory);
+            }
+        }
+        self.by_memory.entry(map.memory).or_default().insert(start);
+    }
+
+    fn remove(&mut self, start: u64) -> Option<Map> {
+        let old = self.by_start.remove(&start)?;
+        if let Some(set) = self.by_memory.get_mut(&old.memory) {
+            set.remove(&start);
+            if set.is_empty() {
+                self.by_memory.remove(&old.memory);
+            }
+        }
+        Some(old)
+    }
+
+    fn get(&self, start: u64) -> Option<Map> {
+        self.by_start.get(&start).copied()
+    }
+
+    fn starts_for(&self, handle: u32) -> Option<&BTreeSet<u64>> {
+        self.by_memory.get(&handle)
+    }
+
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.by_start.range(..end).next_back().is_some_and(|(&s, m)| s < end && m.end > start)
+    }
+}
+
+/// Identifies a `Memory` handle covering a physical range, along with the signed delta
+/// `mem_offset - phys_start` so `mem_offset = phys_addr.wrapping_add_signed(delta)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhysOwner {
+    handle: u32,
+    delta: i64,
+}
+
+#[derive(Default)]
+struct PhysIndex {
+    /// Piecewise-constant reverse index: `spans[x]` holds all `(handle, delta)` covering
+    /// `[x, next_key)`. Adjacent entries differ; outside `[first_key, last_key)` it is empty.
+    spans: BTreeMap<u64, Vec<PhysOwner>>,
+}
+
+impl PhysIndex {
+    fn split_at(&mut self, x: u64) {
+        if !self.spans.contains_key(&x) {
+            let current =
+                self.spans.range(..x).next_back().map_or_else(Vec::new, |(_, v)| v.clone());
+            self.spans.insert(x, current);
+        }
+    }
+
+    fn cleanup(&mut self, x: u64) {
+        let same = match self.spans.get(&x) {
+            Some(cur) => {
+                let prev = self.spans.range(..x).next_back().map_or(&[][..], |(_, v)| v.as_slice());
+                cur.as_slice() == prev
+            }
+            None => false,
+        };
+        if same {
+            self.spans.remove(&x);
+        }
+    }
+
+    fn add_range(&mut self, from: u64, to: u64, owner: PhysOwner) {
+        if from >= to {
+            return;
+        }
+        self.split_at(from);
+        self.split_at(to);
+        for (_, list) in self.spans.range_mut(from..to) {
+            list.push(owner);
+        }
+        self.cleanup(from);
+        self.cleanup(to);
+    }
+
+    fn remove_range(&mut self, from: u64, to: u64, owner: PhysOwner) {
+        if from >= to {
+            return;
+        }
+        self.split_at(from);
+        self.split_at(to);
+        for (_, list) in self.spans.range_mut(from..to) {
+            if let Some(pos) = list.iter().position(|&item| item == owner) {
+                list.remove(pos);
+            }
+        }
+        self.cleanup(from);
+        self.cleanup(to);
+    }
+
+    fn add_memory(&mut self, handle: u32, pieces: &[(PAddr, u64)]) {
+        let mut at = 0u64;
+        for &(PAddr(start), length) in pieces {
+            if length > 0 {
+                let delta = at.wrapping_sub(start).cast_signed();
+                self.add_range(start, start + length, PhysOwner { handle, delta });
+            }
+            at += length;
+        }
+    }
+
+    fn remove_memory(&mut self, handle: u32, pieces: &[(PAddr, u64)]) {
+        let mut at = 0u64;
+        for &(PAddr(start), length) in pieces {
+            if length > 0 {
+                let delta = at.wrapping_sub(start).cast_signed();
+                self.remove_range(start, start + length, PhysOwner { handle, delta });
+            }
+            at += length;
+        }
+    }
+
+    fn owners_at(&self, addr: PAddr) -> &[PhysOwner] {
+        self.spans.range(..=addr.0).next_back().map_or(&[], |(_, v)| v.as_slice())
+    }
+}
 
 /// A range that reads as zero where nothing is mapped (214).
 #[derive(Clone, Copy)]
@@ -89,14 +225,14 @@ struct Space {
 
 /// Takes a range out of what is mapped.
 fn cut(maps: &mut Maps, range: &Range<u64>) {
-    let before = maps.range(..range.start).next_back().map(|(start, _)| *start);
-    let inside = maps.range(range.clone()).map(|(start, _)| *start);
+    let before = maps.by_start.range(..range.start).next_back().map(|(start, _)| *start);
+    let inside = maps.by_start.range(range.clone()).map(|(start, _)| *start);
     for start in before.into_iter().chain(inside).collect::<Vec<_>>() {
-        let map = maps[&start];
+        let Some(map) = maps.get(start) else { continue };
         if map.end <= range.start {
             continue;
         }
-        maps.remove(&start);
+        maps.remove(start);
         if start < range.start {
             maps.insert(start, Map { end: range.start, ..map });
         }
@@ -109,10 +245,13 @@ fn cut(maps: &mut Maps, range: &Range<u64>) {
 
 /// Takes all parts of a memory out of what is mapped, and returns where they were.
 fn take_memory(maps: &mut Maps, handle: u32) -> Vec<Range<u64>> {
-    let (gone, kept): (Maps, Maps) =
-        std::mem::take(maps).into_iter().partition(|(_, map)| map.memory == handle);
-    *maps = kept;
-    gone.into_iter().map(|(start, map)| start..map.end).collect()
+    let Some(starts) = maps.by_memory.remove(&handle) else {
+        return Vec::new();
+    };
+    starts
+        .into_iter()
+        .filter_map(|start| maps.by_start.remove(&start).map(|map| start..map.end))
+        .collect()
 }
 
 impl Space {
@@ -183,6 +322,7 @@ struct State {
     unnamed: VecDeque<SpaceId>,
     memories: BTreeMap<u32, Memory>,
     last_memory: u32,
+    phys: PhysIndex,
 }
 
 impl State {
@@ -346,15 +486,18 @@ impl Spaces {
             return Err(codes::NO_ROOM);
         }
         state.last_memory = state.last_memory.checked_add(1).ok_or(codes::NO_ROOM)?;
+        let handle = state.last_memory;
+        state.phys.add_memory(handle, &pieces);
         let memory = Memory { pieces, size, device: None, spaces: Vec::new(), hold };
-        state.memories.insert(state.last_memory, memory);
-        Ok(state.last_memory)
+        state.memories.insert(handle, memory);
+        Ok(handle)
     }
 
     /// Takes the memory out of all spaces, and signals when no work that was handed in before can use it any more.
     pub fn remove_memory(&self, handle: u32, done: Arc<dyn Signal>) -> Result<(), ResultCode> {
         let state = &mut *lock(&self.state);
         let memory = state.memories.remove(&handle).ok_or(codes::NOT_THERE)?;
+        state.phys.remove_memory(handle, &memory.pieces);
         for id in &memory.spaces {
             let Some(space) = state.spaces.values_mut().find(|space| space.id == Some(*id)) else {
                 continue;
@@ -552,27 +695,37 @@ impl Spaces {
             return None;
         }
         let state = lock(&self.state);
+        let owners = state.phys.owners_at(first);
+        if owners.is_empty() {
+            return None;
+        }
         let spaces = state.spaces.iter().filter(|(n, _)| number.is_none_or(|wanted| wanted == **n));
         let spaces: Vec<_> = spaces.filter_map(|(_, space)| Some((space.id?, space))).collect();
         let maps = spaces.iter().map(|(id, space)| (*id, &space.maps));
         let tiles = spaces.iter().map(|(id, space)| (*id, &space.tiles));
         for (id, maps) in maps.chain(tiles) {
-            for (start, map) in maps {
-                let Some(memory) = state.memories.get(&map.memory) else { continue };
-                // Where the first byte is in that memory.
-                let mut at = 0;
-                for (piece, length) in &memory.pieces {
-                    let inside = first.0.wrapping_sub(piece.0);
-                    if inside < *length && at + inside >= map.offset {
-                        let place = start + (at + inside - map.offset);
-                        if place + size <= map.end
-                            && parts(&memory.pieces, at + inside, size) == wanted
-                        {
-                            return Some((id, GpuVa(place), memory.hold.clone()));
-                        }
+            let mut best: Option<(u64, GpuVa, Hold)> = None;
+            for &owner in owners {
+                let Some(starts) = maps.starts_for(owner.handle) else { continue };
+                let Some(memory) = state.memories.get(&owner.handle) else { continue };
+                let at_inside = first.0.wrapping_add_signed(owner.delta);
+                for &start in starts {
+                    if best.as_ref().is_some_and(|&(best_start, ..)| start >= best_start) {
+                        break;
                     }
-                    at += length;
+                    let Some(map) = maps.get(start) else { continue };
+                    if at_inside < map.offset {
+                        continue;
+                    }
+                    let place = start + (at_inside - map.offset);
+                    if place + size <= map.end && parts(&memory.pieces, at_inside, size) == wanted {
+                        best = Some((start, GpuVa(place), memory.hold.clone()));
+                        break;
+                    }
                 }
+            }
+            if let Some((_, va, hold)) = best {
+                return Some((id, va, hold));
             }
         }
         None
@@ -646,11 +799,7 @@ impl Spaces {
                 .range(..end)
                 .next_back()
                 .is_some_and(|(&s, &e)| s < end && e > candidate)
-                || space
-                    .maps
-                    .range(..end)
-                    .next_back()
-                    .is_some_and(|(&s, m)| s < end && m.end > candidate);
+                || space.maps.overlaps(candidate, end);
             if !overlaps {
                 break candidate;
             }
@@ -674,5 +823,47 @@ impl Spaces {
             self.gpu.unmap(id, GpuVa(va), end - va, false);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phys_index_and_maps_track_overlapping_handles_cuts_and_removals() {
+        let mut phys = PhysIndex::default();
+        let pieces_a = vec![(PAddr(0x1000), 0x3000), (PAddr(0x8000), 0x2000)];
+        let pieces_b = vec![(PAddr(0x2000), 0x2000)];
+        phys.add_memory(1, &pieces_a);
+        phys.add_memory(2, &pieces_b);
+
+        assert_eq!(phys.owners_at(PAddr(0x0000)), &[]);
+        assert_eq!(phys.owners_at(PAddr(0x1000)).len(), 1);
+        assert_eq!(phys.owners_at(PAddr(0x2000)).len(), 2);
+        assert_eq!(phys.owners_at(PAddr(0x2500))[0].handle, 1);
+        assert_eq!(0x2500_u64.wrapping_add_signed(phys.owners_at(PAddr(0x2500))[0].delta), 0x1500);
+        assert_eq!(0x2500_u64.wrapping_add_signed(phys.owners_at(PAddr(0x2500))[1].delta), 0x0500);
+        assert_eq!(0x8500_u64.wrapping_add_signed(phys.owners_at(PAddr(0x8500))[0].delta), 0x3500);
+
+        phys.remove_memory(1, &pieces_a);
+        assert_eq!(phys.owners_at(PAddr(0x1000)), &[]);
+        assert_eq!(phys.owners_at(PAddr(0x2000)).len(), 1);
+        assert_eq!(phys.owners_at(PAddr(0x2000))[0].handle, 2);
+
+        phys.remove_memory(2, &pieces_b);
+        assert!(phys.spans.is_empty());
+
+        let mut maps = Maps::default();
+        maps.insert(0x1_0000, Map { end: 0x5_0000, memory: 1, offset: 0 });
+        maps.insert(0x6_0000, Map { end: 0x8_0000, memory: 2, offset: 0 });
+        cut(&mut maps, &(0x2_0000..0x3_0000));
+        let starts: Vec<u64> = maps.starts_for(1).unwrap().iter().copied().collect();
+        assert_eq!(starts, vec![0x1_0000, 0x3_0000]);
+        assert_eq!(maps.get(0x3_0000).unwrap().offset, 0x2_0000);
+        let gone = take_memory(&mut maps, 1);
+        assert_eq!(gone, vec![0x1_0000..0x2_0000, 0x3_0000..0x5_0000]);
+        assert!(maps.starts_for(1).is_none());
+        assert_eq!(maps.starts_for(2).unwrap().len(), 1);
     }
 }
