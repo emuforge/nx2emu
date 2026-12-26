@@ -67,18 +67,31 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Umov
         | Op::DupScalar => true,
         Op::PairSimd => !(bit(word, 22) && bits(word, 0, 5) == bits(word, 10, 5)),
-        FmovReg | FabsScalar | FnegScalar | FaddScalar | FsubScalar | FmulScalar | FdivScalar
-        | FnmulScalar | FsqrtScalar | FmaddScalar | Fcmp | Fcsel | FmovImm | FmovGen
-        | FmaxScalar | FminScalar | FmaxnmScalar | FminnmScalar | CvtfFixed => true,
-        FcvtFixed => !half,
-        // Single<->Double and Half<->Single (not Half<->Double).
-        Fcvt => {
-            let to = bits(word, 15, 2);
-            (!half && to < 2) || (half && to == 0) || (bits(word, 22, 2) == 0 && to == 3)
-        }
-        CvtfInt | FcvtInt | FrintScalar => !half,
-        // Single and double (scalar and vector, signed and unsigned).
-        Op::Cvtf => !bit(word, 20),
+        FmovReg
+        | FabsScalar
+        | FnegScalar
+        | FaddScalar
+        | FsubScalar
+        | FmulScalar
+        | FdivScalar
+        | FnmulScalar
+        | FsqrtScalar
+        | FmaddScalar
+        | Fcmp
+        | Op::Fccmp
+        | Fcsel
+        | FmovImm
+        | FmovGen
+        | FmaxScalar
+        | FminScalar
+        | FmaxnmScalar
+        | FminnmScalar
+        | CvtfFixed
+        | Fcvt
+        | FrintScalar => true,
+        FcvtFixed | CvtfInt | FcvtInt => !half,
+        // Single, double, and half (scalar and vector, signed and unsigned).
+        Op::Cvtf => true,
         // Single and double vector/scalar fixed-point conversions.
         Op::CvtfFixedVector | Op::FcvtFixedVector => bits(word, 16, 7) >= 32,
         Op::Fadd
@@ -120,9 +133,8 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::FminPair
         | Op::FmaxnmPair
         | Op::FminnmPair
-        | Op::Fabd => true,
-        Op::Fccmp => !half,
-        Op::Frintn
+        | Op::Fabd
+        | Op::Frintn
         | Op::Frintp
         | Op::Frintm
         | Op::Frintz
@@ -133,7 +145,7 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Fcvtns
         | Op::Fcvtps
         | Op::Fcvtms
-        | Op::Fcvtas => !bit(word, 20),
+        | Op::Fcvtas => true,
         Op::Frsqrte | Op::Frecpe => !bit(word, 20),
         Op::Frsqrts | Op::Frecps => bit(word, 21),
         _ => integer::can(op, word),
@@ -752,19 +764,29 @@ impl Block {
                 self.arithmetic(op, word);
                 self.hold_vector(n, true);
                 self.hold_vector(m, true);
-                let holds = self.condition(bits(word, 12, 4));
-                let start = self.code.len() + 2;
-                if holds != CC_ALWAYS {
-                    self.code.extend([0x70 | holds ^ 1, 0]);
+                let half = bits(word, 22, 2) == 3;
+                if half {
+                    // Check FZ16|AHP before reading guest NZCV flags so TEST does not clobber them.
+                    self.give_up_on_fpcr((1 << 19) | (1 << 26));
                 }
-                self.compare(word & !8, f);
+                let holds = self.condition(bits(word, 12, 4));
+                let mut skip_cmp = 0;
                 if holds != CC_ALWAYS {
-                    self.code.extend([0xeb, 0]);
+                    self.code.extend([0x0f, 0x80 | (holds ^ 1), 0, 0, 0, 0]);
+                    skip_cmp = self.code.len();
+                }
+                if half {
+                    self.compare_half_body(word & !8);
+                } else {
+                    self.compare(word & !8, f);
+                }
+                if holds != CC_ALWAYS {
+                    self.code.extend([0xe9, 0, 0, 0, 0]);
                     let end = self.code.len();
-                    self.code[start - 1] = (end - start) as u8;
+                    self.arrive_local(skip_cmp);
                     self.number(RAX, Self::flag_bits(bits(word, 0, 4)));
                     self.store_flags(RAX);
-                    self.code[end - 1] = (self.code.len() - end) as u8;
+                    self.arrive_local(end);
                 }
                 self.flags = Flags::Memory;
             }
@@ -998,6 +1020,11 @@ impl Block {
                 self.check_number(f);
             }
             Op::Fcvtzs | Op::Fcvtns | Op::Fcvtps | Op::Fcvtms | Op::Fcvtas => {
+                if bit(word, 20) {
+                    self.fcvt_vector_half(op, word);
+                    self.set_number(d, 0, if bit(word, 28) { 4 } else { 16 });
+                    return;
+                }
                 if wide {
                     self.fcvt_vector_double(op, word);
                     self.set_number(d, 0, if bit(word, 28) { 8 } else { 16 });
@@ -1071,6 +1098,11 @@ impl Block {
             | Op::Frinta
             | Op::Frintx
             | Op::Frinti => {
+                if bit(word, 20) {
+                    self.half_frint_vector(op, word);
+                    self.set_number(d, 0, 16);
+                    return;
+                }
                 let size = if bit(word, 30) { 16 } else { 8 };
                 self.get(0, n, 0, size);
                 self.flush_denormals(0, wide);
@@ -1179,11 +1211,11 @@ impl Block {
                 self.check_number(f);
             }
             Op::Fcvt => {
-                let from_half = bits(word, 22, 2) == 3;
-                let to_half = bits(word, 15, 2) == 3;
-                if from_half || to_half {
-                    self.convert_half(n, from_half);
-                    self.set_number(d, 0, 4);
+                let from_kind = bits(word, 22, 2);
+                let to_kind = bits(word, 15, 2);
+                if from_kind == 3 || to_kind == 3 {
+                    self.convert_half(n, from_kind, to_kind);
+                    self.set_number(d, 0, if to_kind == 1 { 8 } else { 4 });
                     return;
                 }
                 self.number_of(1, n, f);
@@ -1222,6 +1254,11 @@ impl Block {
                 return;
             }
             Op::FrintScalar => {
+                if bits(word, 22, 2) == 3 {
+                    self.half_frint_scalar(word);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 self.number_of(0, n, f);
                 // ROUNDSS/ROUNDSD ignore MXCSR.DAZ; multiply by 1.0 to flush denormals when FZ is set.
                 self.rm(
@@ -1255,6 +1292,11 @@ impl Block {
                     self.round(f, 0, 0, mode);
                     self.check_number(f);
                 }
+            }
+            Op::Cvtf if bit(word, 20) => {
+                self.half_cvtf(word);
+                self.set_number(d, 0, if bit(word, 28) { 4 } else { 16 });
+                return;
             }
             Op::Cvtf if bit(word, 28) || f == Double => {
                 let unsigned = bit(word, 29);
@@ -2026,7 +2068,13 @@ impl Block {
         if !zero {
             self.hold_vector(m, true);
         }
-        self.give_up_on_fpcr(1 << 19); // FZ16
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        self.compare_half_body(word);
+    }
+
+    /// Body of half-precision scalar compare after operands are held and FPCR is checked.
+    fn compare_half_body(&mut self, word: u32) {
+        let (n, m, zero) = (bits(word, 5, 5), bits(word, 16, 5), bit(word, 3));
         self.take_lane(RAX, n, 0, 1);
         self.sse(0x66, false, 0x0f6e, 0, RAX);
         self.cvt_ph2ps(0, 0);
@@ -2047,15 +2095,46 @@ impl Block {
         self.store_flags(RAX);
     }
 
-    /// `FCVT Sd, Hn` (`from_half`) or `FCVT Hd, Sn` (`!from_half`).
-    fn convert_half(&mut self, n: u32, from_half: bool) {
+    /// `FCVT` involving half precision (`H<->S` and `H<->D`).
+    fn convert_half(&mut self, n: u32, from_kind: u32, to_kind: u32) {
         self.hold_vector(n, true);
         self.give_up_on_fpcr(1 << 26); // AHP
-        if from_half {
+        if from_kind == 3 {
             self.take_lane(RAX, n, 0, 1);
             self.sse(0x66, false, 0x0f6e, 1, RAX);
             self.cvt_ph2ps(0, 1);
-            self.check_number(Single);
+            if to_kind == 1 {
+                self.sse(0xf3, false, 0x0f5a, 0, 0); // CVTSS2SD
+                self.check_number(Double);
+            } else {
+                self.check_number(Single);
+            }
+        } else if from_kind == 1 {
+            // Double -> Half via exact round-to-odd f64 -> f32 -> f16 (no double rounding).
+            self.number_of(0, n, Double);
+            self.sse(0x66, true, 0x0f7e, 0, RAX);
+            self.rr(true, 0x03, RAX, RAX); // 2 * |x|
+            self.code.extend([0x74, 0]);
+            let is_zero = self.code.len();
+            // Allow normal f16 range (2^-14, 2^120) plus +Inf so CVTPD2PS never overflows finite f64
+            // to Inf (which would mis-round under RZ/RM) or underflows to subnormal f32.
+            self.number(RCX, 0x7ff0_0000_0000_0000_u64 << 1);
+            self.rr(true, 0x3b, RAX, RCX);
+            self.code.extend([0x74, 0]);
+            let is_inf = self.code.len();
+            self.number(RCX, 0x3f10_0000_0000_0001_u64 << 1);
+            self.rr(true, 0x2b, RAX, RCX);
+            self.number(RCX, (0x4770_0000_0000_0000_u64 - 0x3f10_0000_0000_0001) << 1);
+            self.rr(true, 0x3b, RAX, RCX);
+            self.give_up(ABOVE);
+            let done = self.code.len();
+            self.code[is_zero - 1] = (done - is_zero) as u8;
+            self.code[is_inf - 1] = (done - is_inf) as u8;
+            self.f64_rto_to_f32();
+            self.cvt_ps2ph(0, 0);
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
         } else {
             self.number_of(1, n, Single);
             self.sse(0x66, false, 0x0f7e, 1, RAX);
@@ -3408,6 +3487,178 @@ impl Block {
             self.sse(0x66, false, 0x0f70, 1, 0);
             self.byte(order);
             extreme_4s(self);
+        }
+        self.cvt_ps2ph(0, 0);
+        self.sse(0x66, false, 0x0f7e, 0, RAX);
+        self.rr(false, 0x0fb7, RAX, RAX);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+    }
+
+    /// Half-precision `SCVTF` / `UCVTF` (`H`, `4H`, `8H`). Every `i16`/`u16` is exact in `f32`,
+    /// so `PMOVSXWD`/`PMOVZXWD` + `CVTDQ2PS` + `VCVTPS2PH` does a single exact rounding.
+    fn half_cvtf(&mut self, word: u32) {
+        let (n, unsigned, one, q) = (bits(word, 5, 5), bit(word, 29), bit(word, 28), bit(word, 30));
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let widen = if unsigned { 0x33 } else { 0x23 }; // PMOVZXWD / PMOVSXWD
+        if one {
+            self.take_lane(RAX, n, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            self.code.extend([0x66, 0x0f, 0x38, widen, 0xc0]);
+            self.sse(0, false, 0x0f5b, 0, 0); // CVTDQ2PS
+            self.cvt_ps2ph(0, 0);
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            return;
+        }
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            self.get(0, n, 8 * half, 8);
+            self.code.extend([0x66, 0x0f, 0x38, widen, 0xc0]);
+            self.sse(0, false, 0x0f5b, 0, 0); // CVTDQ2PS
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+    }
+
+    /// Half-precision vector/scalar `FCVTZS`/`FCVTNS`/`FCVTPS`/`FCVTMS`/`FCVTAS` (`H`, `4H`, `8H`).
+    fn fcvt_vector_half(&mut self, op: Op, word: u32) {
+        let (n, unsigned, one, q) = (bits(word, 5, 5), bit(word, 29), bit(word, 28), bit(word, 30));
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let halves = if !one && q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            if one {
+                self.take_lane(RAX, n, 0, 1);
+                self.sse(0x66, false, 0x0f6e, 0, RAX);
+            } else {
+                self.get(0, n, 8 * half, 8);
+            }
+            self.cvt_ph2ps(0, 0);
+            if op == Op::Fcvtzs {
+                self.sse(0, false, 0x0f28, 1, 0);
+            } else if op == Op::Fcvtas {
+                self.check_finite_vector(0, Single);
+                self.round_away_vector(Single);
+            } else {
+                let mode = match op {
+                    Op::Fcvtns => 8,
+                    Op::Fcvtps => 10,
+                    _ => 9,
+                };
+                self.code.extend([0x66, 0x0f, 0x3a, 0x08, 0xc8, mode]); // ROUNDPS xmm1, xmm0, mode
+            }
+            // Check every rounded lane fits in u16 [0, 65535] or i16 (-32768, 32767] BEFORE CVTTPS2DQ
+            // so overflow/NaN/negative never pollutes MXCSR.
+            if unsigned {
+                self.four(2, 0x477f_ff00); // 65535.0_f32
+                self.sse(0, false, 0x0f28, 3, 1);
+            } else {
+                self.four(2, 0x46ff_fe00); // 32767.0_f32
+                self.with_table(1, 0xdb, 3, 1, WORD_NUMBERS); // |xmm1|
+            }
+            self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xda]); // PMAXUD xmm3, xmm2
+            self.sse(0x66, false, 0x0f76, 2, 3); // PCMPEQD
+            self.sse(0, false, 0x0f50, RAX, 2);
+            self.ri(false, 7, RAX, 15);
+            self.give_up(NOT_EQUAL);
+            self.sse(0xf3, false, 0x0f5b, 3, 1); // CVTTPS2DQ xmm3, xmm1
+            self.sse(0xf3, false, 0x0f5b, 2, 0); // CVTTPS2DQ xmm2, xmm0 (sets PE if fractional)
+            if unsigned {
+                self.code.extend([0x66, 0x0f, 0x38, 0x2b, 0xdb]); // PACKUSDW xmm3, xmm3
+            } else {
+                self.sse(0x66, false, 0x0f6b, 3, 3); // PACKSSDW xmm3, xmm3
+            }
+            self.sse(0, false, 0x0f28, 0, 3);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if one {
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+        } else if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+    }
+
+    /// Half-precision vector `FRINTN`/`P`/`M`/`Z`/`A`/`X`/`I` (`4H` and `8H`).
+    fn half_frint_vector(&mut self, op: Op, word: u32) {
+        let (n, q) = (bits(word, 5, 5), bit(word, 30));
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            self.get(0, n, 8 * half, 8);
+            self.cvt_ph2ps(0, 0);
+            if op == Op::Frinta {
+                self.check_finite_vector(0, Single);
+                self.round_away_vector(Single);
+                self.sse(0, false, 0x0f28, 0, 1);
+            } else {
+                let mode = match op {
+                    Op::Frintn => 8,
+                    Op::Frintp => 10,
+                    Op::Frintm => 9,
+                    Op::Frintz => 11,
+                    Op::Frintx => 4,
+                    _ => 12,
+                };
+                self.code.extend([0x66, 0x0f, 0x3a, 0x08, 0xc0, mode]); // ROUNDPS xmm0, xmm0, mode
+                self.check_half_4s();
+            }
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+    }
+
+    /// Half-precision scalar `FRINTN`/`P`/`M`/`Z`/`A`/`X`/`I` (`H`).
+    fn half_frint_scalar(&mut self, word: u32) {
+        let n = bits(word, 5, 5);
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        self.take_lane(RAX, n, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+        self.cvt_ph2ps(0, 0);
+        let kind = bits(word, 15, 3);
+        if kind == 4 {
+            self.check_finite_vector(0, Single);
+            self.round_away_vector(Single);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            let mode = [8, 10, 9, 11, 0, 0, 4, 12][kind as usize];
+            self.round(Single, 0, 0, mode);
+            self.check_half_1s();
         }
         self.cvt_ps2ph(0, 0);
         self.sse(0x66, false, 0x0f7e, 0, RAX);
