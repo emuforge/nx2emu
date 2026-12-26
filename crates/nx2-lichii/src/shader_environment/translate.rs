@@ -1113,23 +1113,22 @@ pub fn limit_pipeline_sampled_texture_arrays(
     host_info: &HostTranslateInfo,
 ) -> ShaderResult<()> {
     let lichii_host = to_lichii_host_info(host_info);
-    let mut inners: Vec<sr::frontend::ir::program::Program> = programs
+    let mut refs: Vec<&mut sr::frontend::ir::program::Program> = programs
         .iter_mut()
         .map(|p| {
             let arc = p
                 .body
                 .as_mut()
                 .ok_or_else(|| ShaderError::Logic("Limiting a program without IR".to_owned()))?;
-            Ok(Arc::make_mut(arc).clone())
+            Ok(Arc::make_mut(arc))
         })
         .collect::<ShaderResult<_>>()?;
     sr::exception::catch_shader_error(|| {
-        let mut refs: Vec<&mut sr::frontend::ir::program::Program> = inners.iter_mut().collect();
         sr::ir_opt::limit_pipeline_sampled_texture_arrays(&mut refs, &lichii_host);
     })
     .map_err(convert_sr_error)?;
-    for (program, inner) in programs.iter_mut().zip(inners) {
-        program.body = Some(Arc::new(inner));
+    drop(refs);
+    for program in programs.iter_mut() {
         sync_from_body(program);
     }
     Ok(())
@@ -1142,18 +1141,17 @@ pub fn limit_shared_stage_sampled_texture_arrays(
     auxiliary_resources: u32,
 ) -> ShaderResult<()> {
     let lichii_host = to_lichii_host_info(host_info);
-    let mut inners: Vec<sr::frontend::ir::program::Program> = programs
+    let mut refs: Vec<&mut sr::frontend::ir::program::Program> = programs
         .iter_mut()
         .map(|p| {
             let arc = p
                 .body
                 .as_mut()
                 .ok_or_else(|| ShaderError::Logic("Limiting a program without IR".to_owned()))?;
-            Ok(Arc::make_mut(arc).clone())
+            Ok(Arc::make_mut(arc))
         })
         .collect::<ShaderResult<_>>()?;
     sr::exception::catch_shader_error(|| {
-        let mut refs: Vec<&mut sr::frontend::ir::program::Program> = inners.iter_mut().collect();
         sr::ir_opt::limit_shared_stage_sampled_texture_arrays(
             &mut refs,
             &lichii_host,
@@ -1161,8 +1159,8 @@ pub fn limit_shared_stage_sampled_texture_arrays(
         );
     })
     .map_err(convert_sr_error)?;
-    for (program, inner) in programs.iter_mut().zip(inners) {
-        program.body = Some(Arc::new(inner));
+    drop(refs);
+    for program in programs.iter_mut() {
         sync_from_body(program);
     }
     Ok(())

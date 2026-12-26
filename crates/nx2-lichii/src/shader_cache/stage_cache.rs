@@ -378,7 +378,19 @@ impl StageCache {
     /// Program metadata without its IR.
     #[must_use]
     pub fn summary(program: &Program) -> Program {
-        Program { body: None, ..program.clone() }
+        Program {
+            info: program.info.clone(),
+            stage: program.stage,
+            workgroup_size: program.workgroup_size,
+            output_topology: program.output_topology,
+            output_vertices: program.output_vertices,
+            invocations: program.invocations,
+            local_memory_size: program.local_memory_size,
+            shared_memory_size: program.shared_memory_size,
+            is_geometry_passthrough: program.is_geometry_passthrough,
+            mesh: program.mesh.clone(),
+            body: None,
+        }
     }
 
     /// Whether two programs have the same metadata (what summary keeps).

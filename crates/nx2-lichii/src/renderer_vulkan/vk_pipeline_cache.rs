@@ -154,7 +154,7 @@ use crate::shader_environment::shader_info::{
 };
 use crate::shader_environment::translate::{
     Program, convert_legacy_to_generic, emit_mesh_emulation_distribution,
-    emit_mesh_emulation_vertex, emit_spirv, emit_spirv_mut, generate_geometry_passthrough,
+    emit_mesh_emulation_vertex, emit_spirv_mut, generate_geometry_passthrough,
     has_broken_pattern, has_local_memory_accesses, limit_pipeline_sampled_texture_arrays,
     limit_shared_stage_sampled_texture_arrays, merge_dual_vertex_programs,
     shared_memory_bounds_pass, translate_program, trim_geometry_passthrough,
@@ -697,18 +697,19 @@ fn add_runtime_spirv_time(thread: usize, begin: Instant) {
 
 // pipeline_shader_emission.h
 
-/// `EmitPipelineShader`, without the reference that Nx2Perf's check of the workers gives
+/// `EmitPipelineShader`, without the reference that Nx2Perf's check of the workers gives.
+/// Mutates `program.body` in place when uniquely owned to avoid deep-cloning the IR arena.
 fn emit_pipeline_shader(
     profile: &Profile,
     runtime_info: &RuntimeInfo,
-    program: &Program,
+    program: &mut Program,
     binding: &mut Bindings,
 ) -> ShaderResult<Vec<u32>> {
     if profile.select_global_memory_buffer && program.stage == Stage::Compute {
         let routed_profile = Profile { route_single_candidates: true, ..profile.clone() };
-        return emit_spirv(&routed_profile, runtime_info, program, binding);
+        return emit_spirv_mut(&routed_profile, runtime_info, program, binding);
     }
-    emit_spirv(profile, runtime_info, program, binding)
+    emit_spirv_mut(profile, runtime_info, program, binding)
 }
 
 /// `EmitComputeShader`. Updates `program.info.uses_cooperative_matrix` 1:1 with Lichii.
@@ -4849,7 +4850,7 @@ impl Shared {
                 stage_spirv[stage_index] = self.emit_stage(
                     &pipeline_profile,
                     runtime_info,
-                    &programs[index],
+                    &mut programs[index],
                     &mut binding,
                     if legacy_fallback { None } else { recorded[index].as_ref() },
                 )?;
@@ -4864,12 +4865,17 @@ impl Shared {
         } else if partial_reused_stages > 0 {
             stage_cache.count_reused_stages(partial_reused_stages);
         }
-        // Shared with the job that emits them, which C++ gives the programs
-        let programs = Arc::new(programs);
-        let infos: [Option<&Info>; MAX_SHADER_STAGE] =
-            std::array::from_fn(|stage| is_stage(stage + 1).then(|| &programs[stage + 1].info));
+        // Move each deferred stage's IR body directly into the worker closure so `emit_spirv_mut`
+        // mutates uniquely owned IR in place without cloning, while `programs` keeps summary infos.
         let emit_stages = ir_reservation.map(|reservation| {
-            let (shared, programs) = (Arc::clone(self), Arc::clone(&programs));
+            let mut deferred_programs: [Option<Program>; MAX_SHADER_STAGE] =
+                std::array::from_fn(|stage| {
+                    deferred_runtime_infos[stage].is_some().then(|| {
+                        let body = programs[stage + 1].body.take();
+                        Program { body, ..StageCache::summary(&programs[stage + 1]) }
+                    })
+                });
+            let shared = Arc::clone(self);
             let emit: EmitStages = Box::new(move || {
                 let _reservation = reservation;
                 let begin = Instant::now();
@@ -4877,22 +4883,26 @@ impl Shared {
                 let mut stage_binding = Bindings::default();
                 let stages = deferred_runtime_infos.into_iter().zip(deferred_translations);
                 for (stage, (runtime_info, translation)) in stages.enumerate() {
-                    if let Some(runtime_info) = runtime_info {
+                    if let (Some(runtime_info), Some(program)) =
+                        (runtime_info, deferred_programs[stage].as_mut())
+                    {
                         spirv[stage] = shared.emit_stage(
                             &pipeline_profile,
                             runtime_info,
-                            &programs[stage + 1],
+                            program,
                             &mut stage_binding,
                             if legacy_fallback { None } else { translation.as_ref() },
                         )?;
                     }
                 }
-                drop(programs);
+                drop(deferred_programs);
                 add_runtime_spirv_time(1, begin);
                 Ok(spirv)
             });
             emit
         });
+        let infos: [Option<&Info>; MAX_SHADER_STAGE] =
+            std::array::from_fn(|stage| is_stage(stage + 1).then(|| &programs[stage + 1].info));
         let mapped_pointers: evicted_pointer_slots::Slots = std::array::from_fn(|index| {
             envs.get(stage_envs[index])
                 .map_or_else(Vec::new, |env| env.mapped_storage_pointer_keys())
@@ -4938,7 +4948,7 @@ impl Shared {
         &self,
         profile: &Profile,
         runtime_info: RuntimeInfo,
-        program: &Program,
+        program: &mut Program,
         binding: &mut Bindings,
         translation: Option<&Arc<StageTranslationEntry>>,
     ) -> ShaderResult<Vec<u32>> {
