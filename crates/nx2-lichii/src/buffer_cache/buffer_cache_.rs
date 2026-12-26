@@ -1248,7 +1248,13 @@ impl BufferCache {
         while page < last {
             if !self.gpu_modified_ranges.intersects(page, DEVICE_PAGESIZE) {
                 self.memory_tracker.unmark_region_as_gpu_modified(page, DEVICE_PAGESIZE);
+                let has_pending_report = !self.pending_reports.is_empty()
+                    && self
+                        .pending_reports
+                        .iter()
+                        .any(|r| r.addr < page + DEVICE_PAGESIZE && r.addr + r.size > page);
                 if !images_active
+                    && !has_pending_report
                     && !self
                         .image_gpu_modified
                         .as_ref()

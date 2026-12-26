@@ -182,20 +182,9 @@ fn color_target_is_modified(
     if is_clear {
         let s = regs.clear_surface;
         (s.r() | s.g() | s.b() | s.a()) != 0 && s.rt() as usize == index
-    } else if regs.color_mask_common != 0 {
-        let mask = &regs.color_mask[0];
-        (mask.r() | mask.g() | mask.b() | mask.a()) != 0
     } else {
-        let count = (regs.rt_control.count() as usize).min(NUM_RT);
-        for slot in 0..count {
-            if regs.rt_control.map(slot) as usize == index {
-                let mask = &regs.color_mask[slot];
-                if (mask.r() | mask.g() | mask.b() | mask.a()) != 0 {
-                    return true;
-                }
-            }
-        }
-        false
+        let mask = &regs.color_mask[if regs.color_mask_common != 0 { 0 } else { index }];
+        (mask.r() | mask.g() | mask.b() | mask.a()) != 0
     }
 }
 
@@ -3311,10 +3300,11 @@ impl TextureCache {
                     }
                     let image = &mut self.slot_images[image_id];
                     if !is_mod {
-                        if (image.flags
-                            & (ImageFlagBits::CpuModified | ImageFlagBits::GuestReplacedContents))
-                            .none()
-                            && image.newest_alias_tick <= image.modification_tick
+                        if (image.flags & (rt_fast_mask & !ImageFlagBits::GpuModified)).none()
+                            && !image.info.forced_flushed
+                            && image.aliased_images.is_empty()
+                            && image.overlapping_images.is_empty()
+                            && image.storage_written_levels == 0
                         {
                             if image.last_lru_tick != self.frame_tick {
                                 image.last_lru_tick = self.frame_tick;
