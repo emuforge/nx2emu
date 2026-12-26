@@ -32,12 +32,3 @@ debug = "line-tables-only"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
-
-# Local sibling forge checkout carrying unpushed Pace::Own libretro support;
-# remove this section and bump forge `rev` once forge is pushed.
-[patch."https://github.com/emuforge/forge"]
-forge-app = { path = "../forge/crates/forge-app" }
-forge-c = { path = "../forge/crates/forge-c" }
-forge-lab = { path = "../forge" }
-forge-libretro = { path = "../forge/crates/forge-libretro" }
-forge-menu = { path = "../forge/crates/forge-menu" }

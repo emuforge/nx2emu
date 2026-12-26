@@ -12,7 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-forge-lab = { git = "https://github.com/emuforge/forge", rev = "948ed59a13d98f9aeeff7f87c0cd3813547304df" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "598d685fa7f93ff20b4fc7ba32bd649a1ad534b0" }
 jpeg-encoder = "0.7.1"
 nx2-core = { path = "../../crates/nx2-core" }
 serde = { version = "1", features = ["derive"] }
