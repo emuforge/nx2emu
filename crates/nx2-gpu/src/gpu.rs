@@ -352,15 +352,30 @@ impl Shared {
     }
 
     /// Reads memory as it is, whatever the renderer still has to do.
+    #[inline]
     fn read_now(&self, number: u32, at: u64, out: &mut [u8]) -> bool {
         let Some(space) = self.spaces.get(&number) else { return false };
-        self.memory.read(space, GpuVa(at), out) | self.syncpoint_values(number, at, out)
+        self.memory.read(space, GpuVa(at), out) | self.syncpoint_values_for(space, at, out)
     }
 
     /// Puts the values of syncpoints where a read touches their page. Whether it did.
+    #[inline]
     pub(crate) fn syncpoint_values(&self, space: u32, at: u64, out: &mut [u8]) -> bool {
-        let page = self.spaces.get(&space).and_then(Space::syncpoints);
-        page.is_some_and(|page| fill(page, at, out, |id| self.syncpoints.value(id)))
+        self.spaces
+            .get(&space)
+            .is_some_and(|space| self.syncpoint_values_for(space, at, out))
+    }
+
+    /// Puts the values of syncpoints for a resolved `space` where `[at, at + out.len())` overlaps
+    /// the syncpoints page.
+    #[inline]
+    pub(crate) fn syncpoint_values_for(&self, space: &Space, at: u64, out: &mut [u8]) -> bool {
+        let Some(page) = space.syncpoints() else { return false };
+        let read_end = at.saturating_add(out.len() as u64);
+        if read_end <= page.0 || at >= page.0 + SYNCPOINT_PAGE {
+            return false;
+        }
+        fill(page, at, out, |id| self.syncpoints.value(id))
     }
 
     /// Reads memory once the renderer's work before is in it. For a renderer that is not written after Lichii's.
@@ -614,15 +629,22 @@ impl Shared {
 
 /// Puts the values of syncpoints where a read touches their page. Whether it did.
 fn fill(page: GpuVa, at: u64, out: &mut [u8], value: impl Fn(u32) -> u32) -> bool {
-    let page = page.0..page.0 + SYNCPOINT_PAGE;
-    let mut any = false;
-    for (at, byte) in (at..).zip(out).filter(|(at, _)| page.contains(at)) {
-        let offset = at - page.start;
+    let page_end = page.0 + SYNCPOINT_PAGE;
+    let read_end = at.saturating_add(out.len() as u64);
+    if read_end <= page.0 || at >= page_end {
+        return false;
+    }
+    let overlap_start = at.max(page.0);
+    let overlap_end = read_end.min(page_end);
+    let slice_start = (overlap_start - at) as usize;
+    let slice_end = (overlap_end - at) as usize;
+    for (addr, byte) in (overlap_start..overlap_end).zip(&mut out[slice_start..slice_end]) {
+        let offset = addr - page.0;
         let id = (offset / 4) as u32;
         let value = if id < SYNCPOINTS { value(id) } else { 0 };
-        (*byte, any) = (value.to_le_bytes()[(offset % 4) as usize], true);
+        *byte = value.to_le_bytes()[(offset % 4) as usize];
     }
-    any
+    true
 }
 
 /// Channels, and what they work on.

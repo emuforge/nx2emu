@@ -34,17 +34,39 @@ pub struct Found {
     pub kind: u8,
 }
 
+/// Sentinel target for a sparse range in [`NearEntry`].
+const SPARSE_TARGET: u64 = u64::MAX;
+
 /// How many ranges a space keeps near. Power-of-two table indexed with upper VA mixing.
 const NEAR: usize = 4096;
 
+/// 32-byte half-cacheline entry for the direct-mapped `Space::find` cache (2 entries per 64-byte
+/// cache line, zero cache-line splits, power-of-two indexing stride).
+#[derive(Clone, Copy)]
+#[repr(C, align(32))]
+struct NearEntry {
+    start: u64,
+    end: u64,
+    /// Device target start, or [`SPARSE_TARGET`] for sparse ranges.
+    target: u64,
+    changes: u32,
+    kind: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<NearEntry>() == 32);
+
+impl NearEntry {
+    const EMPTY: Self =
+        Self { start: 0, end: 0, target: SPARSE_TARGET, changes: u32::MAX, kind: 0 };
+}
+
 /// The ranges that were found last, each with the change that it was found at and its start. Many draws ask for the same
 /// few.
-struct Near(Box<[Cell<(u64, u64, Range)>]>);
+struct Near(Box<[Cell<NearEntry>]>);
 
 impl Default for Near {
     fn default() -> Self {
-        let none = (u64::MAX, 0, Range { end: 0, target: None, kind: 0 });
-        Self(vec![Cell::new(none); NEAR].into())
+        Self(vec![Cell::new(NearEntry::EMPTY); NEAR].into())
     }
 }
 
@@ -209,6 +231,9 @@ impl Space {
 
     fn note(&mut self, change: Change) {
         self.changes += 1;
+        if self.changes as u32 == 0 {
+            self.near = Near::default();
+        }
         if self.log.len() >= REMEMBERED * 2 {
             self.log.drain(..REMEMBERED);
         }
@@ -302,16 +327,23 @@ impl Space {
     #[inline]
     pub fn find(&self, at: GpuVa) -> Option<Found> {
         let near = &self.near.0[((at.0 >> 12) ^ (at.0 >> 24)) as usize & (NEAR - 1)];
-        let (mut changes, mut start, mut range) = near.get();
-        if changes != self.changes || !(start..range.end).contains(&at.0) {
-            let found = self.ranges.range(..=at.0).next_back()?;
-            (changes, start, range) = (self.changes, *found.0, *found.1);
-            near.set((changes, start, range));
+        let mut entry = near.get();
+        let changes = self.changes as u32;
+        if entry.changes != changes || at.0 < entry.start || at.0 >= entry.end {
+            let (&start, &range) = self.ranges.range(..=at.0).next_back()?;
+            entry = NearEntry {
+                start,
+                end: range.end,
+                target: range.target.unwrap_or(SPARSE_TARGET),
+                changes,
+                kind: range.kind,
+            };
+            near.set(entry);
         }
-        (range.end > at.0).then(|| Found {
-            target: range.target.map(|target| target + (at.0 - start)),
-            left: range.end - at.0,
-            kind: range.kind,
+        (entry.end > at.0).then(|| Found {
+            target: (entry.target != SPARSE_TARGET).then(|| entry.target + (at.0 - entry.start)),
+            left: entry.end - at.0,
+            kind: entry.kind,
         })
     }
 
@@ -446,7 +478,23 @@ impl Memory {
     }
 
     /// Reads. Sparse parts give zero. `false` when a part is not mapped, which gives zero too.
+    #[inline]
     pub fn read(&self, space: &Space, at: GpuVa, out: &mut [u8]) -> bool {
+        let len = out.len() as u64;
+        if self.device.is_none()
+            && let Some(found) = space.find(at)
+            && let Some(target) = found.target
+            && found.left >= len
+            && target.saturating_add(len) <= self.physical.size()
+        {
+            self.physical.copy_out(PAddr(target), out);
+            return true;
+        }
+        self.read_slow(space, at, out)
+    }
+
+    #[cold]
+    fn read_slow(&self, space: &Space, at: GpuVa, out: &mut [u8]) -> bool {
         let (mut done, mut all) = (0, true);
         while done < out.len() {
             let rest = &mut out[done..];

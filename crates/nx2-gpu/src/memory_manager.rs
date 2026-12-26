@@ -498,6 +498,7 @@ impl MemoryManager<'_> {
     }
 
     /// `ReadBlockUnsafe`: memory as it is. What is not mapped or is sparse gives zero. `false` when a part is not mapped.
+    #[inline]
     pub fn read_block_unsafe(&self, at: GPUVAddr, out: &mut [u8]) -> bool {
         let Some(space) = self.space else {
             out.fill(0);
@@ -591,9 +592,14 @@ impl Context<'_> {
     }
 
     /// Memory as it is, with the values of syncpoints where they are. `false` when a part is not mapped.
+    #[inline]
     pub(crate) fn read_block_unsafe(&self, at: GPUVAddr, out: &mut [u8]) -> bool {
-        self.gpu_memory().read_block_unsafe(at, out)
-            | self.shared.syncpoint_values(self.channel.space, at, out)
+        let Some(space) = self.shared.spaces.get(&self.channel.space) else {
+            out.fill(0);
+            return false;
+        };
+        self.shared.memory.read(space, GpuVa(at), out)
+            | self.shared.syncpoint_values_for(space, at, out)
     }
 
     /// `ReadBlock`: what the renderer has of the range is written back first. `false` when a part is not mapped.
