@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
-use crate::{FaultKind, Permission, ReadBack, fast, slow};
+use crate::{
+    FaultKind, Permission, ReadBack, TABLE_FAST_READ_BIT, TABLE_FAST_WRITE_BIT, fast, slow,
+};
 
 const BASE: VAddr = VAddr(0x71_0000_0000);
 
@@ -210,6 +212,7 @@ fn allowed(at: *mut u8) -> (bool, bool) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn the_view_shows_the_mappings_and_what_the_tracker_needs() {
     struct Nothing;
@@ -248,6 +251,7 @@ fn the_view_shows_the_mappings_and_what_the_tracker_needs() {
     assert_eq!([at(BASE), at(BASE.add(0x1000)), at(BASE.add(0x3000))], [both, none, both]);
 }
 
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_page_stays_shut_until_the_guest_comes_and_then_its_block_opens() {
     let memory = fast::PhysicalMemory::new(64 * PAGE_SIZE);
@@ -274,6 +278,105 @@ fn a_page_stays_shut_until_the_guest_comes_and_then_its_block_opens() {
     assert_eq!(alias(), none);
     space.write(BASE.add(16 * PAGE_SIZE), 1_u8).unwrap();
     assert_eq!([alias(), at(16), at(17), at(18), at(19)], [both, both, read, read, none]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_16k_view_maps_aligned_groups_intersects_permissions_and_keeps_unaligned_none() {
+    struct Nothing;
+    impl ReadBack for Nothing {
+        fn read_back(&self, _: PAddr) {}
+    }
+    let memory = fast::PhysicalMemory::new(16 * PAGE_SIZE);
+    let space = fast::AddressSpace::new(memory.clone(), 39);
+    let tracker = memory.tracker();
+    // Contiguous 16 KiB-aligned group at BASE -> PAddr(0x4000..0x8000).
+    space.map(BASE, PAddr(0x4000), 0x4000, Permission::RW).unwrap();
+    // Unaligned physical base (0x3000) must stay PROT_NONE in the 16 KiB host view.
+    let unaligned = BASE.add(0x4000);
+    space.map(unaligned, PAddr(0x3000), 0x4000, Permission::RW).unwrap();
+    let view = space.host_view();
+    // 16 KiB-aligned read-only alias of the same physical 16 KiB block.
+    let alias = VAddr(0x4000);
+    space.map(alias, PAddr(0x4000), 0x4000, Permission::R).unwrap();
+    // Partial 16 KiB group (3 of 4 guest pages) stays PROT_NONE until the 4th completes it.
+    let partial = BASE.add(0x8000);
+    space.map(partial, PAddr(0x8000), 0x3000, Permission::RW).unwrap();
+    // SAFETY: all queried addresses lie inside the reserved guest view range.
+    let at = |address: VAddr| allowed(unsafe { view.add(address.0 as usize) });
+    let (none, read, both) = ((false, false), (true, false), (true, true));
+
+    assert_eq!(
+        [at(BASE), at(BASE.add(0x3fff)), at(unaligned), at(partial)],
+        [both, both, none, none]
+    );
+    assert_eq!(at(alias), read);
+    // Completing the 4th contiguous guest page maps the 16 KiB host page immediately.
+    space.map(partial.add(0x3000), PAddr(0xb000), 0x1000, Permission::RW).unwrap();
+    assert_eq!([at(partial), at(partial.add(0x3fff))], [both, both]);
+    // Software access to the unaligned mapping still works identically.
+    space.write(unaligned.add(0x12), 0x5a_u8).unwrap();
+    assert_eq!(space.read::<u8>(unaligned.add(0x12)), Ok(0x5a));
+
+    // Permission intersection across the 4 guest pages in a 16 KiB group.
+    space.protect(BASE.add(0x1000), 0x1000, Permission::R).unwrap();
+    assert_eq!([at(BASE), at(BASE.add(0x1000)), at(BASE.add(0x2000))], [read, read, read]);
+    space.protect(BASE.add(0x1000), 0x1000, Permission::NONE).unwrap();
+    assert_eq!([at(BASE), at(BASE.add(0x1000)), at(BASE.add(0x2000))], [none, none, none]);
+    space.protect(BASE.add(0x1000), 0x1000, Permission::RW).unwrap();
+    assert_eq!([at(BASE), at(BASE.add(0x1000)), at(BASE.add(0x2000))], [both, both, both]);
+
+    // Tracker write-watching tightens the enclosing 16 KiB host page to read-only until written.
+    tracker.watch(PAddr(0x5000)..PAddr(0x6000));
+    assert_eq!([at(BASE), at(BASE.add(0x1000)), at(alias)], [read, read, read]);
+    space.write(BASE.add(0x1008), 1_u8).unwrap();
+    assert_eq!([at(BASE), at(BASE.add(0x1000)), at(alias)], [both, both, read]);
+
+    // Tracker GPU read-back shuts both the primary 16 KiB group and its alias until read back.
+    tracker.set_read_back(Some(Arc::new(Nothing)));
+    tracker.mark_gpu_written(PAddr(0x5000)..PAddr(0x5001));
+    assert_eq!([at(BASE.add(0x1000)), at(alias)], [none, none]);
+    space.read::<u8>(alias.add(0x1000)).unwrap();
+    assert_eq!([at(BASE.add(0x1000)), at(alias)], [both, read]);
+
+    // Unmapping 1 guest page reverts the entire enclosing 16 KiB host page to PROT_NONE.
+    space.unmap(BASE.add(0x1000), 0x1000).unwrap();
+    assert_eq!([at(BASE), at(BASE.add(0x1000)), at(BASE.add(0x3000))], [none, none, none]);
+    // Remaining mapped guest pages still work via software fallback.
+    space.write(BASE.add(0x3000), 0x77_u8).unwrap();
+    assert_eq!(space.read::<u8>(BASE.add(0x3000)), Ok(0x77));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_16k_host_group_stays_shut_until_its_block_opens() {
+    let memory = fast::PhysicalMemory::new(64 * PAGE_SIZE);
+    let space = fast::AddressSpace::new(memory.clone(), 39);
+    let tracker = memory.tracker();
+    space.map(BASE, PAddr(0), 64 * PAGE_SIZE, Permission::RW).unwrap();
+    let view = space.host_view();
+    // SAFETY: the addresses used lie inside the reserved guest view range.
+    let at = |page: u64| allowed(unsafe { view.add((BASE.0 + page * PAGE_SIZE) as usize) });
+    let pages = |from: u64, to: u64| PAddr(from * PAGE_SIZE)..PAddr(to * PAGE_SIZE);
+    let (none, read, both) = ((false, false), (true, false), (true, true));
+
+    tracker.watch(pages(0, 20));
+    tracker.mark_gpu_written(pages(4, 20));
+    tracker.clear_gpu_written(pages(4, 16));
+    assert_eq!([at(0), at(4), at(15), at(16)], [read, none, none, none]);
+    // Pages 4..16 are in the same 16-page tracker block and cover 3 full 16 KiB host groups.
+    space.read::<u8>(BASE.add(5 * PAGE_SIZE)).unwrap();
+    assert_eq!([at(0), at(4), at(15), at(16)], [read, read, read, none]);
+    // A 16 KiB alias made while pages 16..20 are still on card starts shut and opens together.
+    tracker.clear_gpu_written(pages(16, 20));
+    space.map(VAddr(0), PAddr(16 * PAGE_SIZE), 4 * PAGE_SIZE, Permission::RW).unwrap();
+    // SAFETY: as above.
+    let alias = || allowed(view);
+    assert_eq!(alias(), none);
+    for p in 16..20 {
+        space.write(BASE.add(p * PAGE_SIZE), 1_u8).unwrap();
+    }
+    assert_eq!([alias(), at(16), at(19)], [both, both, both]);
 }
 
 /// Loads or stores a byte as generated code does: straight in the view, and with the functions after a fault.
@@ -411,4 +514,86 @@ fn no_write_and_no_picture_is_lost_between_threads() {
         }
         assert_eq!(copies, [ROUNDS as u8; PAGES], "the renderer has the last bytes of the guest");
     });
+}
+
+#[test]
+fn the_fast_table_tracks_exact_4k_permissions_aliases_and_tracker_state() {
+    struct Nothing;
+    impl ReadBack for Nothing {
+        fn read_back(&self, _: PAddr) {}
+    }
+    const PADDR_MASK: u64 = 0x0000_00ff_ffff_f000;
+    const FAST_READ: u64 = 1 << TABLE_FAST_READ_BIT;
+    const FAST_WRITE: u64 = 1 << TABLE_FAST_WRITE_BIT;
+
+    let memory = fast::PhysicalMemory::new(16 * PAGE_SIZE);
+    let space = fast::AddressSpace::new(memory.clone(), 39);
+    let tracker = memory.tracker();
+
+    // Map single unaligned 4 KiB pages next to an unmapped guard page (same 16 KiB host group).
+    let rw_va = VAddr(0x1000);
+    let ro_va = VAddr(0x2000);
+    let guard_va = VAddr(0x3000);
+    space.map(rw_va, PAddr(0x3000), PAGE_SIZE, Permission::RW).unwrap();
+    space.map(ro_va, PAddr(0x3000), PAGE_SIZE, Permission::R).unwrap();
+
+    // Activate `fast_table()` without calling `host_view()` to prove standalone tracker wiring.
+    let table = space.fast_table();
+    let phys_base = space.phys_base();
+    assert!(!phys_base.is_null());
+    let entry_of = |va: VAddr| {
+        // SAFETY: `va` is inside the 39-bit address space covered by `table`.
+        unsafe { (*table.add(va.page_index() as usize)).load(Ordering::Acquire) }
+    };
+    let flags = |va: VAddr| {
+        let e = entry_of(va);
+        (e & FAST_READ != 0, e & FAST_WRITE != 0, e & PADDR_MASK)
+    };
+
+    assert_eq!(flags(rw_va), (true, true, 0x3000));
+    assert_eq!(flags(ro_va), (true, false, 0x3000));
+    assert_eq!(entry_of(guard_va), 0);
+
+    // Confirm `phys_base` points directly at the guest physical memory bytes.
+    space.write(rw_va.add(0x10), 0xdead_beef_u32).unwrap();
+    // SAFETY: `0x3010` is inside the 16-page `PhysicalMemory` and no concurrent writers exist here.
+    let seen = unsafe { phys_base.add(0x3010).cast::<u32>().read() };
+    assert_eq!(seen, 0xdead_beef);
+
+    // Protect transitions update fast bits per 4 KiB page.
+    space.protect(rw_va, PAGE_SIZE, Permission::R).unwrap();
+    assert_eq!(flags(rw_va), (true, false, 0x3000));
+    space.protect(rw_va, PAGE_SIZE, Permission::NONE).unwrap();
+    assert_eq!(flags(rw_va), (false, false, 0x3000));
+    space.protect(rw_va, PAGE_SIZE, Permission::RW).unwrap();
+    assert_eq!(flags(rw_va), (true, true, 0x3000));
+
+    // GPU write-watch clears FAST_WRITE on writable mappings while keeping FAST_READ.
+    tracker.watch(PAddr(0x3000)..PAddr(0x4000));
+    assert_eq!(flags(rw_va), (true, false, 0x3000));
+    assert_eq!(flags(ro_va), (true, false, 0x3000));
+    space.write(rw_va.add(4), 1_u8).unwrap();
+    assert_eq!(flags(rw_va), (true, true, 0x3000));
+    assert_eq!(flags(ro_va), (true, false, 0x3000));
+
+    // GPU read-back clears both FAST_READ and FAST_WRITE on every alias until read back.
+    tracker.set_read_back(Some(Arc::new(Nothing)));
+    tracker.mark_gpu_written(PAddr(0x3000)..PAddr(0x3001));
+    assert_eq!(flags(rw_va), (false, false, 0x3000));
+    assert_eq!(flags(ro_va), (false, false, 0x3000));
+    space.read::<u8>(ro_va).unwrap();
+    assert_eq!(flags(rw_va), (true, true, 0x3000));
+    assert_eq!(flags(ro_va), (true, false, 0x3000));
+
+    // Unmapping clears only the unmapped 4 KiB entry, leaving its alias intact.
+    space.unmap(rw_va, PAGE_SIZE).unwrap();
+    assert_eq!(entry_of(rw_va), 0);
+    assert_eq!(flags(ro_va), (true, false, 0x3000));
+
+    // Activating `host_view()` alongside `fast_table()` keeps both synchronized.
+    let _ = space.host_view();
+    tracker.mark_gpu_written(PAddr(0x3000)..PAddr(0x3001));
+    assert_eq!(flags(ro_va), (false, false, 0x3000));
+    space.read::<u8>(ro_va).unwrap();
+    assert_eq!(flags(ro_va), (true, false, 0x3000));
 }

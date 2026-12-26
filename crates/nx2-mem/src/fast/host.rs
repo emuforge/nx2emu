@@ -4,21 +4,37 @@
 //! reference to it, and so its rules for data races and for atomics of different sizes do not apply. On x86-64 each load
 //! is an acquire and each store a release, and one of up to eight bytes that is aligned is never torn.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::asm;
+#[cfg(not(target_os = "macos"))]
 use std::ffi::c_void;
+#[cfg(not(target_os = "macos"))]
 use std::fs::File;
 use std::marker::PhantomData;
 use std::ops::Deref;
+#[cfg(not(target_os = "macos"))]
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+#[cfg(target_arch = "aarch64")]
+use std::sync::Mutex;
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, AtomicU64};
 
-use bytemuck::{Pod, bytes_of, cast};
+use bytemuck::Pod;
+#[cfg(target_arch = "x86_64")]
+use bytemuck::{bytes_of, cast};
 
+#[cfg(target_arch = "aarch64")]
+use super::aarch64;
+#[cfg(target_os = "macos")]
+use super::macos;
 use crate::types::{Atomic, Permission};
 
 /// Cached runtime check for AVX2 support (0 = unknown, 1 = no, 2 = yes).
+#[cfg(target_arch = "x86_64")]
 static AVX2_STATE: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(target_arch = "x86_64")]
 #[cold]
 #[inline(never)]
 fn detect_avx2() -> bool {
@@ -27,6 +43,7 @@ fn detect_avx2() -> bool {
     supported
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn has_avx2() -> bool {
     match AVX2_STATE.load(Ordering::Relaxed) {
@@ -47,15 +64,24 @@ fn mmap(at: *mut u8, size: u64, protection: i32, flags: i32, file: i32, offset: 
         "the host cannot map {size:#x} bytes: {}",
         std::io::Error::last_os_error()
     );
+    #[cfg(not(target_os = "macos"))]
     crate::mark_dontdump(base.cast(), size as usize);
     base.cast()
 }
 
-/// Main memory: a file without a name, mapped once and as a whole.
+/// Main memory: an OS-backed memory object, mapped once and as a whole.
 pub struct Shared {
     base: *mut u8,
     size: u64,
+    #[cfg(not(target_os = "macos"))]
     file: File,
+    #[cfg(target_os = "macos")]
+    alloc_size: u64,
+    #[cfg(target_os = "macos")]
+    entry: macos::MachPort,
+    /// Serializes rare unaligned 2/4/8-byte atomic exchanges that cross a 16-byte granule boundary on AArch64.
+    #[cfg(target_arch = "aarch64")]
+    cross_granule: Mutex<()>,
 }
 // SAFETY: the mapping belongs to no thread, and all accesses are by instructions that may race.
 unsafe impl Send for Shared {}
@@ -63,7 +89,9 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 impl Shared {
+    #[cfg(not(target_os = "macos"))]
     pub fn new(size: u64) -> Self {
+        #[cfg(target_arch = "x86_64")]
         assert!(is_x86_feature_detected!("cmpxchg16b"), "a processor with CMPXCHG16B is needed");
         // SAFETY: the name ends with 0, and the file descriptor is new and owned by nobody else.
         let file = unsafe {
@@ -76,11 +104,81 @@ impl Shared {
         let flags = libc::MAP_SHARED | libc::MAP_NORESERVE;
         // An empty mapping is not allowed.
         let base = mmap(std::ptr::null_mut(), size.max(1), protection, flags, file.as_raw_fd(), 0);
-        Self { base, size, file }
+        Self {
+            base,
+            size,
+            file,
+            #[cfg(target_arch = "aarch64")]
+            cross_granule: Mutex::default(),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn new(size: u64) -> Self {
+        let alloc_size = size.max(1).next_multiple_of(macos::HOST_PAGE_SIZE);
+        let mut entry_size = alloc_size;
+        let mut entry: macos::MachPort = macos::MACH_PORT_NULL;
+        // SAFETY: creates a new anonymous Mach memory entry of `alloc_size` bytes owned exclusively
+        // by this `Shared` instance.
+        let kr = unsafe {
+            macos::mach_make_memory_entry_64(
+                macos::task_self(),
+                &mut entry_size,
+                0,
+                macos::MAP_MEM_NAMED_CREATE | macos::VM_PROT_READ | macos::VM_PROT_WRITE,
+                &mut entry,
+                macos::MACH_PORT_NULL,
+            )
+        };
+        assert_eq!(
+            kr,
+            macos::KERN_SUCCESS,
+            "guest memory mach_make_memory_entry_64({alloc_size:#x}) failed: kern_return={kr}"
+        );
+        assert!(entry_size >= alloc_size, "Mach memory entry smaller than requested size");
+        let mut base: u64 = 0;
+        // SAFETY: maps the newly created memory entry into a fresh RW virtual address range.
+        let kr = unsafe {
+            macos::mach_vm_map(
+                macos::task_self(),
+                &mut base,
+                alloc_size,
+                0,
+                macos::VM_FLAGS_ANYWHERE,
+                entry,
+                0,
+                0,
+                macos::VM_PROT_READ | macos::VM_PROT_WRITE,
+                macos::VM_PROT_READ | macos::VM_PROT_WRITE,
+                macos::VM_INHERIT_NONE,
+            )
+        };
+        assert_eq!(
+            kr,
+            macos::KERN_SUCCESS,
+            "guest memory mach_vm_map({alloc_size:#x}) failed: kern_return={kr}"
+        );
+        Self {
+            base: base as *mut u8,
+            size,
+            alloc_size,
+            entry,
+            #[cfg(target_arch = "aarch64")]
+            cross_granule: Mutex::default(),
+        }
     }
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Base host pointer of the single contiguous guest main memory mapping.
+    ///
+    /// Valid for the lifetime of this mapping. Only for generated code or assembly accesses
+    /// (never materialize a Rust slice reference to guest memory).
+    #[inline(always)]
+    pub fn base(&self) -> *mut u8 {
+        self.base
     }
 
     #[inline(always)]
@@ -108,36 +206,48 @@ impl Shared {
     #[inline(always)]
     pub fn load<T: Pod>(&self, offset: u64) -> T {
         let at = self.at(offset, size_of::<T>());
-        let mut value = T::zeroed();
-        let out = bytemuck::bytes_of_mut(&mut value);
-        // SAFETY: `at` has the bytes that the instruction reads, and the mapping lives as long as `self`.
-        unsafe {
-            match out.len() {
-                1 => {
-                    let v: u8;
-                    asm!("mov {v}, [{at}]", v = out(reg_byte) v, at = in(reg) at, options(nostack, preserves_flags));
-                    out.copy_from_slice(&v.to_le_bytes());
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `at` has `size_of::<T>()` valid bytes of guest memory, and the mapping lives as long as `self`.
+        return unsafe { aarch64::load(at) };
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut value = T::zeroed();
+            let out = bytemuck::bytes_of_mut(&mut value);
+            // SAFETY: `at` has the bytes that the instruction reads, and the mapping lives as long as `self`.
+            unsafe {
+                match out.len() {
+                    1 => {
+                        let v: u8;
+                        asm!("mov {v}, [{at}]", v = out(reg_byte) v, at = in(reg) at, options(nostack, preserves_flags));
+                        out.copy_from_slice(&v.to_le_bytes());
+                    }
+                    2 => {
+                        let v: u16;
+                        asm!("mov {v:x}, [{at}]", v = out(reg) v, at = in(reg) at, options(nostack, preserves_flags));
+                        out.copy_from_slice(&v.to_le_bytes());
+                    }
+                    4 => {
+                        let v: u32;
+                        asm!("mov {v:e}, [{at}]", v = out(reg) v, at = in(reg) at, options(nostack, preserves_flags));
+                        out.copy_from_slice(&v.to_le_bytes());
+                    }
+                    8 => out.copy_from_slice(&load_word(at).to_le_bytes()),
+                    _ => copy_out(at, out),
                 }
-                2 => {
-                    let v: u16;
-                    asm!("mov {v:x}, [{at}]", v = out(reg) v, at = in(reg) at, options(nostack, preserves_flags));
-                    out.copy_from_slice(&v.to_le_bytes());
-                }
-                4 => {
-                    let v: u32;
-                    asm!("mov {v:e}, [{at}]", v = out(reg) v, at = in(reg) at, options(nostack, preserves_flags));
-                    out.copy_from_slice(&v.to_le_bytes());
-                }
-                8 => out.copy_from_slice(&load_word(at).to_le_bytes()),
-                _ => copy_out(at, out),
             }
+            value
         }
-        value
     }
 
     #[inline(always)]
     pub fn store<T: Pod>(&self, offset: u64, value: T) {
         let at = self.at(offset, size_of::<T>());
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `at` has `size_of::<T>()` valid bytes of guest memory, and the mapping lives as long as `self`.
+        unsafe {
+            aarch64::store(at, value);
+        }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: `at` has the bytes that the instruction writes, and the mapping lives as long as `self`.
         unsafe {
             match size_of::<T>() {
@@ -159,27 +269,56 @@ impl Shared {
     #[inline]
     pub fn copy_out(&self, offset: u64, out: &mut [u8]) {
         let at = self.at(offset, out.len());
+        #[cfg(target_arch = "aarch64")]
         // SAFETY: `at` has as many bytes as `out`.
-        unsafe { copy_out(at, out) }
+        unsafe {
+            aarch64::copy_out(at, out);
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `at` has as many bytes as `out`.
+        unsafe {
+            copy_out(at, out);
+        }
     }
 
     #[inline]
     pub fn copy_in(&self, offset: u64, data: &[u8]) {
         let at = self.at(offset, data.len());
+        #[cfg(target_arch = "aarch64")]
         // SAFETY: `at` has as many bytes as `data`.
-        unsafe { copy_in(at, data) }
+        unsafe {
+            aarch64::copy_in(at, data);
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `at` has as many bytes as `data`.
+        unsafe {
+            copy_in(at, data);
+        }
     }
 
     /// Whether these bytes are there.
     #[inline]
     pub fn matches(&self, offset: u64, data: &[u8]) -> bool {
         let at = self.at(offset, data.len());
+        #[cfg(target_arch = "aarch64")]
         // SAFETY: `at` has as many bytes as `data`.
-        unsafe { matches_guest(at, data) }
+        return unsafe { aarch64::matches_guest(at, data) };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `at` has as many bytes as `data`.
+        unsafe {
+            matches_guest(at, data)
+        }
     }
 
     pub fn fill(&self, offset: u64, size: u64, byte: u8) {
-        let at = self.at(offset, usize::try_from(size).expect("a size of the host"));
+        let len = usize::try_from(size).expect("a size of the host");
+        let at = self.at(offset, len);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: there are `len` valid bytes of guest memory at `at`.
+        unsafe {
+            aarch64::fill(at, len, byte);
+        }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: there are `size` bytes at `at`, and the direction flag is clear, as it always is between functions.
         unsafe {
             asm!("rep stosb", inout("rcx") size => _, inout("rdi") at => _, in("al") byte, options(nostack, preserves_flags));
@@ -188,12 +327,22 @@ impl Shared {
 
     /// Gives whole pages back to the host. They read as zero.
     pub fn discard(&self, offset: u64, size: u64) {
-        self.at(offset, usize::try_from(size).expect("a size of the host"));
-        let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
-        let (offset, size) = (offset.cast_signed(), size.cast_signed());
-        // SAFETY: it only changes what is in the file, which is guest memory.
-        let error = unsafe { libc::fallocate(self.file.as_raw_fd(), mode, offset, size) };
-        assert_eq!(error, 0, "guest memory: {}", std::io::Error::last_os_error());
+        #[cfg(target_os = "macos")]
+        {
+            // macOS does not guarantee immediate zeroing via `madvise(MADV_FREE)`, and guest
+            // pages (4 KiB) are smaller than host pages (16 KiB). Zero directly in place so all
+            // view aliases immediately observe exact 4 KiB-granularity zeros.
+            self.fill(offset, size, 0);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.at(offset, usize::try_from(size).expect("a size of the host"));
+            let mode = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            let (offset, size) = (offset.cast_signed(), size.cast_signed());
+            // SAFETY: it only changes what is in the file, which is guest memory.
+            let error = unsafe { libc::fallocate(self.file.as_raw_fd(), mode, offset, size) };
+            assert_eq!(error, 0, "guest memory: {}", std::io::Error::last_os_error());
+        }
     }
 
     /// Writes `new` if there is `expected`, as one operation against every other access, and returns what was there.
@@ -201,6 +350,23 @@ impl Shared {
     pub fn compare_exchange<T: Atomic>(&self, offset: u64, expected: T, new: T) -> T {
         let at = self.at(offset, size_of::<T>());
         assert!(size_of::<T>() <= 8 || offset.is_multiple_of(16), "a 16-byte aligned address");
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = at;
+            // SAFETY: `self.at` verified `offset + size_of::<T>() <= self.size`, and `self.base`
+            // points to `self.size` bytes of live guest main memory.
+            unsafe {
+                aarch64::compare_exchange(
+                    self.base,
+                    self.size,
+                    offset,
+                    expected,
+                    new,
+                    &self.cross_granule,
+                )
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: `at` has the bytes that the instruction exchanges. x86-64 `lock cmpxchg` supports unaligned
         // 1/2/4/8-byte addresses (ARMv8.4-A FEAT_LSE2), and for 16 bytes `at` is 16-byte aligned as required by
         // `lock cmpxchg16b`. RBX cannot be named as an operand, so it is swapped with a register that can, and swapped back.
@@ -245,13 +411,24 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "macos"))]
         // SAFETY: nobody else has the address: views map the file on their own.
-        unsafe { libc::munmap(self.base.cast(), self.size.max(1) as usize) };
+        unsafe {
+            libc::munmap(self.base.cast(), self.size.max(1) as usize);
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: `self.base` and `self.entry` were created in `Shared::new` and owned solely by `self`.
+        unsafe {
+            let task = macos::task_self();
+            let _ = macos::mach_vm_deallocate(task, self.base as u64, self.alloc_size);
+            let _ = macos::mach_port_deallocate(task, self.entry);
+        }
     }
 }
 
 /// # Safety
 /// `at` has eight bytes of guest memory.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn load_word(at: *const u8) -> u64 {
     let value;
@@ -264,6 +441,7 @@ unsafe fn load_word(at: *const u8) -> u64 {
 
 /// # Safety
 /// `at` has eight bytes of guest memory.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn store_word(at: *mut u8, value: u64) {
     // SAFETY: the caller's.
@@ -273,6 +451,7 @@ unsafe fn store_word(at: *mut u8, value: u64) {
 }
 
 /// How many bytes come before `at` is a multiple of eight, and how many whole words follow.
+#[cfg(target_arch = "x86_64")]
 fn parts(at: *const u8, size: usize) -> (usize, usize) {
     let head = ((at as usize).wrapping_neg() % 8).min(size);
     (head, (size - head) / 8)
@@ -282,6 +461,7 @@ fn parts(at: *const u8, size: usize) -> (usize, usize) {
 ///
 /// # Safety
 /// `count` bytes can be read at `from` and written at `to`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
     if count == 4 {
@@ -301,6 +481,7 @@ unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
 /// # Safety
 /// `from` is 32-byte aligned in guest memory, `len` is a multiple of 32, `len` bytes are valid at
 /// `from` and `to`, and the CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_aligned32_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut len: usize) {
     while len >= 128 {
@@ -353,6 +534,7 @@ unsafe fn copy_aligned32_from_guest_avx2(mut from: *const u8, mut to: *mut u8, m
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `out`.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
     let len = out.len();
@@ -369,6 +551,7 @@ unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `out`.
+#[cfg(target_arch = "x86_64")]
 unsafe fn copy_out_general(at: *const u8, out: &mut [u8]) {
     let (head, words) = parts(at, out.len());
     let to = out.as_mut_ptr();
@@ -385,6 +568,7 @@ unsafe fn copy_out_general(at: *const u8, out: &mut [u8]) {
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `data`.
+#[cfg(target_arch = "x86_64")]
 unsafe fn copy_in(at: *mut u8, data: &[u8]) {
     let (head, words) = parts(at, data.len());
     let from = data.as_ptr();
@@ -399,6 +583,7 @@ unsafe fn copy_in(at: *mut u8, data: &[u8]) {
 
 /// # Safety
 /// `count` bytes can be read at `from` and written at `to`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn copy_bytes(from: *const u8, to: *mut u8, count: usize) {
     for n in 0..count {
@@ -413,6 +598,7 @@ unsafe fn copy_bytes(from: *const u8, to: *mut u8, count: usize) {
 ///
 /// # Safety
 /// `count < 16` and `count` bytes can be read at `at` and `data`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn matches_small(mut at: *const u8, mut data: *const u8, mut count: usize) -> bool {
     if count >= 8 {
@@ -446,6 +632,7 @@ unsafe fn matches_small(mut at: *const u8, mut data: *const u8, mut count: usize
 /// # Safety
 /// `g` is 16-byte aligned in guest memory, `rem` bytes are readable at `g` and `h`, and the CPU
 /// supports AVX2.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn matches_aligned_avx2(mut g: *const u8, mut h: *const u8, mut rem: usize) -> bool {
     if (g as usize) & 16 != 0 && rem >= 16 {
@@ -559,6 +746,7 @@ unsafe fn matches_aligned_avx2(mut g: *const u8, mut h: *const u8, mut rem: usiz
 ///
 /// # Safety
 /// `at` has as many bytes of guest memory as `data`.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn matches_guest(at: *const u8, data: &[u8]) -> bool {
     let len = data.len();
@@ -673,6 +861,7 @@ unsafe fn matches_guest(at: *const u8, data: &[u8]) -> bool {
 /// # Safety
 /// `from` is 8-byte aligned in guest memory, `count` 8-byte words can be read at `from` and
 /// written at `to`, and the CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_words_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut count: usize) {
     while ((from as usize) & 31) != 0 && count > 0 {
@@ -746,6 +935,7 @@ unsafe fn copy_words_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut c
 /// # Safety
 /// `to` is 8-byte aligned in guest memory, `count` 8-byte words can be read at `from` and
 /// written at `to`, and the CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_words_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut count: usize) {
     while ((to as usize) & 31) != 0 && count > 0 {
@@ -819,6 +1009,7 @@ unsafe fn copy_words_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut cou
 /// # Safety
 /// `from` is 8-byte aligned in guest memory and `count` 8-byte words can be read at `from` and
 /// written at `to`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn copy_words_from_guest(mut from: *const u8, mut to: *mut u8, mut count: usize) {
     if count >= 16 && has_avx2() {
@@ -898,6 +1089,7 @@ unsafe fn copy_words_from_guest(mut from: *const u8, mut to: *mut u8, mut count:
 /// # Safety
 /// `to` is 8-byte aligned in guest memory and `count` 8-byte words can be read at `from` and
 /// written at `to`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn copy_words_to_guest(mut from: *const u8, mut to: *mut u8, mut count: usize) {
     if count >= 16 && has_avx2() {
@@ -997,7 +1189,10 @@ unsafe impl<T: Zero> Sync for Table<T> {}
 
 impl<T: Zero> Table<T> {
     pub fn new(count: usize) -> Self {
+        #[cfg(not(target_os = "macos"))]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
+        #[cfg(target_os = "macos")]
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
         let size = (count * size_of::<T>()).max(1) as u64;
         let protection = libc::PROT_READ | libc::PROT_WRITE;
         let base = mmap(std::ptr::null_mut(), size, protection, flags, -1, 0);
@@ -1040,11 +1235,31 @@ impl Access {
         }
     }
 
+    /// The most permissive access allowed by both `self` and `other`.
+    #[cfg(target_os = "macos")]
+    pub fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::None, _) | (_, Self::None) => Self::None,
+            (Self::Read, _) | (_, Self::Read) => Self::Read,
+            (Self::ReadWrite, Self::ReadWrite) => Self::ReadWrite,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn protection(self) -> i32 {
         match self {
             Self::None => libc::PROT_NONE,
             Self::Read => libc::PROT_READ,
             Self::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn vm_prot(self) -> macos::VmProt {
+        match self {
+            Self::None => macos::VM_PROT_NONE,
+            Self::Read => macos::VM_PROT_READ,
+            Self::ReadWrite => macos::VM_PROT_READ | macos::VM_PROT_WRITE,
         }
     }
 }
@@ -1057,6 +1272,8 @@ const AROUND: u64 = 0x2_0000;
 pub struct View {
     base: *mut u8,
     size: u64,
+    #[cfg(target_os = "macos")]
+    alloc_size: u64,
 }
 // SAFETY: the mapping belongs to no thread, and is only touched by generated code.
 unsafe impl Send for View {}
@@ -1064,11 +1281,42 @@ unsafe impl Send for View {}
 unsafe impl Sync for View {}
 
 impl View {
+    #[cfg(not(target_os = "macos"))]
     pub fn new(size: u64) -> Self {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         let all = mmap(std::ptr::null_mut(), size + 2 * AROUND, libc::PROT_NONE, flags, -1, 0);
         // SAFETY: it is inside of the new mapping.
         Self { base: unsafe { all.add(AROUND as usize) }, size }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn new(size: u64) -> Self {
+        let alloc_size = size.next_multiple_of(macos::HOST_PAGE_SIZE) + 2 * AROUND;
+        let mut all: u64 = 0;
+        // SAFETY: reserves a fresh `VM_PROT_NONE` virtual address window for the guest view and
+        // its 128 KiB guards on both sides.
+        let kr = unsafe {
+            macos::mach_vm_map(
+                macos::task_self(),
+                &mut all,
+                alloc_size,
+                0,
+                macos::VM_FLAGS_ANYWHERE,
+                macos::MACH_PORT_NULL,
+                0,
+                0,
+                macos::VM_PROT_NONE,
+                macos::VM_PROT_READ | macos::VM_PROT_WRITE,
+                macos::VM_INHERIT_NONE,
+            )
+        };
+        assert_eq!(
+            kr,
+            macos::KERN_SUCCESS,
+            "the host cannot reserve {alloc_size:#x} bytes for guest view: kern_return={kr}"
+        );
+        // SAFETY: `AROUND` is inside the newly reserved range.
+        Self { base: unsafe { (all as *mut u8).add(AROUND as usize) }, size, alloc_size }
     }
 
     pub fn base(&self) -> *mut u8 {
@@ -1081,6 +1329,7 @@ impl View {
         unsafe { self.base.add(offset as usize) }
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub fn map(&self, at: u64, size: u64, memory: &Shared, offset: u64, access: Access) {
         memory.at(offset, size as usize);
         let flags = libc::MAP_SHARED | libc::MAP_FIXED | libc::MAP_NORESERVE;
@@ -1088,6 +1337,38 @@ impl View {
         mmap(self.at(at, size), size, access.protection(), flags, file, offset);
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn map(&self, at: u64, size: u64, memory: &Shared, offset: u64, access: Access) {
+        assert!(
+            at.is_multiple_of(macos::HOST_PAGE_SIZE)
+                && size.is_multiple_of(macos::HOST_PAGE_SIZE)
+                && offset.is_multiple_of(macos::HOST_PAGE_SIZE),
+            "macOS view mapping must be 16 KiB aligned"
+        );
+        memory.at(offset, size as usize);
+        let mut dst = self.at(at, size) as u64;
+        // SAFETY: `dst..dst + size` lies inside the reserved guest view, and `memory.entry`
+        // backs guest main memory. `VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE` atomically replaces
+        // the subrange without releasing the VA reservation.
+        let kr = unsafe {
+            macos::mach_vm_map(
+                macos::task_self(),
+                &mut dst,
+                size,
+                0,
+                macos::VM_FLAGS_FIXED | macos::VM_FLAGS_OVERWRITE,
+                memory.entry,
+                offset,
+                0,
+                access.vm_prot(),
+                macos::VM_PROT_READ | macos::VM_PROT_WRITE,
+                macos::VM_INHERIT_NONE,
+            )
+        };
+        assert_eq!(kr, macos::KERN_SUCCESS, "guest view mach_vm_map failed: kern_return={kr}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn protect(&self, at: u64, size: u64, access: Access) {
         // SAFETY: the range is inside of the reserved one, where Rust has no references.
         let error = unsafe {
@@ -1096,9 +1377,50 @@ impl View {
         assert_eq!(error, 0, "the guest's view: {}", std::io::Error::last_os_error());
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn protect(&self, at: u64, size: u64, access: Access) {
+        assert!(
+            at.is_multiple_of(macos::HOST_PAGE_SIZE) && size.is_multiple_of(macos::HOST_PAGE_SIZE),
+            "macOS view protect must be 16 KiB aligned"
+        );
+        let dst = self.at(at, size) as u64;
+        // SAFETY: `dst..dst + size` lies inside the reserved guest view where Rust holds no references.
+        let kr =
+            unsafe { macos::mach_vm_protect(macos::task_self(), dst, size, 0, access.vm_prot()) };
+        assert_eq!(kr, macos::KERN_SUCCESS, "guest view mach_vm_protect failed: kern_return={kr}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn unmap(&self, at: u64, size: u64) {
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE | libc::MAP_FIXED;
         mmap(self.at(at, size), size, libc::PROT_NONE, flags, -1, 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn unmap(&self, at: u64, size: u64) {
+        assert!(
+            at.is_multiple_of(macos::HOST_PAGE_SIZE) && size.is_multiple_of(macos::HOST_PAGE_SIZE),
+            "macOS view unmap must be 16 KiB aligned"
+        );
+        let mut dst = self.at(at, size) as u64;
+        // SAFETY: `dst..dst + size` lies inside the reserved guest view. Atomically replaces the
+        // range with an anonymous `VM_PROT_NONE` reservation so the window stays reserved.
+        let kr = unsafe {
+            macos::mach_vm_map(
+                macos::task_self(),
+                &mut dst,
+                size,
+                0,
+                macos::VM_FLAGS_FIXED | macos::VM_FLAGS_OVERWRITE,
+                macos::MACH_PORT_NULL,
+                0,
+                0,
+                macos::VM_PROT_NONE,
+                macos::VM_PROT_READ | macos::VM_PROT_WRITE,
+                macos::VM_INHERIT_NONE,
+            )
+        };
+        assert_eq!(kr, macos::KERN_SUCCESS, "guest view unmap failed: kern_return={kr}");
     }
 }
 
@@ -1107,7 +1429,12 @@ impl Drop for View {
         // SAFETY: whoever has the address promised to keep the address space ([`super::AddressSpace::host_view`]).
         unsafe {
             let all = self.base.sub(AROUND as usize);
+            #[cfg(not(target_os = "macos"))]
             libc::munmap(all.cast(), (self.size + 2 * AROUND) as usize);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = macos::mach_vm_deallocate(macos::task_self(), all as u64, self.alloc_size);
+            }
         }
     }
 }

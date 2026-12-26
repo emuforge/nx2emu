@@ -12,7 +12,7 @@ publish.workspace = true
 nx2-types = { path = "../nx2-types" }
 bytemuck = "1"
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "android", target_arch = "aarch64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
 libc = "0.2"
 
 [lints]

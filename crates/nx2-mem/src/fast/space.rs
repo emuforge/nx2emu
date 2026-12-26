@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockWriteGuard};
 
 use bytemuck::Pod;
@@ -10,22 +10,48 @@ use nx2_types::{PAGE_SIZE, PAddr, VAddr};
 
 use super::PhysicalMemory;
 use super::host::{Access, Table, View};
+#[cfg(target_os = "macos")]
+use super::macos::HOST_PAGE_SIZE;
+use super::track::Protection;
 use crate::monitor::{Held, Mark, Monitor, Version};
 use crate::types::{Atomic, Fault, FaultKind, MapError, Permission, Region};
 
-// An entry of the table is the address of the page in main memory, with these in its low bits. 0 is not mapped.
+/// Number of 4 KiB guest pages spanned by one 16 KiB Apple Silicon host page.
+#[cfg(target_os = "macos")]
+const GUEST_PAGES_PER_HOST: u64 = HOST_PAGE_SIZE / PAGE_SIZE;
+
+// An entry of the table stores the 4 KiB-aligned physical page address in bits 12..40, permission
+// bits in 0..4, and JIT fast-path permission bits in 62..64. 0 is not mapped.
 const MAPPED: u64 = 1;
 const READ: u64 = 2;
 const WRITE: u64 = 4;
 const EXECUTE: u64 = 8;
 
-fn entry(physical: PAddr, permission: Permission) -> u64 {
+/// Mask for the 4 KiB-aligned physical page address stored in bits 12..40 of each table entry.
+const TABLE_PADDR_MASK: u64 = 0x0000_00ff_ffff_f000;
+
+/// Bit index in [`AddressSpace::fast_table`] entries set when direct guest loads are allowed
+/// (mapped, readable, and not pending GPU read-back).
+pub const TABLE_FAST_READ_BIT: u32 = 63;
+
+/// Bit index in [`AddressSpace::fast_table`] entries set when direct guest stores are allowed
+/// (mapped, writable, and neither write-watched nor pending GPU read-back).
+pub const TABLE_FAST_WRITE_BIT: u32 = 62;
+
+const TABLE_FAST_READ: u64 = 1 << TABLE_FAST_READ_BIT;
+const TABLE_FAST_WRITE: u64 = 1 << TABLE_FAST_WRITE_BIT;
+
+fn entry(physical: PAddr, permission: Permission, access: Access) -> u64 {
     let bit = |allowed, bit| if allowed { bit } else { 0 };
-    physical.0
+    let fast_read = access != Access::None;
+    let fast_write = access == Access::ReadWrite;
+    (physical.0 & TABLE_PADDR_MASK)
         | MAPPED
         | bit(permission.read, READ)
         | bit(permission.write, WRITE)
         | bit(permission.execute, EXECUTE)
+        | bit(fast_read, TABLE_FAST_READ)
+        | bit(fast_write, TABLE_FAST_WRITE)
 }
 
 /// Pages that lie one after another in main memory and were mapped the same way.
@@ -87,6 +113,10 @@ pub(super) struct Inner {
     /// The extents by where they are in main memory, once somebody asked. Every change of `extents` takes it away.
     places: Mutex<Option<Places>>,
     view: OnceLock<View>,
+    /// Whether this address space has registered with `memory.tracker()`.
+    tracker_registered: AtomicBool,
+    /// Whether generated code reads `TABLE_FAST_READ`/`TABLE_FAST_WRITE` bits from `table`.
+    fast_table_active: AtomicBool,
     listeners: RwLock<Vec<Listener>>,
 }
 
@@ -98,6 +128,7 @@ impl AddressSpace {
     /// An empty address space of 2^`bits` bytes (39 for the console's applications).
     #[must_use]
     pub fn new(memory: PhysicalMemory, bits: u32) -> Self {
+        assert!(memory.size() <= (1_u64 << 40), "physical memory exceeds 40-bit table entry range");
         let limit = 1 << bits;
         Self(Arc::new(Inner {
             memory,
@@ -106,6 +137,8 @@ impl AddressSpace {
             extents: RwLock::default(),
             places: Mutex::default(),
             view: OnceLock::new(),
+            tracker_registered: AtomicBool::new(false),
+            fast_table_active: AtomicBool::new(false),
             listeners: RwLock::default(),
         }))
     }
@@ -155,7 +188,17 @@ impl AddressSpace {
             slot.store(0, Ordering::Release);
         }
         if let Some(view) = self.0.view.get() {
+            #[cfg(not(target_os = "macos"))]
             view.unmap(at.0, size);
+            #[cfg(target_os = "macos")]
+            {
+                let start_hpage = range.start / GUEST_PAGES_PER_HOST;
+                let end_hpage = range.end.div_ceil(GUEST_PAGES_PER_HOST);
+                view.unmap(
+                    start_hpage * HOST_PAGE_SIZE,
+                    (end_hpage - start_hpage) * HOST_PAGE_SIZE,
+                );
+            }
         }
         drop(extents);
         self.0.tell(at, size);
@@ -208,7 +251,7 @@ impl AddressSpace {
     pub fn translate(&self, at: VAddr) -> Option<PAddr> {
         let at = untag(at);
         let entry = self.0.table.get(at.page_index() as usize)?.load(Ordering::Acquire);
-        (entry != 0).then(|| PAddr(entry & !(PAGE_SIZE - 1) | at.page_offset()))
+        (entry != 0).then(|| PAddr((entry & TABLE_PADDR_MASK) | at.page_offset()))
     }
 
     /// The address of a fault without its top byte, when that byte is not 0 and memory is mapped there without it. Then the
@@ -407,6 +450,12 @@ impl AddressSpace {
         all.push(Box::new(listener));
     }
 
+    fn register_with_tracker(&self, protection: &mut Protection<'_>) {
+        if !self.0.tracker_registered.swap(true, Ordering::AcqRel) {
+            self.0.memory.tracker().add_view(protection, Arc::downgrade(&self.0));
+        }
+    }
+
     /// Where address 0 of the guest is in the host, for generated code that accesses guest memory directly.
     ///
     /// The host faults where the guest may not do the access, and also where the [`Tracker`](super::Tracker) has to be
@@ -422,14 +471,61 @@ impl AddressSpace {
         // Under one lock, so that a change of the tracker's state comes here, or was before and is seen below.
         let tracker = self.0.memory.tracker();
         let mut protection = tracker.protection();
-        tracker.add_view(&mut protection, Arc::downgrade(&self.0));
+        self.register_with_tracker(&mut protection);
         let extents = self.0.write();
         if self.0.view.set(View::new(self.0.limit)).is_ok() {
+            #[cfg(not(target_os = "macos"))]
             for (&first, &extent) in &*extents {
                 self.0.show(first, extent, true);
             }
+            #[cfg(target_os = "macos")]
+            {
+                let mut next_hpage = 0_u64;
+                for (&first, &extent) in &*extents {
+                    let start = (first / GUEST_PAGES_PER_HOST).max(next_hpage);
+                    let end = (first + extent.pages).div_ceil(GUEST_PAGES_PER_HOST);
+                    if start < end {
+                        self.0.sync_host_pages(start..end, true);
+                        next_hpage = end;
+                    }
+                }
+            }
         }
         self.0.view.get().expect("a view").base()
+    }
+
+    /// Pointer to the flat 4 KiB guest page table (`1 << (bits - 12)` `AtomicU64` entries) for
+    /// inline software-TLB lookups in generated code.
+    ///
+    /// Each entry stores the 4 KiB-aligned physical page address in bits `12..40`
+    /// (`entry & 0x0000_00ff_ffff_f000`), [`TABLE_FAST_READ_BIT`] (bit 63) when direct loads are
+    /// allowed, and [`TABLE_FAST_WRITE_BIT`] (bit 62) when direct stores are allowed. Calling this
+    /// registers the address space with [`Tracker`](super::Tracker) and synchronizes existing
+    /// entries so the fast bits stay exact across write-watching and GPU read-back transitions.
+    #[must_use]
+    pub fn fast_table(&self) -> *const AtomicU64 {
+        if !self.0.fast_table_active.load(Ordering::Acquire) {
+            let tracker = self.0.memory.tracker();
+            let mut protection = tracker.protection();
+            let extents = self.0.write();
+            if !self.0.fast_table_active.load(Ordering::Relaxed) {
+                self.register_with_tracker(&mut protection);
+                for (&first, &extent) in &*extents {
+                    self.0.fill_table(first, extent);
+                }
+                self.0.fast_table_active.store(true, Ordering::Release);
+            }
+        }
+        self.0.table.as_ptr()
+    }
+
+    /// Base host pointer of the single contiguous guest main memory mapping paired with
+    /// [`AddressSpace::fast_table`].
+    ///
+    /// Valid for the lifetime of this address space, and only for instructions that Rust does not see.
+    #[must_use]
+    pub fn phys_base(&self) -> *mut u8 {
+        self.0.memory.shared().base()
     }
 
     /// The versions for exclusive accesses: that of an address is at its offset in its page, divided by 16. Generated code
@@ -462,7 +558,7 @@ impl AddressSpace {
             Some(slot) => {
                 let entry = slot.load(Ordering::Acquire);
                 if entry & needed != 0 {
-                    return Ok(PAddr(entry & !(PAGE_SIZE - 1) | untagged.page_offset()));
+                    return Ok(PAddr((entry & TABLE_PADDR_MASK) | untagged.page_offset()));
                 }
                 Err(Fault { address, kind })
             }
@@ -541,14 +637,20 @@ impl Inner {
     }
 
     fn fill_table(&self, first: u64, extent: Extent) {
-        let mut value = entry(extent.physical, extent.permission);
-        for slot in &self.table[first as usize..(first + extent.pages) as usize] {
-            slot.store(value, Ordering::Release);
-            value += PAGE_SIZE;
+        let tracker = self.memory.tracker();
+        let base_page = extent.physical.page_index();
+        let mut phys = extent.physical;
+        for (i, slot) in
+            self.table[first as usize..(first + extent.pages) as usize].iter().enumerate()
+        {
+            let access = tracker.access(base_page + i as u64, extent.permission);
+            slot.store(entry(phys, extent.permission, access), Ordering::Release);
+            phys = phys.add(PAGE_SIZE);
         }
     }
 
     /// Brings the view in line with an extent. The caller has the lock, and that of [`Tracker::protection`](super::Tracker).
+    #[cfg(not(target_os = "macos"))]
     fn show(&self, first: u64, extent: Extent, map: bool) {
         let Some(view) = self.view.get() else { return };
         let tracker = self.memory.tracker();
@@ -571,14 +673,137 @@ impl Inner {
         }
     }
 
-    /// Allows this in the view, where these pages of main memory are and the mapping allows it, too.
-    pub(super) fn protect_view(&self, pages: Range<u64>, access: Access) {
+    /// Brings the 16 KiB-page host view in line with an extent on Apple Silicon macOS.
+    /// The caller holds `extents` and [`Tracker::protection`](super::Tracker).
+    #[cfg(target_os = "macos")]
+    fn show(&self, first: u64, extent: Extent, map: bool) {
+        let start_hpage = first / GUEST_PAGES_PER_HOST;
+        let end_hpage = (first + extent.pages).div_ceil(GUEST_PAGES_PER_HOST);
+        self.sync_host_pages(start_hpage..end_hpage, map);
+    }
+
+    /// Evaluates whether 16 KiB host page `hpage` can be directly mapped into `View`: all 4
+    /// constituent 4 KiB guest pages must be mapped to 4 contiguous 4 KiB physical pages starting
+    /// at a 16 KiB-aligned physical address. Returns `Some((phys_base, access))` with `access` as
+    /// the intersection of the 4 pages' effective permissions and tracker states, or `None` if
+    /// the host page must stay anonymous `PROT_NONE`.
+    #[cfg(target_os = "macos")]
+    fn host_page_state(&self, hpage: u64) -> Option<(u64, Access)> {
+        let v0 = (hpage * GUEST_PAGES_PER_HOST) as usize;
+        if v0 + (GUEST_PAGES_PER_HOST as usize) > self.table.len() {
+            return None;
+        }
+        let entries = [
+            self.table[v0].load(Ordering::Acquire),
+            self.table[v0 + 1].load(Ordering::Acquire),
+            self.table[v0 + 2].load(Ordering::Acquire),
+            self.table[v0 + 3].load(Ordering::Acquire),
+        ];
+        if entries.iter().any(|&e| e & MAPPED == 0) {
+            return None;
+        }
+        let p0 = entries[0] & TABLE_PADDR_MASK;
+        if !p0.is_multiple_of(HOST_PAGE_SIZE) {
+            return None;
+        }
+        for (i, &e) in entries.iter().enumerate().skip(1) {
+            if (e & TABLE_PADDR_MASK) != p0 + (i as u64) * PAGE_SIZE {
+                return None;
+            }
+        }
+        let tracker = self.memory.tracker();
+        let mut combined = Access::ReadWrite;
+        for (i, &e) in entries.iter().enumerate() {
+            let perm = Permission {
+                read: e & READ != 0,
+                write: e & WRITE != 0,
+                execute: e & EXECUTE != 0,
+            };
+            let page_access = tracker.access((p0 / PAGE_SIZE) + i as u64, perm);
+            combined = combined.intersect(page_access);
+            if combined == Access::None {
+                break;
+            }
+        }
+        Some((p0, combined))
+    }
+
+    /// Synchronizes 16 KiB host pages in `hpages` with `self.table` and the tracker.
+    ///
+    /// When `map` is true, eligible host pages are mapped (coalescing contiguous runs with
+    /// matching physical addresses and protections). When `map` is false, only already-eligible
+    /// backed host pages have their protections updated; ineligible host pages stay `PROT_NONE`.
+    #[cfg(target_os = "macos")]
+    fn sync_host_pages(&self, hpages: Range<u64>, map: bool) {
         let Some(view) = self.view.get() else { return };
+        let mut h = hpages.start;
+        while h < hpages.end {
+            let Some((p0, access)) = self.host_page_state(h) else {
+                h += 1;
+                continue;
+            };
+            let mut count = 1_u64;
+            while h + count < hpages.end {
+                let Some((pn, next_access)) = self.host_page_state(h + count) else {
+                    break;
+                };
+                if next_access != access {
+                    break;
+                }
+                if map && pn != p0 + count * HOST_PAGE_SIZE {
+                    break;
+                }
+                count += 1;
+            }
+            let (at, size) = (h * HOST_PAGE_SIZE, count * HOST_PAGE_SIZE);
+            if map {
+                view.map(at, size, self.memory.shared(), p0, access);
+            } else {
+                view.protect(at, size, access);
+            }
+            h += count;
+        }
+    }
+
+    /// Allows this in the view and fast page table, where these pages of main memory are and the
+    /// mapping allows it, too.
+    pub(super) fn protect_view(&self, pages: Range<u64>, access: Access) {
+        let view = self.view.get();
+        let update_table = self.fast_table_active.load(Ordering::Acquire);
+        if view.is_none() && !update_table {
+            return;
+        }
         // A mapping that is made or changed waits for the caller's lock, and one that goes away for this one.
         let extents = self.extents.read().expect("no panic under the lock");
         let mut places = self.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let tracker = self.memory.tracker();
         for (first, part) in places.get_or_insert_with(|| Places::new(&extents)).within(&pages) {
-            view.protect(first * PAGE_SIZE, part.pages * PAGE_SIZE, access.within(part.permission));
+            if update_table {
+                let base_page = part.physical.page_index();
+                let mut phys = part.physical;
+                for (i, slot) in
+                    self.table[first as usize..(first + part.pages) as usize].iter().enumerate()
+                {
+                    let effective = tracker.access(base_page + i as u64, part.permission);
+                    slot.store(entry(phys, part.permission, effective), Ordering::SeqCst);
+                    phys = phys.add(PAGE_SIZE);
+                }
+            }
+            if let Some(view) = view {
+                #[cfg(not(target_os = "macos"))]
+                view.protect(
+                    first * PAGE_SIZE,
+                    part.pages * PAGE_SIZE,
+                    access.within(part.permission),
+                );
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (view, access);
+                    let start_hpage = first / GUEST_PAGES_PER_HOST;
+                    let end_hpage = (first + part.pages).div_ceil(GUEST_PAGES_PER_HOST);
+                    self.sync_host_pages(start_hpage..end_hpage, false);
+                }
+            }
         }
     }
 }

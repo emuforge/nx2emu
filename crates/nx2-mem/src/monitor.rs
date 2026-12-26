@@ -61,7 +61,11 @@ impl Monitor {
         Self((0..PAGE_SIZE / 16).map(|_| Version::default()).collect())
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    ))]
     pub fn versions(&self) -> &[Version] {
         &self.0
     }

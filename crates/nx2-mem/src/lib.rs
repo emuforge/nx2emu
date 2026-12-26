@@ -11,35 +11,72 @@
 //! [`Tracker`] tells the renderer which pages the guest wrote, and calls it before the guest reads what only
 //! the graphics card has.
 //!
-//! There are two versions with the same interface. `fast` has all of main memory in one mapping of the host. `slow` is
-//! safe code only, for tests and for hosts that `fast` does not know: it needs Linux on x86-64.
+//! There are two versions with the same interface. `fast` has all of main memory in one mapping of the host,
+//! on Linux (x86-64 and AArch64), Android (AArch64), and macOS (AArch64). `slow` is safe code only, for tests
+//! and for hosts that `fast` does not support.
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    )
+))]
 mod compare;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "android", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
 mod fast;
 mod monitor;
-// On this host only the tests use it, and not all of it.
-#[cfg_attr(all(target_os = "linux", target_arch = "x86_64"), allow(dead_code))]
-#[cfg(any(test, not(all(target_os = "linux", target_arch = "x86_64"))))]
+// On hosts with `fast`, only the tests use `slow`, and not all of it.
+#[cfg_attr(
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    ),
+    allow(dead_code)
+)]
+#[cfg(any(
+    test,
+    not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "android", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+    ))
+))]
 mod slow;
 #[cfg(test)]
 mod tests;
 mod types;
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use fast::{AddressSpace, PhysicalMemory, Tracker};
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "android", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+))]
+pub use fast::{AddressSpace, PhysicalMemory, TABLE_FAST_READ_BIT, TABLE_FAST_WRITE_BIT, Tracker};
 pub use monitor::{Mark, Version};
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "android", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64"),
+)))]
 pub use slow::{AddressSpace, PhysicalMemory, Tracker};
 pub use types::{Atomic, Fault, FaultKind, MapError, Permission, ReadBack, Region};
 
 /// Plain data that can be copied from and to guest memory.
 pub use bytemuck::Pod;
 
-/// Marks a Linux mmap region as excluded from core dumps (`MADV_DONTDUMP`), so a multi-gigabyte
+/// Marks a Linux/Android mmap region as excluded from core dumps (`MADV_DONTDUMP`), so a multi-gigabyte
 /// guest RAM reservation never stalls shutdown or crashes writing a multi-gigabyte core file.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "android", target_arch = "aarch64"),
+))]
 pub(crate) fn mark_dontdump(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
@@ -50,7 +87,13 @@ pub(crate) fn mark_dontdump(ptr: *mut u8, len: usize) {
     let _ = unsafe { libc::madvise(ptr.cast(), len, libc::MADV_DONTDUMP) };
 }
 
-#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    test,
+    any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "android", target_arch = "aarch64"),
+    )
+))]
 mod dontdump_tests {
     use super::mark_dontdump;
 
