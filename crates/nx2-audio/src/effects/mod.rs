@@ -1,6 +1,6 @@
 //! Effects of a mix.
 
-mod aux;
+mod auxiliary;
 mod compressor;
 mod delay;
 mod i3dl2;
@@ -181,8 +181,8 @@ impl Effect {
                     place.lines.mix(from, to, volume, place.precision);
                 }
             }
-            Self::AUX => aux::run(self, place),
-            Self::CAPTURE => aux::capture(self, place),
+            Self::AUX => auxiliary::run(self, place),
+            Self::CAPTURE => auxiliary::capture(self, place),
             Self::FILTER => self.filter(place),
             Self::DELAY | Self::REVERB | Self::I3DL2 | Self::LIMITER | Self::COMPRESSOR => {
                 self.whole(place);
