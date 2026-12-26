@@ -68,7 +68,7 @@ const GPU_FENCE_BEHAVIOR: GpuFenceBehavior = GpuFenceBehavior::Default;
 /// without stalling on a Vulkan submission; set `EDEN_NX2_GPU_LEVEL_HIGH=1` to force every fence
 /// to wait on the host GPU. Query report fences (`G_SIGNALING_QUERY_REPORT_FENCE`) and forced
 /// waits (`wait_pending_fences(true)`) are always delayed regardless of this setting.
-fn is_gpu_level_high() -> bool {
+pub(crate) fn is_gpu_level_high() -> bool {
     static HIGH: LazyLock<bool> = LazyLock::new(|| {
         std::env::var("EDEN_NX2_GPU_LEVEL_HIGH")
             .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
@@ -381,14 +381,13 @@ impl FenceManager {
                         continue;
                     };
                     if tick != 0 {
-                        // Mirror Lichii `Scheduler::WaitSubmitted` (`vk_scheduler.cpp:303-328`):
-                        // when a fence tick was held back by `defer_flush()`, wake `GPURender` /
-                        // `GPUBack` immediately to submit it instead of sleeping 2 ms blind, then
-                        // yield/sleep in 50 us slices until the tick is submitted or popped.
+                        // Allow `scheduler.defer_flush()`'s batching window to coalesce bursts of
+                        // query-report fences before forcing a submit: wait briefly for GPURender
+                        // to submit naturally (or for GPUFront to request a flush), then wake
+                        // GPURender only if `tick` is still unsubmitted.
                         if tick >= master.current_tick() {
-                            wake_release();
-                            let mut spins = 0u32;
                             let mut already_popped = false;
+                            let mut wait_slices = 0u32;
                             while tick >= master.current_tick() {
                                 {
                                     let guard = watcher
@@ -402,26 +401,22 @@ impl FenceManager {
                                         already_popped = true;
                                         break;
                                     }
-                                    if spins >= 64 {
-                                        let (guard, _) = watcher
-                                            .cv
-                                            .wait_timeout(guard, Duration::from_micros(50))
-                                            .unwrap_or_else(PoisonError::into_inner);
-                                        if guard.stop {
-                                            return;
-                                        }
-                                        if guard.generation != generation {
-                                            already_popped = true;
-                                            break;
-                                        }
+                                    let (guard, _) = watcher
+                                        .cv
+                                        .wait_timeout(guard, Duration::from_micros(50))
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    if guard.stop {
+                                        return;
+                                    }
+                                    if guard.generation != generation {
+                                        already_popped = true;
+                                        break;
                                     }
                                 }
-                                if spins < 64 {
-                                    std::thread::yield_now();
-                                } else if spins % 8 == 0 {
+                                wait_slices = wait_slices.saturating_add(1);
+                                if wait_slices == 4 || (wait_slices > 4 && wait_slices % 8 == 0) {
                                     wake_release();
                                 }
-                                spins = spins.saturating_add(1);
                             }
                             if already_popped {
                                 continue;
@@ -699,7 +694,7 @@ impl FenceManager {
     }
 
     /// Releases every fence that the host GPU has passed, without waiting.
-    fn release_signaled(rasterizer: &mut RasterizerVulkan) {
+    pub(crate) fn release_signaled(rasterizer: &mut RasterizerVulkan) {
         while Self::release_batch(rasterizer, false) {}
     }
 

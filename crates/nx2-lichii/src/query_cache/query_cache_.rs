@@ -383,8 +383,31 @@ impl QueryCacheBase {
             );
         }
         let Some(cpu_addr) = cpu_addr_opt else { return };
-        // Below High accuracy a payload without a fence goes to `write_immediate` here (query_cache.h:317). The accuracy is
-        // High.
+        if !is_fence
+            && !crate::fence_manager::is_gpu_level_high()
+            && counter_type == QueryType::Payload
+        {
+            // Synced by value (Lichii `query_cache.h:317-324`): a query freed here could be built
+            // again before the sync reads it.
+            let (cache, runtime, mut context) = rasterizer.query_parts(Some(maxwell3d));
+            let timestamp = if has_timestamp { context.gpu.get_ticks() } else { 0 };
+            cache.write_immediate(
+                &mut context,
+                addr,
+                cpu_addr,
+                payload,
+                has_timestamp,
+                mirrored,
+                timestamp,
+            );
+            cache.add_payload_sync(
+                runtime,
+                cpu_addr,
+                u64::from(payload),
+                if has_timestamp { 8 } else { 4 },
+            );
+            return;
+        }
         let sync_timestamp;
         let report_timestamp;
         let query_location;
@@ -476,6 +499,32 @@ impl QueryCacheBase {
         let has_timestamp = flags.has(QueryPropertiesFlags::HasTimeout);
         let is_fence = flags.has(QueryPropertiesFlags::IsAFence);
         let mirrored = flags.has(QueryPropertiesFlags::Nx2Mirror);
+        if !is_fence
+            && !crate::fence_manager::is_gpu_level_high()
+            && counter_type == QueryType::Payload
+        {
+            let (cache, runtime, mut context) = rasterizer.query_parts_render(None);
+            let timestamp = if has_timestamp { context.gpu.get_ticks() } else { 0 };
+            cache.write_immediate(
+                &mut context,
+                addr,
+                cpu_addr,
+                payload,
+                has_timestamp,
+                mirrored,
+                timestamp,
+            );
+            if !skip_buffer_sync {
+                cache.add_payload_sync(
+                    runtime,
+                    cpu_addr,
+                    u64::from(payload),
+                    if has_timestamp { 8 } else { 4 },
+                );
+            }
+            cache.note_report_landed(cpu_addr);
+            return;
+        }
         let streamer_id = counter_type.0 as usize;
         let sync_timestamp;
         let report_timestamp;
@@ -579,6 +628,10 @@ impl QueryCacheBase {
             }
         }
         let semaphores = context.gpu.semaphores();
+        if mirrored && semaphores.is_direct_release_word(addr) {
+            // The word got a direct release since the puller sent this one (Lichii `query_cache.h:521`).
+            return;
+        }
         if context.device_memory.get_pointer(cpu_addr).is_none() {
             // Unmapped: nothing to write.
         } else if mirrored && semaphores.diverts(cpu_addr) {
@@ -963,36 +1016,42 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
             finish_reads(&mut context, op_cpu_addr, if wide { 16 } else { 4 });
         }
         let semaphores = context.gpu.semaphores();
-        if context.device_memory.get_pointer(op_cpu_addr).is_none() {
-            // Unmapped since the report: nothing to write.
-        } else if op.mirrored && semaphores.diverts(op_cpu_addr) {
-            let guest = context.device_memory.read_u32(op_cpu_addr);
-            semaphores.set(op_cpu_addr, query_base.value as u32, guest);
-        } else if wide {
-            let timestamp =
-                if op.timestamp_captured { op.timestamp } else { context.gpu.get_ticks() };
-            context.device_memory.write_block_unsafe(op_cpu_addr + 8, &timestamp.to_le_bytes());
-            context.device_memory.write_block_unsafe(op_cpu_addr, &query_base.value.to_le_bytes());
+        if op.mirrored && semaphores.is_direct_release_word(op.addr) {
+            // The word got a direct release since the puller sent this one (Lichii `query_cache.h:429`).
         } else {
-            let value = query_base.value as u32;
-            context.device_memory.write_block_unsafe(op_cpu_addr, &value.to_le_bytes());
-        }
-        if !op.mirrored && op.counter_type == QueryType::Payload {
-            semaphores.note_direct_release(op_cpu_addr, op.addr);
-        }
-        semaphores.on_write(op_cpu_addr, query_base.value as u32);
-        let trace = frame_trace::sample(Event::Write);
-        if trace != 0 {
-            log_info!(
-                "DKB_QUERY write n={trace} path=completion as={} gpu={:#x} device={op_cpu_addr:#x} type={} bytes={} \
-                 value={:#x} flags={:#x}",
-                op.asid,
-                op.addr,
-                op.counter_type.0,
-                if wide { 8 } else { 4 },
-                query_base.value,
-                query_base.flags.0
-            );
+            if context.device_memory.get_pointer(op_cpu_addr).is_none() {
+                // Unmapped since the report: nothing to write.
+            } else if op.mirrored && semaphores.diverts(op_cpu_addr) {
+                let guest = context.device_memory.read_u32(op_cpu_addr);
+                semaphores.set(op_cpu_addr, query_base.value as u32, guest);
+            } else if wide {
+                let timestamp =
+                    if op.timestamp_captured { op.timestamp } else { context.gpu.get_ticks() };
+                context.device_memory.write_block_unsafe(op_cpu_addr + 8, &timestamp.to_le_bytes());
+                context
+                    .device_memory
+                    .write_block_unsafe(op_cpu_addr, &query_base.value.to_le_bytes());
+            } else {
+                let value = query_base.value as u32;
+                context.device_memory.write_block_unsafe(op_cpu_addr, &value.to_le_bytes());
+            }
+            if !op.mirrored && op.counter_type == QueryType::Payload {
+                semaphores.note_direct_release(op_cpu_addr, op.addr);
+            }
+            semaphores.on_write(op_cpu_addr, query_base.value as u32);
+            let trace = frame_trace::sample(Event::Write);
+            if trace != 0 {
+                log_info!(
+                    "DKB_QUERY write n={trace} path=completion as={} gpu={:#x} device={op_cpu_addr:#x} type={} bytes={} \
+                     value={:#x} flags={:#x}",
+                    op.asid,
+                    op.addr,
+                    op.counter_type.0,
+                    if wide { 8 } else { 4 },
+                    query_base.value,
+                    query_base.flags.0
+                );
+            }
         }
     }
     cache.pending_unregister.push(op.location);

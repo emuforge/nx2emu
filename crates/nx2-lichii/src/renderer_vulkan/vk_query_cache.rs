@@ -1860,7 +1860,7 @@ pub struct ValueSync {
     copies_setup: Vec<Vec<vk::BufferCopy>>,
     /// 4 KiB page -> `(vk::Buffer, page_offset)` pre-resolved by `GPUBack` for unlent query
     /// reports so `GPURender` can execute `sync_values` without touching `BufferCache`.
-    pre_resolved_buffers: HashMap<DAddr, (vk::Buffer, vk::DeviceSize)>,
+    pre_resolved_buffers: crate::common::page_hash::PageMap<DAddr, (vk::Buffer, vk::DeviceSize)>,
 }
 
 pub struct QueryCacheRuntime {

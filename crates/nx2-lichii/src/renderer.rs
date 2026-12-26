@@ -395,10 +395,17 @@ impl ReadBack for Reader {
         let mut last = None;
         let mut inner = lock(&renderer);
         let rasterizer = &mut inner.renderer.rasterizer;
-        rasterizer.drain_render_follower();
-        rasterizer.note_cpu_writes();
         let device_memory = Arc::clone(&rasterizer.device_memory);
+        let mut drained = false;
         device_memory.apply_op_on_paddr(page, |address| {
+            if !drained && rasterizer.read_back_page_is_clean_fast(address, PAGE_SIZE) {
+                return;
+            }
+            if !drained {
+                rasterizer.drain_render_follower();
+                rasterizer.note_cpu_writes();
+                drained = true;
+            }
             let area = rasterizer.get_flush_area(address, PAGE_SIZE);
             if area.preemtive {
                 return;
@@ -1134,6 +1141,7 @@ impl Renderer for VulkanRenderer {
                 query.payload,
                 query.subreport,
             );
+            inner.renderer.rasterizer.clear_query_sync_owed_if_empty();
         });
     }
 
