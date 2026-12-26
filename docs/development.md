@@ -171,6 +171,22 @@ NX2_WRITE_DOCS=1 cargo test -p nx2-services page
 - **Android (`aarch64-linux-android`):** Requires `ANDROID_HOME` and the Android NDK (`cmake` and
   NDK Clang build `opusic-sys`; no `nasm` is needed on `arm64-v8a`).
 
+## Interactive gameplay profiling (`tools/profile-play.sh`)
+
+To profile real interactive gameplay without manual attach steps, build the release binary and run:
+
+```text
+cargo build --release --bin nx2emu
+tools/profile-play.sh path/to/game.nx --out /tmp/nx2-profile
+```
+
+Play normally through the target scenes and close the window when finished. The wrapper records
+frame handover timestamps (`NX2EMU_TIMES`), built-in zero-cost-when-off GPU counters
+(`EDEN_NX2_GPU_PROFILE=1`), live per-thread CPU utilization (`top -H`), host GPU utilization and
+clocks (`nvidia-smi`), and `perf record` samples, then prints and saves a combined bottleneck
+report to `/tmp/nx2-profile/report.txt`. Pass `--frame-trace` (or `--gpu-sites`) only when GPU
+hardware pass timestamps are needed, as frame tracing disables unlent `GPURender` draws.
+
 ## The lab (`nx2emu-lab`)
 
 `apps/nx2emu-lab` is built on `forge-lab` and provides unattended sweeps and interactive sessions:

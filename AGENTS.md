@@ -91,6 +91,29 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
   and the app is
   [tested as a player sees it](https://github.com/emuforge/harness/blob/main/guides/playbooks/test-app.md).
 
+## Interactive profiling and optimization loop
+
+Real gameplay hotspots often differ sharply from title screens and idle scenes. When optimizing
+live gameplay performance with a player at the keyboard, use the repeatable playtest-and-profile
+loop backed by `tools/profile-play.sh`:
+
+1. **Build the standard release binary:** `cargo build --release --bin nx2emu`.
+2. **Launch with profiling hooked in:** run `tools/profile-play.sh path/to/game.nx --out DIR`.
+   This wraps the release binary with `NX2EMU_TIMES` (frame timestamps), `EDEN_NX2_GPU_PROFILE=1`
+   (scheduler submits, render pass end callers, follower drains, fence decisions, split waits, and
+   pipeline build summaries; zero cost when unset), live per-thread CPU sampling (`top -H`), host
+   GPU metrics (`nvidia-smi`), and `perf record`. Pass `--frame-trace` only when per-pass GPU
+   hardware timestamps are needed (it disables unlent `GPURender`).
+3. **Let the player play:** the player plays normally through the demanding scenes and closes the
+   window when finished; no manual start/stop timing is needed.
+4. **Analyze the generated report:** inspect `DIR/report.txt` (and `DIR/perf.data` sliced to the
+   gameplay window if needed) to separate host GPU limits, guest CPU limits, single-thread CPU
+   ceilings (`graphics`, `draws`, `GPURender`), render pass breaks, submission churn, and
+   synchronization or follower drains.
+5. **Apply game-agnostic fixes, verify, and repeat:** implement architectural improvements (never
+   title-specific workarounds), verify with `tools/check.sh`, commit verified local milestones,
+   rebuild release, and hand the new build back to the player to playtest and re-measure.
+
 ## Working
 
 - What knows no console and the next emulator needs is made in forge or the
