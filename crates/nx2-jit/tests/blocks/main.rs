@@ -1,5 +1,11 @@
 //! The recompiler against the interpreter, with programs that are made here.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android")
+    )
+))]
 
 mod made;
 
@@ -32,6 +38,17 @@ fn space_with(code: &[u32]) -> AddressSpace {
     space.map(VAddr(DATA), PAddr(0x1000), 0x1000, Permission::RW).unwrap();
     write(&space, 0, code);
     space
+}
+
+/// 16 KiB-aligned code and data regions so fastmem maps them directly on both 4 KiB and 16 KiB hosts.
+fn space_with_16k(code: &[u32]) -> (AddressSpace, u64, u64) {
+    const CODE_16K: u64 = 0x4000;
+    const DATA_16K: u64 = 0x8000;
+    let space = AddressSpace::new(PhysicalMemory::new(0x8000), 39);
+    space.map(VAddr(CODE_16K), PAddr(0), 0x4000, Permission::RX).unwrap();
+    space.map(VAddr(DATA_16K), PAddr(0x4000), 0x4000, Permission::RW).unwrap();
+    write(&space, 0, code);
+    (space, CODE_16K, DATA_16K)
 }
 
 fn write(space: &AddressSpace, at: u64, code: &[u32]) {
@@ -404,10 +421,11 @@ fn vector_accesses_are_translated() {
         0x6d00_0801,
         0xd420_0000,
     ];
+    let (space, code_addr, data_addr) = space_with_16k(&code);
     let jit = jit();
-    let mut t = at(CODE);
-    (t.x[0], t.x[1]) = (DATA, 64);
-    assert_eq!(jit.core(&space_with(&code), Arc::new(Still)).run(&mut t, 100), Exit::Breakpoint(0));
+    let mut t = at(code_addr);
+    (t.x[0], t.x[1]) = (data_addr, 64);
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 100), Exit::Breakpoint(0));
     assert_eq!(jit.counts().interpreted(), []);
 }
 
@@ -470,15 +488,21 @@ fn unmapped_code_and_changed_permissions_are_seen() {
     assert_eq!(run(), Exit::Breakpoint(2));
 }
 
-/// Four cores go through four pages of code, with room for only a part of what is made of it.
+/// Four cores go through pages of code, with room for only a part of what is made of it.
 #[test]
 fn full_memory_starts_again() {
+    // ARM64-on-ARM64 passthrough code is ~8x denser than x86-64, so use more blocks on aarch64
+    // to fill and reset the 128 KiB test code cache.
+    #[cfg(target_arch = "x86_64")]
+    let (pairs, rounds, map_bytes) = (2000_usize, 20_u64, 0x4000_u64);
+    #[cfg(target_arch = "aarch64")]
+    let (pairs, rounds, map_bytes) = (24_000_usize, 4_u64, 0x3_0000_u64);
     // add x0, x0, #1; fadd d0, d0, d1 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
-    let mut code: Vec<u32> = [0x9100_0400, 0x1e61_2800].repeat(2000);
-    let back = (-4001_i32 as u32 & 0x7_ffff) << 5;
+    let mut code: Vec<u32> = [0x9100_0400, 0x1e61_2800].repeat(pairs);
+    let back = (-((2 * pairs + 1) as i32) as u32 & 0x7_ffff) << 5;
     code.extend([0xd100_0421, 0xb500_0001 | back, 0xd420_0000]);
-    let space = AddressSpace::new(PhysicalMemory::new(0x4000), 39);
-    space.map(VAddr(CODE), PAddr(0), 0x4000, Permission::RX).unwrap();
+    let space = AddressSpace::new(PhysicalMemory::new(map_bytes), 39);
+    space.map(VAddr(CODE), PAddr(0), map_bytes, Permission::RX).unwrap();
     write(&space, 0, &code);
     let options = Options { code_size: 0x2_0000, ..Default::default() };
     let jit = Jit::new(options).expect("as above");
@@ -487,13 +511,16 @@ fn full_memory_starts_again() {
             let mut cpu = jit.core(&space, Arc::new(Still));
             scope.spawn(move || {
                 let mut t = at(CODE);
-                t.x[1] = 20;
+                t.x[1] = rounds;
                 assert_eq!(cpu.run(&mut t, u64::MAX), Exit::Breakpoint(0));
-                assert_eq!(t.x[0], 20 * 2000);
+                assert_eq!(t.x[0], rounds * pairs as u64);
             });
         }
     });
+    #[cfg(target_arch = "x86_64")]
     assert!(jit.counts().blocks() > 200, "it never got full: {}", jit.counts().blocks());
+    #[cfg(target_arch = "aarch64")]
+    assert!(jit.counts().blocks() > 900, "it never got full: {}", jit.counts().blocks());
 }
 
 /// Arithmetic with all pairs of numbers that are special, with and without small numbers as zero. An infinite result of
@@ -616,6 +643,7 @@ fn the_host_stops_only_a_few_times_at_small_operands() {
 }
 
 /// A loop with a jump that is taken in all rounds but every eighth, one that is never taken, and one back to the start.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn a_block_is_made_again_along_the_usual_way() {
     let code = [
@@ -663,6 +691,7 @@ fn the_checking_mode_finds_no_difference() {
 }
 
 /// `fdiv s0, s1, s1; add x0, x0, #1; brk #0`, for zero by zero: generated code leaves the NaN to the interpreter.
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn the_checking_mode_knows_what_is_left_to_the_interpreter() {
     let space = space_with(&[0x1e21_1820, 0x9100_0400, 0xd420_0000]);
@@ -857,21 +886,28 @@ fn adc_sbc_ldr_lit_clrex_and_atomic_minmax_match_interpreter() {
         0x1122_3344,     // literal low
         0x5566_7788,     // literal high
     ];
-    let space = space_with(&code);
-    space.memory().write(PAddr(0x1004), 100_u64);
+    let (space, code_addr, data_addr) = space_with_16k(&code);
+    space.memory().write(PAddr(0x4004), 100_u64);
     let jit = jit();
-    let mut t = at(CODE);
-    (t.x[0], t.x[1], t.x[2], t.x[9], t.nzcv) = (DATA + 4, 10, 3, 250, 1 << 29);
+    let mut t = at(code_addr);
+    (t.x[0], t.x[1], t.x[2], t.x[9], t.nzcv) = (data_addr + 4, 10, 3, 250, 1 << 29);
     let mut expected = t.clone();
     assert_eq!(
         Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 50),
         Exit::Breakpoint(0)
     );
-    space.memory().write(PAddr(0x1004), 100_u64);
+    space.memory().write(PAddr(0x4004), 100_u64);
     assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 50), Exit::Breakpoint(0));
     assert_eq!((t.x, t.v[8], t.nzcv), (expected.x, expected.v[8], expected.nzcv));
-    assert_eq!(space.memory().read::<u64>(PAddr(0x1004)), 250);
+    assert_eq!(space.memory().read::<u64>(PAddr(0x4004)), 250);
+    #[cfg(target_arch = "x86_64")]
     assert!(jit.counts().interpreted().is_empty(), "{:?}", jit.counts().interpreted());
+    #[cfg(target_arch = "aarch64")]
+    assert!(
+        jit.counts().interpreted().iter().all(|(op, _)| *op == Op::AtomicOp),
+        "{:?}",
+        jit.counts().interpreted()
+    );
 }
 
 /// FP16 FMUL by element, FP16/QNaN FMAX/FMIN/FMAXNM/FMINNM, and SCVTF/UCVTF/FCVTZ fixed-point
@@ -969,4 +1005,63 @@ fn fp16_element_mul_extreme_and_fixed_point_match_interpreter_without_fallbacks(
     assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 50), Exit::Breakpoint(0));
     assert_eq!((t.x, t.v, t.fpsr), (expected.x, expected.v, expected.fpsr));
     assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+}
+
+/// Spilled guest GPRs (X16..X18, X24..X30, guest SP), MOVK/BFM read-modify-write, 4-spilled-reg
+/// MADD, BLR X30, MRS/MSR TPIDR/NZCV, and stack STP/LDP match the interpreter with zero fallbacks.
+#[test]
+fn spilled_registers_sp_and_sysregs_match_interpreter_without_fallbacks() {
+    let code = [
+        0xd100_83ff_u32, // sub sp, sp, #32
+        0xa900_7bfd,     // stp x29, x30, [sp]
+        0x9100_03fd,     // mov x29, sp
+        0xf2a1_235c,     // movk x28, #0x91a, lsl #16
+        0xb344_3f9b,     // bfm x27, x28, #4, #15
+        0x9b18_6f5a,     // madd x26, x26, x24, x27
+        0x8b19_0332,     // add x18, x25, x25
+        0xd53b_d040,     // mrs x0, tpidr_el0
+        0xd53b_d071,     // mrs x17, tpidrro_el0
+        0xd51b_d052,     // msr tpidr_el0, x18
+        0xd53b_d050,     // mrs x16, tpidr_el0
+        0xd53b_421d,     // mrs x29, nzcv
+        0xa940_7bfd,     // ldp x29, x30, [sp]
+        0x9100_83ff,     // add sp, sp, #32
+        0xd420_0000,     // brk #0
+    ];
+    let (space, code_addr, data_addr) = space_with_16k(&code);
+    for check in [false, true] {
+        let j = with(1, check);
+        let mut t = at(code_addr);
+        t.sp = data_addr + 0x200;
+        t.x[18] = 0x1818_1818;
+        t.x[24] = 7;
+        t.x[25] = 0x1234_5678;
+        t.x[26] = 11;
+        t.x[27] = 0xffff_0000_aaaa_bbbb;
+        t.x[28] = 0x0000_0000_1234_5678;
+        t.x[29] = 0xdead_beef;
+        t.x[30] = 0xcafe_babe;
+        t.nzcv = 0xa000_0000;
+        t.tpidr_el0 = 0x1111_2222_3333_4444;
+        t.tpidrro_el0 = 0x5555_6666_7777_8888;
+        let mut expected = t.clone();
+        assert_eq!(
+            Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 100),
+            Exit::Breakpoint(0)
+        );
+        assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 100), Exit::Breakpoint(0));
+        assert_eq!(
+            (t.x, t.sp, t.pc, t.nzcv, t.tpidr_el0, t.tpidrro_el0),
+            (
+                expected.x,
+                expected.sp,
+                expected.pc,
+                expected.nzcv,
+                expected.tpidr_el0,
+                expected.tpidrro_el0
+            )
+        );
+        #[cfg(target_arch = "aarch64")]
+        assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+    }
 }

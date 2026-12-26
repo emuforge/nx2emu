@@ -140,10 +140,16 @@ fn the_interpreter_shows_nothing_that_arm_does_not_allow() {
 }
 
 /// Runs `test` with cores of the recompiler, and makes sure that generated code did it.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android")
+    )
+))]
 fn recompiler(test: impl FnOnce(&(dyn Fn(AddressSpace) -> Box<dyn Cpu> + Sync))) {
     let jit = nx2_jit::Jit::new(nx2_jit::Options { often: 1, ..Default::default() })
-        .expect("BMI1, BMI2 and LZCNT");
+        .expect("supported recompiler host");
     test(&|space| jit.core(&space, Arc::new(Still)));
     let counts = jit.counts();
     println!("{counts}");
@@ -155,13 +161,25 @@ fn recompiler(test: impl FnOnce(&(dyn Fn(AddressSpace) -> Box<dyn Cpu> + Sync)))
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android")
+    )
+))]
 fn a_list_without_locks_stays_whole_in_the_recompiler() {
     recompiler(|core| check_list(core));
 }
 
 #[test]
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android")
+    )
+))]
 fn the_recompiler_shows_nothing_that_arm_does_not_allow() {
     recompiler(|core| check(core));
 }

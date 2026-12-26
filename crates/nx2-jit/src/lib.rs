@@ -1,9 +1,14 @@
-//! The x86-64 recompiler for the console's processor. It does the same as
-//! [`nx2_cpu::Interpreter`], which it is tested against. [`macros`] has the one for the graphics processor's macros.
+//! The x86-64 and ARM64 recompilers for the console's processor. They do the same as
+//! [`nx2_cpu::Interpreter`], which they are tested against. [`macros`] has the one for the graphics processor's macros.
 //!
-//! Host-specific code stays in this crate, behind [`nx2_cpu::Cpu`] and [`macros::Program`]. It is for Linux on x86-64, and
-//! elsewhere [`Jit::new`] and [`macros::Program::new`] give nothing.
+//! Host-specific code stays in this crate, behind [`nx2_cpu::Cpu`] and [`macros::Program`]. On unsupported hosts,
+//! [`Jit::new`] and [`macros::Program::new`] give nothing.
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+mod arm64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod assembler;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -54,17 +59,28 @@ impl Default for Options {
 /// Makes cores. Those of one address space share their code.
 pub struct Jit {
     #[cfg_attr(
-        not(all(target_os = "linux", target_arch = "x86_64")),
+        not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            )
+        )),
         expect(dead_code, reason = "no core is made here")
     )]
     options: Options,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     caches: cache::Caches,
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android")
+    ))]
+    caches: arm64::cache::Caches,
     counts: Arc<Counts>,
 }
 
 impl Jit {
-    /// Nothing for a host that is not Linux on x86-64, or a processor without BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ,
+    /// Nothing for an unsupported host, or an x86-64 processor without BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ,
     /// AVX2 or FMA.
     #[must_use]
     pub fn new(options: Options) -> Option<Self> {
@@ -81,6 +97,11 @@ impl Jit {
             options,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             caches: cache::Caches::default(),
+            #[cfg(all(
+                target_arch = "aarch64",
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            ))]
+            caches: arm64::cache::Caches::default(),
             counts: Arc::new(counts),
         })
     }
@@ -100,14 +121,46 @@ impl Jit {
             let counts = Arc::clone(&self.counts);
             Box::new(core::Core::new(space.clone(), clock, cache, counts, self.options.check))
         };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(all(
+            target_arch = "aarch64",
+            any(target_os = "macos", target_os = "linux", target_os = "android")
+        ))]
+        return {
+            let cache = self.caches.of(space, self.options, &self.counts.blocks);
+            let counts = Arc::clone(&self.counts);
+            Box::new(arm64::core::Core::new(
+                space.clone(),
+                clock,
+                cache,
+                counts,
+                self.options.check,
+            ))
+        };
+        #[cfg(not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "macos", target_os = "linux", target_os = "android")
+            )
+        )))]
         return Box::new(nx2_cpu::Interpreter::new(space.clone(), clock));
     }
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+use arm64::host_can;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use translate::host_can;
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android")
+    )
+)))]
 fn host_can() -> bool {
     false
 }

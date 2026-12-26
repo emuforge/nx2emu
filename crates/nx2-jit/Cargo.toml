@@ -13,7 +13,7 @@ nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-cpu = { path = "../nx2-cpu" }
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux", target_os = "android"))))'.dependencies]
 libc = "0.2"
 
 # What follows up to the next heading is not for the vectors example, and pack.sh leaves it out.
