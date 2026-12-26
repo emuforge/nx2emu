@@ -1,12 +1,18 @@
 //! The console, as forge-app sees one.
 
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use forge_app::screen::Screen;
 #[cfg(unix)]
-use forge_app::screen::{SharedBuffer, SharedPicture};
+use forge_app::screen::{
+    DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
+};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use nx2_core::{
     Anisotropy, Card, Live, MemoryUse, Resolution, Settings, SoundOut, TextureCompression, Times,
@@ -28,6 +34,10 @@ pub struct Game {
     shape: f64,
     #[cfg(unix)]
     sharing: Sharing,
+    #[cfg(unix)]
+    dmabuf: DmabufMode,
+    #[cfg(unix)]
+    dmabuf_in_flight: VecDeque<(u32, Arc<OwnedFd>)>,
     times: Option<Times>,
     sound: Arc<Sound>,
     notice: Notice,
@@ -65,6 +75,20 @@ enum Sharing {
     On,
     Off,
 }
+
+/// Whether the renderer's pictures go to a streaming host as Linux DRM PRIME DMA-BUFs.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DmabufMode {
+    /// Not probed yet.
+    Unknown,
+    On,
+    Off,
+}
+
+/// Maximum number of DMA-BUF ring frames kept in flight with an ABI 0.5 streaming host.
+#[cfg(unix)]
+const MAX_DMABUF_IN_FLIGHT: usize = 2;
 
 const OFF: &str = "the console is off";
 
@@ -141,6 +165,10 @@ impl Game {
             shape: 16.0 / 9.0,
             #[cfg(unix)]
             sharing: Sharing::Unknown,
+            #[cfg(unix)]
+            dmabuf: DmabufMode::Unknown,
+            #[cfg(unix)]
+            dmabuf_in_flight: VecDeque::with_capacity(4),
             times,
             sound,
             notice,
@@ -215,6 +243,75 @@ impl Game {
             stride: picture.stride,
         })
     }
+
+    /// Waits for any in-flight ABI 0.5 DMA-BUF ring frames and releases their slots back to the
+    /// renderer.
+    #[cfg(unix)]
+    fn drain_dmabuf_in_flight(&mut self, screen: &mut Screen<'_>) {
+        if !self.dmabuf_in_flight.is_empty() {
+            if screen.accepts_dmabuf_ring() {
+                screen.dmabuf_wait(0);
+            }
+            if let Some(live) = &self.live {
+                for (id, _fd) in self.dmabuf_in_flight.drain(..) {
+                    live.mark_dmabuf_released(id);
+                }
+            } else {
+                self.dmabuf_in_flight.clear();
+            }
+        }
+    }
+
+    /// Disables DMA-BUF export for this session, draining any in-flight frames first.
+    #[cfg(unix)]
+    fn stop_dmabuf(&mut self, screen: &mut Screen<'_>) {
+        self.drain_dmabuf_in_flight(screen);
+        if let Some(live) = &self.live {
+            live.disable_dmabuf();
+        }
+        self.dmabuf = DmabufMode::Off;
+    }
+
+    /// Shows the new picture, if there is one, through a zero-copy Linux DRM PRIME DMA-BUF.
+    #[cfg(unix)]
+    fn present_dmabuf(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        let live = self.live.as_ref().ok_or(OFF)?;
+        let (made, making) = live.making();
+        let wants = (made > 0 || making.is_some()) && self.notice.wants(made);
+        let dmabuf = live.dmabuf(wants)?;
+        let Some(frame) = dmabuf.frame else {
+            self.notify(screen);
+            return Ok(());
+        };
+        let [width, height] = frame.size;
+        let picture = DmabufPicture {
+            fd: frame.fd.as_raw_fd(),
+            size: (width, height),
+            offset: frame.offset,
+            stride: frame.stride,
+            drm_format: DRM_FORMAT_ABGR8888,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        };
+        if screen.accepts_dmabuf_ring() {
+            if let Err(why) = screen.dmabuf_push(u64::from(frame.id), picture) {
+                live.mark_dmabuf_released(frame.id);
+                return Err(why);
+            }
+            self.dmabuf_in_flight.push_back((frame.id, frame.fd));
+            while self.dmabuf_in_flight.len() > MAX_DMABUF_IN_FLIGHT {
+                if let Some((done_id, _done_fd)) = self.dmabuf_in_flight.pop_front() {
+                    screen.dmabuf_wait(u64::from(done_id));
+                    live.mark_dmabuf_released(done_id);
+                }
+            }
+        } else {
+            let res = screen.dmabuf(picture);
+            live.mark_dmabuf_released(frame.id);
+            res?;
+        }
+        self.came(width, height, dmabuf.pixels.map(|p| p.rgba));
+        Ok(())
+    }
 }
 
 impl Console for Game {
@@ -238,6 +335,17 @@ impl Console for Game {
         }
     }
     fn turn_off(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Some(live) = &self.live {
+                for (id, _fd) in self.dmabuf_in_flight.drain(..) {
+                    live.mark_dmabuf_released(id);
+                }
+                live.disable_dmabuf();
+            } else {
+                self.dmabuf_in_flight.clear();
+            }
+        }
         // It is turned on again next, and the card has no room for two.
         if let Some(mut live) = self.live.take() {
             live.turn_off(Duration::from_secs(10));
@@ -262,6 +370,36 @@ impl Console for Game {
         live.ended().map_or(Ok(()), Err)
     }
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(unix)]
+        if screen.accepts_dmabuf() {
+            if self.dmabuf == DmabufMode::Unknown
+                && let Some(live) = &self.live
+            {
+                let supported = live.supports_dmabuf();
+                self.dmabuf = if supported { DmabufMode::On } else { DmabufMode::Off };
+                let how = if supported {
+                    "streaming pictures stay on the card (DMA-BUF)"
+                } else {
+                    "DMA-BUF export unavailable; streaming pictures go through memory"
+                };
+                eprintln!("video: {how}");
+            }
+            if self.dmabuf == DmabufMode::On {
+                match self.present_dmabuf(screen) {
+                    Ok(()) => return Ok(()),
+                    Err(why) => {
+                        eprintln!("video: DMA-BUF unavailable, falling back: {why}");
+                        self.stop_dmabuf(screen);
+                    }
+                }
+            }
+        } else if self.dmabuf == DmabufMode::On {
+            self.drain_dmabuf_in_flight(screen);
+            if let Some(live) = &self.live {
+                live.disable_dmabuf();
+            }
+            self.dmabuf = DmabufMode::Unknown;
+        }
         #[cfg(unix)]
         if self.shares(screen) {
             match self.present_shared(screen) {

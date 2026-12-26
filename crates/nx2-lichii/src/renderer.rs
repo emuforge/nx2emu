@@ -56,6 +56,8 @@ use crate::renderer_vulkan::vk_frame_dump::{BufferData, Picture, Readbacks};
 use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_rasterizer::{AccelerateDMA, ChannelInfo, RasterizerVulkan};
 use crate::shader_cache::nx2_compute_writes;
+#[cfg(unix)]
+use crate::share::Dmabufs;
 use crate::share::{Pictures, Shares, Side};
 use crate::surface::android::PixelFormat;
 use crate::vulkan_common::vulkan_device::SHADER_DIR;
@@ -308,6 +310,8 @@ struct Telling {
 
 pub(crate) struct Inner {
     pub(crate) shares: Shares,
+    #[cfg(unix)]
+    pub(crate) dmabufs: Dmabufs,
     pub(crate) side: Arc<Side>,
     pub(crate) renderer: RendererVulkan,
     managers: MemoryManagers,
@@ -481,11 +485,13 @@ impl VulkanRenderer {
                 &mut callback,
             );
         }
+        let master = Arc::clone(renderer.rasterizer.scheduler.get_master_semaphore());
         let side = Arc::new(Side::new(
             &renderer.device,
             renderer.rasterizer.scheduler.worker_state().submit_watch(),
+            #[cfg(unix)]
+            Arc::downgrade(&master),
         ));
-        let master = Arc::clone(renderer.rasterizer.scheduler.get_master_semaphore());
         let list_pages = renderer.rasterizer.buffer_cache.shared_list_pages();
         let master_weak = Arc::downgrade(&master);
         let pending_fences = renderer.rasterizer.fence_manager.pending_count_flag();
@@ -503,6 +509,8 @@ impl VulkanRenderer {
             renderer,
             managers: MemoryManagers::new(Arc::clone(&device_memory), sparse_regions),
             shares: Shares::default(),
+            #[cfg(unix)]
+            dmabufs: Dmabufs::default(),
             side,
             pictures: 0,
             report: Report::default(),
@@ -772,6 +780,9 @@ impl Drop for VulkanRenderer {
             let _ = handle.join();
         }
         let mut inner = lock(&self.inner);
+        #[cfg(unix)]
+        let Inner { renderer, shares, dmabufs, side, .. } = &mut *inner;
+        #[cfg(not(unix))]
         let Inner { renderer, shares, side, .. } = &mut *inner;
         let rasterizer = &mut renderer.rasterizer;
         rasterizer.signal_fence(Box::new(|_| {}));
@@ -779,6 +790,8 @@ impl Drop for VulkanRenderer {
         rasterizer.scheduler.finish(&mut rasterizer.state_tracker);
         side.close();
         std::mem::take(shares).close(&renderer.device);
+        #[cfg(unix)]
+        std::mem::take(dmabufs).close(&renderer.device);
     }
 }
 
@@ -1898,7 +1911,20 @@ impl Renderer for VulkanRenderer {
         inner.renderer.composite(&framebuffers);
         inner.pictures += 1;
         inner.side.note_presented(inner.pictures);
-        if inner.side.is_window_active()
+        #[cfg(unix)]
+        let staged_dmabuf = if inner.side.is_dmabuf_active() {
+            if let Err(error) = inner.stage_dmabuf_into_mailbox() {
+                inner.say(&format!("graphics card: dmabuf staging failed: {error}"));
+                inner.side.disable_dmabuf();
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(unix))]
+        let staged_dmabuf = false;
+        if !staged_dmabuf
+            && inner.side.is_window_active()
             && let Err(error) = inner.stage_share_into_mailbox()
         {
             inner.say(&format!("graphics card: share staging failed: {error}"));

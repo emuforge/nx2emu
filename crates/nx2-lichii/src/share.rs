@@ -26,6 +26,8 @@ use nx2_gpu::Frame;
 use crate::renderer::Named;
 use crate::renderer::{Error, Inner};
 use crate::renderer_vulkan::present::util::download_color_image;
+#[cfg(unix)]
+use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_scheduler::SubmitWatch;
 use crate::vulkan_common::vulkan_device::Device;
 
@@ -71,7 +73,40 @@ pub struct Shared {
     pub pixels: Option<Frame>,
 }
 
+/// Linear RGBA8 picture exported as a Linux DRM PRIME DMA-BUF (`DRM_FORMAT_ABGR8888`,
+/// `DRM_FORMAT_MOD_LINEAR`) for zero-copy streaming hosts.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub struct DmabufFrame {
+    /// Non-zero slot identifier unique across ring reallocations, used with `dmabuf_push` /
+    /// `dmabuf_wait` and [`Pictures::mark_dmabuf_released`].
+    pub id: u32,
+    /// Shared handle keeping the exported Linux DMA-BUF file descriptor open while in flight.
+    pub fd: Arc<OwnedFd>,
+    /// Width and height in pixels.
+    pub size: [u32; 2],
+    /// Byte offset of the first row inside the DMA-BUF (always 0).
+    pub offset: u64,
+    /// Bytes from one row to the next (4 bytes per pixel, rounded up to a multiple of 256).
+    pub stride: u32,
+}
+
+/// What [`Pictures::dmabuf`] gives.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub struct DmabufResult {
+    /// The new DMA-BUF picture, or `None` when it is still the same.
+    pub frame: Option<DmabufFrame>,
+    /// The new picture's pixels, when they were asked for.
+    pub pixels: Option<Frame>,
+}
+
 const BUFFERS: usize = 3;
+
+/// Four slots in the DMA-BUF ring: up to two in flight in an ABI 0.5 streaming encoder, one
+/// staged in `Side::dmabuf_mailbox`, and one free for the next GPU frame.
+#[cfg(unix)]
+const DMABUF_BUFFERS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
@@ -265,6 +300,7 @@ fn slot(
     let shared = unsafe {
         OwnedFd::from_raw_fd(outside.memory.get_memory_fd(&info).named("vkGetMemoryFdKHR")?)
     };
+    let semaphore_ext = outside.semaphore.as_ref().ok_or(Error::NoMemoryType("other programs"))?;
     let mut semaphore = || {
         let opaque = vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD;
         let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(opaque);
@@ -276,7 +312,7 @@ fn slot(
         let info = vk::SemaphoreGetFdInfoKHR::default().semaphore(made).handle_type(opaque);
         // SAFETY: as for the memory.
         let fd = unsafe {
-            let fd = outside.semaphore.get_semaphore_fd(&info).named("vkGetSemaphoreFdKHR")?;
+            let fd = semaphore_ext.get_semaphore_fd(&info).named("vkGetSemaphoreFdKHR")?;
             OwnedFd::from_raw_fd(fd)
         };
         Ok::<_, Error>((made, fd))
@@ -297,12 +333,201 @@ fn slot(
     ))
 }
 
+#[cfg(unix)]
+struct DmabufSlot {
+    id: u32,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    size: u64,
+    fd: Arc<OwnedFd>,
+    in_use: bool,
+    handed: u64,
+    last_tick: u64,
+}
+
+#[cfg(unix)]
+impl DmabufSlot {
+    /// Destroys the Vulkan buffer and memory once the GPU and host are both done with it.
+    fn destroy(self, device: &Device) {
+        // SAFETY: callers ensure neither the GPU nor the host still accesses this slot, and it is
+        // moved here so it is destroyed once.
+        unsafe {
+            let device = &device.get_dispatch_loader().device;
+            device.destroy_buffer(self.buffer, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Linear DMA-BUF export ring with explicit host-release tracking and deferred GPU retirement on
+/// resolution growth.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct Dmabufs {
+    slots: Vec<DmabufSlot>,
+    /// Earlier slots kept alive until both the host has released them and their last GPU tick has
+    /// completed (no `finish()` stall on resize).
+    retired: Vec<DmabufSlot>,
+    last_id: u32,
+    handed: u64,
+    /// The serial of the picture staged last.
+    last: u64,
+}
+
+#[cfg(unix)]
+impl Dmabufs {
+    pub(crate) fn close(self, device: &Device) {
+        self.slots.into_iter().chain(self.retired).for_each(|slot| slot.destroy(device));
+    }
+
+    fn next_id(&mut self) -> u32 {
+        self.last_id = self.last_id.wrapping_add(1).max(1);
+        self.last_id
+    }
+
+    /// Marks `id` as released by the host (in either active or retired slots). Ignores stale IDs.
+    fn mark_released(&mut self, id: u32) {
+        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == id) {
+            slot.in_use = false;
+            return;
+        }
+        if let Some(slot) = self.retired.iter_mut().find(|slot| slot.id == id) {
+            slot.in_use = false;
+        }
+    }
+
+    /// Destroys retired slots whose host consumer has released them and whose GPU copy finished.
+    fn drain_retired(&mut self, device: &Device, is_free: impl Fn(u64) -> bool) {
+        let mut idx = 0;
+        while idx < self.retired.len() {
+            if !self.retired[idx].in_use && is_free(self.retired[idx].last_tick) {
+                let old_slot = self.retired.swap_remove(idx);
+                old_slot.destroy(device);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    /// Ensures the ring holds `DMABUF_BUFFERS` linear DMA-BUF buffers of at least `size` bytes.
+    fn fit(&mut self, device: &Device, outside: &Outside, size: u64) -> Result<(), Error> {
+        let aligned = size.max(256).next_multiple_of(4096);
+        if self.slots.first().is_some_and(|slot| slot.size >= aligned) {
+            return Ok(());
+        }
+        let mut slots = Vec::with_capacity(DMABUF_BUFFERS);
+        for _ in 0..DMABUF_BUFFERS {
+            let id = self.next_id();
+            match dmabuf_slot(device, outside, id, aligned) {
+                Ok(slot) => slots.push(slot),
+                Err(why) => {
+                    slots.into_iter().for_each(|slot| slot.destroy(device));
+                    return Err(why);
+                }
+            }
+        }
+        let old = std::mem::replace(&mut self.slots, slots);
+        self.retired.extend(old);
+        Ok(())
+    }
+
+    /// Picks the least recently used free slot, preferring one whose previous GPU tick is free.
+    fn pick(&self, is_free: impl Fn(u64) -> bool) -> Option<usize> {
+        (0..self.slots.len())
+            .filter(|&i| !self.slots[i].in_use && is_free(self.slots[i].last_tick))
+            .min_by_key(|&i| self.slots[i].handed)
+            .or_else(|| {
+                (0..self.slots.len())
+                    .filter(|&i| !self.slots[i].in_use)
+                    .min_by_key(|&i| self.slots[i].handed)
+            })
+    }
+}
+
+#[cfg(unix)]
+fn dmabuf_slot(
+    device: &Device,
+    outside: &Outside,
+    id: u32,
+    size: u64,
+) -> Result<DmabufSlot, Error> {
+    if !outside.dmabuf {
+        return Err(Error::NoMemoryType("DMA-BUF export"));
+    }
+    let physical = device.get_physical();
+    // SAFETY: the physical device is one of this instance, which is alive.
+    let memory_props =
+        unsafe { physical.dispatch().instance.get_physical_device_memory_properties(*physical) };
+    let device = &device.get_dispatch_loader().device;
+    let mut undo = Undo(Vec::new());
+    let dmabuf_ty = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(dmabuf_ty);
+    let info = vk::BufferCreateInfo::default()
+        .size(size)
+        .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .push_next(&mut external);
+    // SAFETY: the structures are complete and live until the call returns. What is created is
+    // cleaned up by `undo` on error or transferred into `DmabufSlot`.
+    let buffer = unsafe { device.create_buffer(&info, None) }.named("vkCreateBuffer")?;
+    // SAFETY: nothing uses `buffer` yet if `undo` runs.
+    undo.0.push(Box::new(move || unsafe { device.destroy_buffer(buffer, None) }));
+    // SAFETY: `buffer` belongs to `device`.
+    let needs = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let types = memory_props.memory_types_as_slice();
+    let compatible = |index: usize| (needs.memory_type_bits >> index) & 1 == 1;
+    let kind = types
+        .iter()
+        .enumerate()
+        .position(|(i, t)| {
+            compatible(i) && t.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .or_else(|| {
+            types.iter().enumerate().position(|(i, t)| {
+                compatible(i) && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            })
+        })
+        .or_else(|| types.iter().enumerate().position(|(i, _)| compatible(i)))
+        .ok_or(Error::NoMemoryType("DMA-BUF export"))?;
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(dmabuf_ty);
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(needs.size)
+        .memory_type_index(kind as u32)
+        .push_next(&mut dedicated)
+        .push_next(&mut export);
+    // SAFETY: `alloc_info` and its chained structs remain live for the call.
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }.named("vkAllocateMemory")?;
+    // SAFETY: nothing uses `memory` yet if `undo` runs.
+    undo.0.push(Box::new(move || unsafe { device.free_memory(memory, None) }));
+    // SAFETY: `memory` satisfies `needs` and is unbound.
+    unsafe { device.bind_buffer_memory(buffer, memory, 0) }.named("vkBindBufferMemory")?;
+    let fd_info = vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(dmabuf_ty);
+    // SAFETY: `memory` was allocated with `DMA_BUF_EXT` export support; Vulkan transfers FD ownership.
+    let fd = unsafe {
+        OwnedFd::from_raw_fd(outside.memory.get_memory_fd(&fd_info).named("vkGetMemoryFdKHR")?)
+    };
+    std::mem::take(&mut undo.0);
+    Ok(DmabufSlot {
+        id,
+        buffer,
+        memory,
+        size,
+        fd: Arc::new(fd),
+        in_use: false,
+        handed: 0,
+        last_tick: 0,
+    })
+}
+
 /// What Vulkan needs to share with others.
 pub(crate) struct Outside {
     #[cfg(unix)]
     memory: khr::external_memory_fd::Device,
     #[cfg(unix)]
-    semaphore: khr::external_semaphore_fd::Device,
+    semaphore: Option<khr::external_semaphore_fd::Device>,
+    #[cfg(unix)]
+    dmabuf: bool,
     /// The device's and the driver's, for others to find the same.
     uuids: [[u8; 16]; 2],
 }
@@ -318,7 +543,32 @@ impl Outside {
         let has = |name: &CStr| unsafe {
             instance.get_device_proc_addr(dld.device.handle(), name.as_ptr()).is_some()
         };
-        if !has(c"vkGetMemoryFdKHR") || !has(c"vkGetSemaphoreFdKHR") {
+        if !has(c"vkGetMemoryFdKHR") {
+            return None;
+        }
+        let semaphore = has(c"vkGetSemaphoreFdKHR")
+            .then(|| khr::external_semaphore_fd::Device::new(instance, &dld.device));
+        let dmabuf = if device.is_ext_external_memory_dma_buf_supported() {
+            let dmabuf_info = vk::PhysicalDeviceExternalBufferInfo::default()
+                .usage(vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC)
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+            let mut dmabuf_props = vk::ExternalBufferProperties::default();
+            // SAFETY: the physical device belongs to this live Vulkan 1.1+ instance.
+            unsafe {
+                instance.get_physical_device_external_buffer_properties(
+                    *device.get_physical(),
+                    &dmabuf_info,
+                    &mut dmabuf_props,
+                );
+            }
+            dmabuf_props
+                .external_memory_properties
+                .external_memory_features
+                .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        } else {
+            false
+        };
+        if semaphore.is_none() && !dmabuf {
             return None;
         }
         let mut id = vk::PhysicalDeviceIDProperties::default();
@@ -326,7 +576,8 @@ impl Outside {
         device.get_physical().get_properties2(&mut properties);
         Some(Self {
             memory: khr::external_memory_fd::Device::new(instance, &dld.device),
-            semaphore: khr::external_semaphore_fd::Device::new(instance, &dld.device),
+            semaphore,
+            dmabuf,
             uuids: [id.device_uuid, id.driver_uuid],
         })
     }
@@ -334,6 +585,22 @@ impl Outside {
     #[cfg(not(unix))]
     fn new(_device: &Device) -> Option<Self> {
         None
+    }
+
+    fn can_share_gl(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.semaphore.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    fn can_export_dmabuf(&self) -> bool {
+        self.dmabuf
     }
 }
 
@@ -352,25 +619,56 @@ struct PresentMailbox {
     taken_slot: Option<usize>,
 }
 
+#[cfg(unix)]
+struct ReadyDmabuf {
+    frame: DmabufFrame,
+    copy_tick: u64,
+    picture_serial: u64,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct DmabufMailbox {
+    ready: Option<ReadyDmabuf>,
+    last_taken: u64,
+    released_ids: Vec<u32>,
+}
+
 /// What can be asked while the renderer is busy, without touching the global `Inner` mutex.
 /// Holds zero owning Vulkan handles so `Pictures` outliving `VulkanRenderer` never keeps
 /// `VkDevice` alive past `vkDestroyInstance`.
 pub(crate) struct Side {
     outside: Option<Outside>,
     submit_watch: Arc<SubmitWatch>,
+    #[cfg(unix)]
+    master_semaphore: Weak<MasterSemaphore>,
     window_active: AtomicBool,
+    #[cfg(unix)]
+    dmabuf_active: AtomicBool,
     pictures_count: AtomicU64,
     mailbox: Mutex<PresentMailbox>,
+    #[cfg(unix)]
+    dmabuf_mailbox: Mutex<DmabufMailbox>,
 }
 
 impl Side {
-    pub(crate) fn new(device: &Device, submit_watch: Arc<SubmitWatch>) -> Self {
+    pub(crate) fn new(
+        device: &Device,
+        submit_watch: Arc<SubmitWatch>,
+        #[cfg(unix)] master_semaphore: Weak<MasterSemaphore>,
+    ) -> Self {
         Self {
             outside: Outside::new(device),
             submit_watch,
+            #[cfg(unix)]
+            master_semaphore,
             window_active: AtomicBool::new(false),
+            #[cfg(unix)]
+            dmabuf_active: AtomicBool::new(false),
             pictures_count: AtomicU64::new(0),
             mailbox: Mutex::new(PresentMailbox::default()),
+            #[cfg(unix)]
+            dmabuf_mailbox: Mutex::new(DmabufMailbox::default()),
         }
     }
 
@@ -378,6 +676,8 @@ impl Side {
         self.submit_watch.close();
         let mut mailbox = self.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
         mailbox.ready = None;
+        #[cfg(unix)]
+        self.disable_dmabuf();
     }
 
     pub(crate) fn note_presented(&self, picture_serial: u64) {
@@ -385,7 +685,37 @@ impl Side {
     }
 
     pub(crate) fn is_window_active(&self) -> bool {
-        self.outside.is_some() && self.window_active.load(Ordering::Acquire)
+        self.outside.as_ref().is_some_and(Outside::can_share_gl)
+            && self.window_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn is_dmabuf_active(&self) -> bool {
+        self.outside.as_ref().is_some_and(Outside::can_export_dmabuf)
+            && self.dmabuf_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn disable_dmabuf(&self) {
+        self.dmabuf_active.store(false, Ordering::Release);
+        let mut mailbox = self.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ready) = mailbox.ready.take() {
+            mailbox.released_ids.push(ready.frame.id);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mark_dmabuf_released(&self, id: u32) {
+        let mut mailbox = self.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        mailbox.released_ids.push(id);
+    }
+
+    #[cfg(unix)]
+    fn take_ready_dmabuf(&self) -> Option<ReadyDmabuf> {
+        let mut mailbox = self.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = mailbox.ready.take()?;
+        mailbox.last_taken = ready.picture_serial;
+        Some(ready)
     }
 
     fn take_ready(&self) -> Option<ReadyShare> {
@@ -423,7 +753,85 @@ impl Pictures {
     /// The UUIDs of the device and of its driver, when it can share pictures.
     #[must_use]
     pub fn uuids(&self) -> Option<[[u8; 16]; 2]> {
-        self.side.outside.as_ref().map(|outside| outside.uuids)
+        self.side.outside.as_ref().filter(|o| o.can_share_gl()).map(|outside| outside.uuids)
+    }
+
+    /// Whether the Vulkan device can export linear Linux DRM PRIME DMA-BUF frames for zero-copy
+    /// streaming hosts.
+    #[must_use]
+    pub fn supports_dmabuf(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.side.outside.as_ref().is_some_and(Outside::can_export_dmabuf)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Marks DMA-BUF ring slot `id` as released by the host so the GPU thread can reuse or retire
+    /// its backing buffer.
+    #[cfg(unix)]
+    pub fn mark_dmabuf_released(&self, id: u32) {
+        self.side.mark_dmabuf_released(id);
+    }
+
+    /// Stops background DMA-BUF staging on the GPU thread and releases any unstaged mailbox frame.
+    #[cfg(unix)]
+    pub fn disable_dmabuf(&self) {
+        self.side.disable_dmabuf();
+    }
+
+    /// The newest picture in a linear Linux DRM PRIME DMA-BUF. Steady-state frames pop directly
+    /// from `Side::dmabuf_mailbox` without locking the global `Inner` mutex and wait for the GPU
+    /// copy tick to complete outside the lock before returning `fd` to the host encoder.
+    #[cfg(unix)]
+    pub fn dmabuf(&self, wants_pixels: bool) -> Result<DmabufResult, Error> {
+        if !self.supports_dmabuf() {
+            return Err(Error::NoMemoryType("DMA-BUF export"));
+        }
+        self.side.dmabuf_active.store(true, Ordering::Release);
+        if let Some(ready) = self.side.take_ready_dmabuf() {
+            // Keep `Inner` alive while waiting on `MasterSemaphore` so `VkInstance` cannot drop
+            // before `MasterSemaphore` finishes.
+            let Some(inner) = self.inner.upgrade() else {
+                self.side.mark_dmabuf_released(ready.frame.id);
+                return Ok(DmabufResult::default());
+            };
+            self.side.submit_watch.wait_queue_submitted(ready.copy_tick);
+            if let Some(master) = self.side.master_semaphore.upgrade() {
+                master.wait(ready.copy_tick);
+            }
+            let read_pixels = if wants_pixels {
+                lock_soon(&inner).and_then(|mut guard| guard.read_frame())
+            } else {
+                None
+            };
+            drop(inner);
+            return Ok(DmabufResult { frame: Some(ready.frame), pixels: read_pixels });
+        }
+        // Fast exit when no new picture was presented since the last one taken.
+        let last_taken =
+            self.side.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner).last_taken;
+        if self.side.pictures_count.load(Ordering::Acquire) == last_taken {
+            return Ok(DmabufResult::default());
+        }
+        // Cold path (first frame bootstrap or static frame after re-enabling DMA-BUF).
+        let Some(inner) = self.inner.upgrade() else { return Ok(DmabufResult::default()) };
+        let Some(mut guard) = lock_soon(&inner) else { return Ok(DmabufResult::default()) };
+        guard.stage_dmabuf_into_mailbox()?;
+        let read_pixels = if wants_pixels { guard.read_frame() } else { None };
+        drop(guard);
+        let Some(ready) = self.side.take_ready_dmabuf() else {
+            return Ok(DmabufResult::default());
+        };
+        self.side.submit_watch.wait_queue_submitted(ready.copy_tick);
+        if let Some(master) = self.side.master_semaphore.upgrade() {
+            master.wait(ready.copy_tick);
+        }
+        drop(inner);
+        Ok(DmabufResult { frame: Some(ready.frame), pixels: read_pixels })
     }
 
     /// How many programs were made for the card, and for how long the one that is made now is in work. Lichii's pipeline cache
@@ -443,7 +851,7 @@ impl Pictures {
     /// pop directly from `Side::mailbox` without ever locking the global `Inner` mutex, and wait
     /// for queue submission outside the lock so the GPU thread never stalls on `wait_worker()`.
     pub fn shared(&self, pixels: bool) -> Result<Shared, Error> {
-        if self.side.outside.is_none() {
+        if !self.side.outside.as_ref().is_some_and(Outside::can_share_gl) {
             return Err(Error::NoMemoryType("other programs"));
         }
         self.side.window_active.store(true, Ordering::Release);
@@ -592,5 +1000,214 @@ impl Inner {
             picture_serial: *pictures,
         });
         Ok(())
+    }
+
+    /// Stages the newest presented frame into `Side::dmabuf_mailbox` using an asynchronous GPU
+    /// copy into a free linear DMA-BUF ring slot. The host thread waits for `copy_tick` outside
+    /// the `Inner` lock before handing `fd` to the streaming encoder.
+    #[cfg(unix)]
+    pub(crate) fn stage_dmabuf_into_mailbox(&mut self) -> Result<(), Error> {
+        let Self { renderer, dmabufs, side, pictures, .. } = self;
+        let device = &renderer.device;
+        let rasterizer = &mut renderer.rasterizer;
+        let last_taken = {
+            let mut mailbox = side.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+            for id in mailbox.released_ids.drain(..) {
+                dmabufs.mark_released(id);
+            }
+            if mailbox.ready.is_some() {
+                return Ok(());
+            }
+            mailbox.last_taken
+        };
+        dmabufs.drain_retired(device, |tick| rasterizer.scheduler.is_free(tick));
+
+        let Some(frame) = renderer.present_manager.shown_frame() else {
+            return Ok(());
+        };
+        if dmabufs.last == *pictures && last_taken == *pictures {
+            return Ok(());
+        }
+        let Some(outside) = side.outside.as_ref().filter(|o| o.can_export_dmabuf()) else {
+            return Err(Error::NoMemoryType("DMA-BUF export"));
+        };
+        let (image, size) = (*frame.image, [frame.width, frame.height]);
+        let stride = (size[0] * 4).next_multiple_of(256);
+        let needed = u64::from(stride) * u64::from(size[1]);
+        dmabufs.fit(device, outside, needed)?;
+        let Some(index) = dmabufs.pick(|tick| rasterizer.scheduler.is_free(tick)) else {
+            return Ok(());
+        };
+        dmabufs.handed += 1;
+        let slot = &mut dmabufs.slots[index];
+        slot.in_use = true;
+        slot.handed = dmabufs.handed;
+        let (id, buffer, fd) = (slot.id, slot.buffer, Arc::clone(&slot.fd));
+
+        rasterizer.scheduler.request_outside_render_pass_operation_context();
+        rasterizer.scheduler.record(move |cmdbuf| {
+            let extent = vk::Extent3D { width: size[0], height: size[1], depth: 1 };
+            download_color_image(cmdbuf, image, buffer, extent, stride / 4);
+            let barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::HOST_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(buffer)
+                .size(vk::WHOLE_SIZE);
+            cmdbuf.pipeline_barrier_buffer(
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_COMMANDS | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &barrier,
+            );
+        });
+        let tick = rasterizer.scheduler.flush(&mut rasterizer.state_tracker);
+        frame.present_done = tick;
+        dmabufs.slots[index].last_tick = tick;
+        dmabufs.last = *pictures;
+
+        let mut mailbox = side.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        mailbox.ready = Some(ReadyDmabuf {
+            frame: DmabufFrame { id, fd, size, offset: 0, stride },
+            copy_tick: tick,
+            picture_serial: *pictures,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs::File;
+
+    use super::*;
+
+    fn dummy_slot(id: u32, size: u64) -> DmabufSlot {
+        let fd = OwnedFd::from(File::open("/dev/null").expect("open /dev/null"));
+        DmabufSlot {
+            id,
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size,
+            fd: Arc::new(fd),
+            in_use: false,
+            handed: 0,
+            last_tick: 0,
+        }
+    }
+
+    #[test]
+    fn dmabuf_ring_tracks_slots_release_and_retirement() {
+        let mut ring = Dmabufs::default();
+        for _ in 0..DMABUF_BUFFERS {
+            let id = ring.next_id();
+            assert_ne!(id, 0, "DMA-BUF slot ids must be non-zero");
+            ring.slots.push(dummy_slot(id, 4096));
+        }
+
+        // Acquire all 4 slots in LRU order.
+        let mut acquired = Vec::new();
+        for tick in 1..=DMABUF_BUFFERS as u64 {
+            let idx = ring.pick(|_| true).expect("free slot");
+            ring.handed += 1;
+            ring.slots[idx].in_use = true;
+            ring.slots[idx].handed = ring.handed;
+            ring.slots[idx].last_tick = tick;
+            acquired.push(ring.slots[idx].id);
+        }
+        assert_eq!(acquired, vec![1, 2, 3, 4]);
+        assert!(ring.pick(|_| true).is_none(), "full ring returns None");
+
+        // Release slot 2 and verify it is picked next.
+        ring.mark_released(2);
+        let reused = ring.pick(|_| true).expect("reused slot");
+        assert_eq!(ring.slots[reused].id, 2);
+
+        // Move active slots to retired (simulating resize) while slot 1 is still in flight.
+        ring.retired = std::mem::take(&mut ring.slots);
+        assert!(ring.retired.iter().find(|s| s.id == 1).expect("slot 1").in_use);
+        ring.mark_released(1);
+        assert!(!ring.retired.iter().find(|s| s.id == 1).expect("slot 1").in_use);
+
+        // Clean up without touching a real VkDevice (dummy null handles).
+        ring.retired.clear();
+    }
+
+    #[test]
+    fn vulkan_dmabuf_ring_exports_and_recycles_slots_on_gpu() {
+        use std::collections::BTreeSet;
+        use std::os::fd::AsRawFd;
+
+        use nx2_gpu::{DeviceRanges, Renderer, SparseRegions};
+        use nx2_mem::PhysicalMemory;
+        use nx2_types::Clock;
+
+        struct ZeroClock;
+        impl Clock for ZeroClock {
+            fn ticks(&self) -> u64 {
+                0
+            }
+            fn unix_seconds(&self) -> i64 {
+                0
+            }
+        }
+
+        let guest = PhysicalMemory::new(0x10000);
+        let sparse = Arc::<SparseRegions>::default();
+        let ranges = Arc::new(DeviceRanges::new(guest.size()));
+        let Ok(mut renderer) = crate::VulkanRenderer::new(
+            guest,
+            &crate::Options::default(),
+            Arc::new(ZeroClock),
+            Arc::new(|_| {}),
+            sparse,
+            ranges,
+        ) else {
+            return;
+        };
+        let pictures = renderer.pictures();
+        if !pictures.supports_dmabuf() {
+            return;
+        }
+        // Exercise ABI 0.5 pipelining: keep up to 2 DMA-BUF frames in flight across 8 presents,
+        // verifying that no in-flight slot is ever overwritten and all 8 frames recycle the 4-slot
+        // ring.
+        let mut in_flight: std::collections::VecDeque<(u32, Arc<OwnedFd>)> =
+            std::collections::VecDeque::new();
+        let mut seen_ids = Vec::new();
+        for _ in 0..8 {
+            renderer.present(&[], &[], &|_| None);
+            let res = pictures.dmabuf(false).expect("dmabuf export succeeds");
+            let frame = res.frame.expect("presented frame exported as DMA-BUF");
+            assert_ne!(frame.id, 0);
+            assert!(frame.fd.as_raw_fd() >= 0);
+            assert!(frame.size[0] > 0 && frame.size[1] > 0);
+            assert_eq!(frame.offset, 0);
+            assert_eq!(frame.stride, (frame.size[0] * 4).next_multiple_of(256));
+            assert!(
+                !in_flight.iter().any(|(id, _)| *id == frame.id),
+                "slot {} reused while still in flight",
+                frame.id
+            );
+            seen_ids.push(frame.id);
+            in_flight.push_back((frame.id, frame.fd));
+            while in_flight.len() > 2 {
+                if let Some((done_id, _done_fd)) = in_flight.pop_front() {
+                    pictures.mark_dmabuf_released(done_id);
+                }
+            }
+        }
+        for (done_id, _done_fd) in in_flight.drain(..) {
+            pictures.mark_dmabuf_released(done_id);
+        }
+        let unique: BTreeSet<u32> = seen_ids.into_iter().collect();
+        assert!(
+            (3..=DMABUF_BUFFERS).contains(&unique.len()),
+            "expected 3..={DMABUF_BUFFERS} recycled slots with 2 in flight, got {unique:?}"
+        );
+        pictures.disable_dmabuf();
+        drop(renderer);
+        assert!(pictures.dmabuf(false).expect("post-drop dmabuf is empty").frame.is_none());
     }
 }

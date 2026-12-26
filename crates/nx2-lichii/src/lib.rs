@@ -37,6 +37,8 @@ pub use renderer::{
     Error, Given, Images, Log, MemoryUse, Messages, Options, Report, Step, VulkanRenderer,
 };
 pub use renderer_vulkan::vk_frame_dump::{self, Readbacks};
+#[cfg(unix)]
+pub use share::{DmabufFrame, DmabufResult};
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 /// Configures NVIDIA's shader disk cache environment variables before any Vulkan/GL driver loads

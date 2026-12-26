@@ -379,9 +379,10 @@ vk_lists! {
         vk::KHR_DEPTH_STENCIL_RESOLVE_NAME, depth_stencil_resolve;
         vk::KHR_DRAW_INDIRECT_COUNT_NAME, draw_indirect_count;
         vk::KHR_DRIVER_PROPERTIES_NAME, driver_properties;
-        // Not in Lichii: share.rs hands pictures to other programs with these two.
+        // Not in Lichii: share.rs hands pictures to other programs with these.
         vk::KHR_EXTERNAL_MEMORY_FD_NAME, external_memory_fd;
         vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME, external_semaphore_fd;
+        vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME, external_memory_dma_buf;
         vk::KHR_PIPELINE_LIBRARY_NAME, pipeline_library;
         vk::KHR_PUSH_DESCRIPTOR_NAME, push_descriptor;
         vk::KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_NAME, sampler_mirror_clamp_to_edge;
@@ -2567,6 +2568,15 @@ impl DeviceInfo {
             vk::EXT_MESH_SHADER_NAME,
         );
 
+        // VK_EXT_external_memory_dma_buf depends on VK_KHR_external_memory_fd.
+        if extensions.external_memory_dma_buf && !extensions.external_memory_fd {
+            remove_extension(
+                loaded,
+                &mut extensions.external_memory_dma_buf,
+                vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME,
+            );
+        }
+
         // VK_KHR_shader_quad_control
         // Quad control depends on maximal reconvergence; advertise neither unless the dependency is enabled on the logical device
         // too.
@@ -3331,6 +3341,12 @@ impl DeviceInfo {
         self.extensions.mesh_shader
             && on(self.features.mesh_shader.task_shader)
             && on(self.features.mesh_shader.mesh_shader)
+    }
+
+    /// Returns true if the device loaded `VK_KHR_external_memory_fd` and
+    /// `VK_EXT_external_memory_dma_buf` for zero-copy Linux DRM PRIME DMA-BUF export.
+    pub fn is_ext_external_memory_dma_buf_supported(&self) -> bool {
+        self.extensions.external_memory_fd && self.extensions.external_memory_dma_buf
     }
 
     /// Returns true if the device supports VK_KHR_image_format_list.

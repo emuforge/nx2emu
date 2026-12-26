@@ -7,6 +7,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nx2_gpu::{Display, DisplaySettings, Frame};
+#[cfg(unix)]
+use nx2_lichii::DmabufResult;
 use nx2_lichii::{Pictures, Shared, VulkanRenderer};
 
 use crate::{
@@ -169,6 +171,39 @@ impl Live {
         match self.shared.pictures.get() {
             Some(pictures) => pictures.shared(pixels).map_err(|why| why.to_string()),
             None => Ok(Shared::default()),
+        }
+    }
+
+    /// Whether the graphics card can export linear Linux DRM PRIME DMA-BUF frames for zero-copy
+    /// streaming hosts.
+    #[must_use]
+    pub fn supports_dmabuf(&self) -> bool {
+        self.shared.pictures.get().is_some_and(Pictures::supports_dmabuf)
+    }
+
+    /// The newest picture in a linear Linux DRM PRIME DMA-BUF, and its pixels when asked for.
+    #[cfg(unix)]
+    pub fn dmabuf(&self, wants_pixels: bool) -> Result<DmabufResult, String> {
+        match self.shared.pictures.get() {
+            Some(pictures) => pictures.dmabuf(wants_pixels).map_err(|why| why.to_string()),
+            None => Ok(DmabufResult::default()),
+        }
+    }
+
+    /// Marks DMA-BUF ring slot `id` as no longer read by the host so the renderer can reuse or
+    /// retire it.
+    #[cfg(unix)]
+    pub fn mark_dmabuf_released(&self, id: u32) {
+        if let Some(pictures) = self.shared.pictures.get() {
+            pictures.mark_dmabuf_released(id);
+        }
+    }
+
+    /// Stops background DMA-BUF staging when the host is no longer accepting DMA-BUF frames.
+    #[cfg(unix)]
+    pub fn disable_dmabuf(&self) {
+        if let Some(pictures) = self.shared.pictures.get() {
+            pictures.disable_dmabuf();
         }
     }
 

@@ -25,6 +25,8 @@ pub use live::{Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_gpu::DisplaySettings;
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
+#[cfg(unix)]
+pub use nx2_lichii::{DmabufFrame, DmabufResult};
 pub use nx2_lichii::{Options as Card, configure_nvidia_shader_disk_cache};
 pub use nx2_services::{Applet, SoundOut, hid};
 pub use nx2_types::{Anisotropy, MemoryUse, Resolution, Settings, TextureCompression};
