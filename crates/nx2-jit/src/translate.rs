@@ -79,7 +79,7 @@ pub const WORD_FLAGS: usize = 28;
 const FLAG_BITS: u32 = 0xc101;
 /// Behind them are the entries for the lookup, an address and its code each.
 pub const WORD_ENTRIES: usize = 29;
-pub const ENTRIES: usize = 0x1_0000;
+pub const ENTRIES: usize = 0x4_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
 pub const AHEAD: usize = 128;
@@ -116,7 +116,7 @@ pub type Outside = unsafe extern "C" fn(t: *mut ThreadContext, *const Counts, us
 pub type Ticks = unsafe extern "C" fn(*const Core) -> u64;
 
 /// The longest block, in instructions.
-pub const LONGEST: usize = 64;
+pub const LONGEST: usize = 96;
 /// The bits of an address space.
 pub const ADDRESS_BITS: u32 = 39;
 
@@ -158,6 +158,8 @@ pub struct Around {
     /// Where it counts, when it does: 32 bits for its runs, which go down, and then for each conditional jump how often the
     /// block was left there.
     pub tally: Option<i64>,
+    /// Skip per-op NaN payload and `smallest_normal` `FPSR.UFC` fallback traps.
+    pub fast_fp: bool,
 }
 
 /// Code that can fault, up to the next place, and how to get the guest's registers back from there.
@@ -411,10 +413,18 @@ struct Registers {
 }
 
 /// The guest registers that a block uses, and those that it changes, one bit each. First X and SP, and then V.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Used {
     general: (u64, u64),
     vectors: (u32, u32),
+    gpr_hits: [u16; 64],
+    vec_hits: [u16; 32],
+}
+
+impl Default for Used {
+    fn default() -> Self {
+        Self { general: (0, 0), vectors: (0, 0), gpr_hits: [0; 64], vec_hits: [0; 32] }
+    }
 }
 
 struct Block {
@@ -427,10 +437,12 @@ struct Block {
     pinned: u16,
     pinned_vectors: u16,
     used: Used,
-    /// All that is held stays where it is, as the block is a loop.
+    /// Whether the block is a self-loop with a direct back-edge to `head`.
     fixed: bool,
-    /// The same for vectors.
-    fixed_vectors: bool,
+    /// Host GPRs in `POOL` pinned across the entire loop (`<= 8` when all fit, or top 4 otherwise).
+    fixed_regs: u16,
+    /// Host XMMs in `VECTORS` pinned across the entire loop (`<= 12` when all fit, or top 8 otherwise).
+    fixed_vector_regs: u16,
     /// Whether the instruction can still be given up.
     in_arithmetic: bool,
     /// The guest registers whose number is in the program.
@@ -502,13 +514,12 @@ struct Cold {
 /// The code of a block. X86-64 comes to it with a jump, with RDI, RSI, RBP and R15 as they are named above. `first_link` is
 /// the number of its first link.
 pub fn translate(trace: &Trace, first_link: u32, around: Around) -> Translated {
-    let again = (loops(trace) && around.tally.is_none()).then(|| {
-        // What it holds is known when it has been translated once.
+    let used = (loops(trace) && around.tally.is_none()).then(|| {
+        // What it holds (and per-register access frequency) is known when translated once.
         let mut block = Block::new(trace, around);
         block.body(trace, None);
         block.used
     });
-    let used = again.filter(|used| used.general.0.count_ones() as usize <= POOL.len());
     let mut block = Block::new(trace, around);
     block.body(trace, used);
     let links = (0..block.links.len())
@@ -716,7 +727,8 @@ impl Block {
             pinned_vectors: 0,
             used: Used::default(),
             fixed: false,
-            fixed_vectors: false,
+            fixed_regs: 0,
+            fixed_vector_regs: 0,
             in_arithmetic: false,
             known: [None; 64],
             next: None,
@@ -783,8 +795,11 @@ impl Block {
         let mut wanted = vec![trace.flags; trace.steps.len() + 1];
         for (n, step) in trace.steps.iter().enumerate().rev() {
             let conditional = jump(step).is_some_and(|(_, conditional)| conditional);
-            // What can go to the interpreter for its address needs all of them.
-            let reads = reads_flags(step.op) || can_fault(step.op) || conditional && step.flags;
+            // Loads/stores do not read NZCV; if every path after `n` overwrites NZCV before
+            // reading it (`!wanted[n + 1]`), a fault resuming at `n + 1` never observes old NZCV.
+            let reads = reads_flags(step.op)
+                || (trace.exact && can_fault(step.op))
+                || conditional && step.flags;
             wanted[n] = reads || wanted[n + 1] && !writes_flags(step.op, step.word);
         }
         let start = self.pc;
@@ -796,19 +811,34 @@ impl Block {
             self.code.extend([0x0f, 0x88, 0, 0, 0, 0]);
             self.here()
         });
-        if let Some(Used { general, vectors }) = used {
+        if let Some(Used { general, vectors, gpr_hits, vec_hits }) = used {
             self.fixed = true;
-            let guests = (0..64).filter(|guest| general.0 >> guest & 1 == 1);
-            for (reg, guest) in POOL.into_iter().zip(guests) {
+            let mut gprs: Vec<u32> = (0..64).filter(|&g| general.0 >> g & 1 == 1).collect();
+            let keep_gprs = if gprs.len() <= POOL.len() {
+                gprs.len()
+            } else {
+                // Keep top 4 hottest GPRs pinned and leave 4 dynamic slots in `POOL[4..8]`.
+                gprs.sort_by(|&a, &b| gpr_hits[b as usize].cmp(&gpr_hits[a as usize]));
+                4
+            };
+            for (&reg, &guest) in POOL.iter().zip(gprs.iter().take(keep_gprs)) {
                 let changed = general.1 >> guest & 1 == 1;
                 self.held.general[reg as usize] = Some(Held { guest, changed, used: 0 });
+                self.fixed_regs |= 1 << reg;
             }
-            self.fixed_vectors = vectors.0.count_ones() as usize <= VECTORS.len();
-            let guests = (0..32).filter(|guest| vectors.0 >> guest & 1 == 1);
-            for (reg, guest) in VECTORS.into_iter().zip(guests).filter(|_| self.fixed_vectors) {
+            let mut vecs: Vec<u32> = (0..32).filter(|&v| vectors.0 >> v & 1 == 1).collect();
+            let keep_vecs = if vecs.len() <= VECTORS.len() {
+                vecs.len()
+            } else {
+                // Keep top 8 hottest vector regs pinned and leave 4 dynamic slots in `VECTORS[8..12]`.
+                vecs.sort_by(|&a, &b| vec_hits[b as usize].cmp(&vec_hits[a as usize]));
+                8
+            };
+            for (&reg, &guest) in VECTORS.iter().zip(vecs.iter().take(keep_vecs)) {
                 let changed = vectors.1 >> guest & 1 == 1;
                 self.held.vectors[reg as usize] =
                     Some(HeldVector { guest, changed, used: 0, size: 16 });
+                self.fixed_vector_regs |= 1 << reg;
             }
             self.load_all();
         }
@@ -871,9 +901,17 @@ impl Block {
                     self.save_flags();
                 }
                 self.flags = Flags::Memory;
-                if !self.fixed_vectors {
-                    self.write_vectors_back();
-                    self.held.vectors = Default::default();
+                for reg in POOL {
+                    if (self.fixed_regs >> reg & 1) == 0 {
+                        self.write_back(reg);
+                        self.held.general[reg as usize] = None;
+                    }
+                }
+                for reg in VECTORS {
+                    if (self.fixed_vector_regs >> reg & 1) == 0 {
+                        self.write_vector_back(reg);
+                        self.held.vectors[reg as usize] = None;
+                    }
                 }
                 let late = self.count();
                 self.go_on(start);
@@ -987,8 +1025,8 @@ impl Block {
             .into_iter()
             .find(|&r| matches!(self.held.general[r as usize], Some(held) if held.guest == guest));
         let reg = found.unwrap_or_else(|| {
-            assert!(!self.fixed, "a loop holds all that it uses");
-            let free = POOL.into_iter().filter(|&r| self.pinned >> r & 1 == 0);
+            let locked = self.pinned | self.fixed_regs;
+            let free = POOL.into_iter().filter(|&r| locked >> r & 1 == 0);
             let oldest = |&r: &Reg| self.held.general[r as usize].map_or(0, |held| held.used);
             let reg = free.min_by_key(oldest).expect("no instruction needs this many");
             self.write_back(reg);
@@ -1000,6 +1038,7 @@ impl Block {
         });
         self.pinned |= 1 << reg;
         self.used.general.0 |= 1 << guest;
+        self.used.gpr_hits[guest as usize] = self.used.gpr_hits[guest as usize].saturating_add(1);
         if changed {
             self.used.general.1 |= 1 << guest;
             self.known[guest as usize] = None;
@@ -1267,7 +1306,14 @@ impl Block {
         let pc = self.pc;
         let next = pc.wrapping_add(4);
         match op {
-            Op::Hint | Op::Prfm => {}
+            Op::Hint => {
+                // Emit x86 `PAUSE` for `YIELD` (`0xd503_203f`) and `WFE` (`0xd503_205f`) so guest
+                // spin-wait loops yield front-end execution resources and cut power/heat.
+                if matches!(word, 0xd503_203f | 0xd503_205f) {
+                    self.code.extend([0xf3, 0x90]);
+                }
+            }
+            Op::Prfm => {}
             Op::Clrex => {
                 self.rm(
                     0,
@@ -1952,8 +1998,16 @@ impl Block {
 
     /// The context has all that has changed. A loop still writes back at its end what it changes anywhere.
     fn written(&mut self) {
-        self.held.general.iter_mut().flatten().for_each(|held| held.changed &= self.fixed);
-        self.held.vectors.iter_mut().flatten().for_each(|held| held.changed &= self.fixed_vectors);
+        for (reg, slot) in self.held.general.iter_mut().enumerate() {
+            if let Some(held) = slot {
+                held.changed &= (self.fixed_regs >> reg & 1) != 0;
+            }
+        }
+        for (reg, slot) in self.held.vectors.iter_mut().enumerate() {
+            if let Some(held) = slot {
+                held.changed &= (self.fixed_vector_regs >> reg & 1) != 0;
+            }
+        }
     }
 
     /// Loads all that is held, after something else has changed the context.

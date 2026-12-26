@@ -622,8 +622,8 @@ fn main() {
         Some("recompiler") => {
             let (source, records) = read_file(text(1));
             println!("The recompiler compared with {source}");
-            let jit =
-                nx2_jit::Jit::new(nx2_jit::Options::default()).expect("a host that it is for");
+            let jit = nx2_jit::Jit::new(nx2_jit::Options { fast_fp: false, ..Default::default() })
+                .expect("a host that it is for");
             let ours = Ours::with(|space| jit.core(space, Arc::new(NoClock)));
             compare(ours, &records, number(2, 1) as usize, nx2_jit::unsure_flags);
             println!("{}", jit.counts());

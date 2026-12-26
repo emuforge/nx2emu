@@ -27,7 +27,7 @@ fn jit() -> Jit {
 }
 
 fn with(often: u32, check: bool) -> Jit {
-    let options = Options { often, check, ..Default::default() };
+    let options = Options { often, check, fast_fp: false, ..Default::default() };
     Jit::new(options).expect("a processor that the recompiler is for")
 }
 
@@ -491,10 +491,10 @@ fn unmapped_code_and_changed_permissions_are_seen() {
 /// Four cores go through pages of code, with room for only a part of what is made of it.
 #[test]
 fn full_memory_starts_again() {
-    // ARM64-on-ARM64 passthrough code is ~8x denser than x86-64, so use more blocks on aarch64
-    // to fill and reset the 128 KiB test code cache.
+    // ARM64-on-ARM64 passthrough and `fast_fp` x86-64 code are much denser than guarded FP code,
+    // so use enough instructions to fill and reset the 128 KiB test code cache.
     #[cfg(target_arch = "x86_64")]
-    let (pairs, rounds, map_bytes) = (2000_usize, 20_u64, 0x4000_u64);
+    let (pairs, rounds, map_bytes) = (8_000_usize, 10_u64, 0x1_0000_u64);
     #[cfg(target_arch = "aarch64")]
     let (pairs, rounds, map_bytes) = (24_000_usize, 4_u64, 0x3_0000_u64);
     // add x0, x0, #1; fadd d0, d0, d1 all along; at the end sub x1, x1, #1; cbnz x1, start; brk #0
@@ -1330,4 +1330,51 @@ fn asimd_fp_and_fp16_remaining_paths_match_interpreter_without_fallbacks() {
     assert_eq!((t.x, t.v, t.nzcv, t.fpsr), (expected.x, expected.v, expected.nzcv, expected.fpsr));
     #[cfg(target_arch = "x86_64")]
     assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+}
+
+#[test]
+fn fast_fp_and_wide_loop_pinning() {
+    // Self-loop touching 10 GPRs (X0..X9), 14 SIMD registers (V0..V13), YIELD, and FMLA.4S:
+    // exercises partial loop pinning (>8 GPRs and >12 XMMs) plus default `fast_fp: true`.
+    let code = [
+        0x9100_0421, // add x1, x1, #1
+        0x9100_0842, // add x2, x2, #2
+        0x9100_0c63, // add x3, x3, #3
+        0x9100_1084, // add x4, x4, #4
+        0x9100_14a5, // add x5, x5, #5
+        0x9100_18c6, // add x6, x6, #6
+        0x9100_1ce7, // add x7, x7, #7
+        0x9100_2108, // add x8, x8, #8
+        0x8b02_0029, // add x9, x1, x2
+        0x4e21_cc40, // fmla v0.4s, v2.4s, v1.4s
+        0x4e23_cc80, // fmla v0.4s, v4.4s, v3.4s
+        0x4e25_ccc5, // fmla v5.4s, v6.4s, v5.4s
+        0x4e28_cd27, // fmla v7.4s, v9.4s, v8.4s
+        0x4e2b_cd8a, // fmla v10.4s, v12.4s, v11.4s
+        0x4e22_cdad, // fmla v13.4s, v13.4s, v2.4s
+        0xd503_203f, // yield
+        0xd100_0400, // sub x0, x0, #1
+        0xb5ff_fde0, // cbnz x0, start (-17 * 4)
+        0xd420_0000, // brk #0
+    ];
+    let space = space_with(&code);
+    let jit = Jit::new(Options::default()).expect("supported host");
+    let mut t = at(CODE);
+    t.x[0] = 32;
+    for (i, slot) in t.v.iter_mut().enumerate().take(14) {
+        let f = (i as f32 + 1.0) * 0.25;
+        *slot = u128::from(f.to_bits())
+            | u128::from((f + 0.5).to_bits()) << 32
+            | u128::from((f + 1.0).to_bits()) << 64
+            | u128::from((f + 1.5).to_bits()) << 96;
+    }
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 10_000),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(jit.core(&space, Arc::new(Still)).run(&mut t, 10_000), Exit::Breakpoint(0));
+    assert_eq!((t.x, t.v), (expected.x, expected.v));
+    #[cfg(target_arch = "x86_64")]
+    assert!(jit.counts().interpreted().is_empty(), "{:?}", jit.counts().interpreted());
 }

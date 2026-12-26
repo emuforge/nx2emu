@@ -206,6 +206,8 @@ pub struct Cache {
     blocks: Arc<AtomicU64>,
     /// How many runs a block counts.
     often: u32,
+    /// Emit native fast-FP without per-op NaN/tiny fallback traps.
+    fast_fp: bool,
     /// In the mode that checks, only one core runs at a time.
     pub turn: Mutex<()>,
 }
@@ -224,7 +226,7 @@ impl Drop for Cache {
 
 impl Cache {
     /// `size` bytes for code. `blocks` counts those that are made. A block is made again after `often` runs.
-    pub fn new(size: usize, blocks: Arc<AtomicU64>, often: u32) -> Self {
+    pub fn new(size: usize, blocks: Arc<AtomicU64>, often: u32, fast_fp: bool) -> Self {
         // Jumps reach 2 GB.
         assert!((4 * LONGEST_CODE..1 << 31).contains(&(size + size / CODE_FOR_TALLIES)));
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
@@ -250,6 +252,7 @@ impl Cache {
             state: Mutex::default(),
             blocks,
             often,
+            fast_fp,
             turn: Mutex::default(),
         };
         let mut state = cache.lock();
@@ -443,6 +446,7 @@ impl Cache {
             rsqrte_lut: self.rsqrte_lut as i64 - start,
             recpe_lut: self.recpe_lut as i64 - start,
             tally: tally.as_ref().map(|tally| tally.at as i64 - start),
+            fast_fp: self.fast_fp && !trace.exact,
         };
         let made = translate::translate(&trace, first as u32, around);
         let code = self.put(state, 0, &made.code);
@@ -608,7 +612,12 @@ impl Caches {
         if let Some(cache) = known.and_then(|(_, cache)| cache.upgrade()) {
             return cache;
         }
-        let cache = Arc::new(Cache::new(options.code_size, Arc::clone(blocks), options.often));
+        let cache = Arc::new(Cache::new(
+            options.code_size,
+            Arc::clone(blocks),
+            options.often,
+            options.fast_fp && !options.check,
+        ));
         let shared = Arc::downgrade(&cache);
         space.on_change(move |at, size| {
             if let Some(cache) = shared.upgrade() {

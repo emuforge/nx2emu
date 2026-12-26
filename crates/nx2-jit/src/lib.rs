@@ -44,6 +44,10 @@ const OFTEN: u32 = 4096;
 pub struct Options {
     /// Run each block in the interpreter too, and panic at the first difference. Only one core runs at a time then.
     pub check: bool,
+    /// Emit direct native x86-64/AVX/FMA floating-point arithmetic without per-instruction NaN
+    /// payload and `smallest_normal` `FPSR.UFC` interpreter traps (automatically disabled when
+    /// `check` is true).
+    pub fast_fp: bool,
     /// Bytes for generated code, from 128 KB to 2 GB.
     pub code_size: usize,
     /// How often a block runs until it is made again along the way that its jumps mostly went. 0 is never.
@@ -52,7 +56,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { check: false, code_size: CODE_SIZE, often: OFTEN }
+        Self { check: false, fast_fp: true, code_size: CODE_SIZE, often: OFTEN }
     }
 }
 

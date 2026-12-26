@@ -248,8 +248,8 @@ impl Block {
             .into_iter()
             .find(|&reg| self.held.vectors[reg as usize].as_ref().is_some_and(same));
         let reg = found.unwrap_or_else(|| {
-            assert!(!self.fixed_vectors, "a loop holds all that it uses");
-            let free = VECTORS.into_iter().filter(|&reg| self.pinned_vectors >> reg & 1 == 0);
+            let locked = self.pinned_vectors | self.fixed_vector_regs;
+            let free = VECTORS.into_iter().filter(|&reg| locked >> reg & 1 == 0);
             let oldest = |&reg: &Reg| self.held.vectors[reg as usize].map_or(0, |held| held.used);
             let reg = free.min_by_key(oldest).expect("no instruction needs this many");
             self.write_vector_back(reg);
@@ -266,6 +266,7 @@ impl Block {
         });
         self.pinned_vectors |= 1 << reg;
         self.used.vectors.0 |= 1 << guest;
+        self.used.vec_hits[guest as usize] = self.used.vec_hits[guest as usize].saturating_add(1);
         if let Some(held) = &mut self.held.vectors[reg as usize] {
             held.used = self.now + 1;
         }
@@ -416,16 +417,23 @@ impl Block {
     /// Goes to the interpreter when the number in XMM0 is NaN or the smallest normal one.
     /// When `reject_inf` is set, infinities also go to the interpreter. Changes RAX and RCX.
     fn check_number_inner(&mut self, f: Format, reject_inf: bool) {
+        if self.around.fast_fp && !reject_inf {
+            return;
+        }
         let double = f == Double;
         self.sse(0x66, double, 0x0f7e, 0, RAX);
         self.rr(double, 0x03, RAX, RAX); // The sign goes.
-        if double {
-            self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 13), false);
+        if !self.around.fast_fp {
+            if double {
+                self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 13), false);
+            } else {
+                self.ri(false, 7, RAX, 0x0100_0000);
+            }
             self.give_up(EQUAL);
+        }
+        if double {
             self.rm(0, true, 0x3b, RAX, Self::table(WORD_NUMBERS + 12), false);
         } else {
-            self.ri(false, 7, RAX, 0x0100_0000);
-            self.give_up(EQUAL);
             self.ri(false, 7, RAX, 0xff00_0000_u32 as i32);
         }
         self.give_up(if reject_inf { ABOVE_OR_EQUAL } else { ABOVE });
@@ -438,6 +446,9 @@ impl Block {
 
     /// The same for each number in XMM0. Changes XMM2 and XMM3.
     fn check_vector(&mut self, f: Format) {
+        if self.around.fast_fp {
+            return;
+        }
         let double = f == Double;
         let first = WORD_NUMBERS + if double { 6 } else { 0 };
         self.with_table(1, 0xdb, 2, 0, first); // VPAND
@@ -2384,6 +2395,9 @@ impl Block {
     /// Checks that the single `f32` in lane 0 of `XMM0` is `0.0` or in `(HALF_MIN, +Inf]` (no NaN,
     /// no subnormal `f16`). Clobbers `RAX`.
     fn check_half_1s(&mut self) {
+        if self.around.fast_fp {
+            return;
+        }
         self.sse(0x66, false, 0x0f7e, 0, RAX);
         self.ri(false, 4, RAX, 0x7fff_ffff);
         self.rr(false, 0x85, RAX, RAX);
@@ -2398,6 +2412,9 @@ impl Block {
     /// Checks that all 4 `f32` lanes in `XMM0` are `0.0` or in `(HALF_MIN, +Inf]` (no NaN, no
     /// subnormal `f16`). Clobbers `XMM1..3`, `RAX`.
     fn check_half_4s(&mut self) {
+        if self.around.fast_fp {
+            return;
+        }
         self.with_table(1, 0xdb, 2, 0, WORD_NUMBERS); // |res|
         self.with_table(1, 0x66, 3, 2, WORD_NUMBERS + 2); // |res| > +Inf (NaN)
         self.four(1, 0x3880_0000);
