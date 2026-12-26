@@ -1983,6 +1983,7 @@ impl BufferCache {
                 && keep.channel_id == self.current_channel_id
         });
         let same_deferred_frame = keep.deferred_frame == frame_tick;
+        let same_ext_cpu = keep.ext_cpu_serial == ext_cpu_serial;
         keep.draw_deletions = self.buffer_deletions;
         keep.ext_cpu_serial = ext_cpu_serial;
         keep.deferred_frame = frame_tick;
@@ -1995,7 +1996,7 @@ impl BufferCache {
             keep.deferred_clean = [0; STAGES];
             return;
         };
-        if !same_deferred_frame {
+        if !same_deferred_frame || !same_ext_cpu {
             keep.deferred_clean = [0; STAGES];
         }
         if (keep.clean[0]

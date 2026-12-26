@@ -9351,13 +9351,10 @@ impl RasterizerVulkan {
         if addr == 0 || size == 0 {
             return;
         }
-        // Harvest already-completed GPU fences before flushing the current command buffer: if the
-        // query's fence already landed on the GPU, its result writes out without breaking the
-        // active render pass or stalling on newer draws.
+        // Harvest already-completed GPU fences before checking/flushing queries so landed reports
+        // avoid breaking an active render pass when possible, while always letting
+        // `semi_flush_region` flush any `IS_FINAL_VALUE_SYNCED` query in the range.
         FenceManager::wait_pending_fences(self, false);
-        if !self.query_cache.has_pending_reports(addr, size) {
-            return;
-        }
         if !queries!(self, None, semi_flush_region(addr, size as usize)) {
             return;
         }
