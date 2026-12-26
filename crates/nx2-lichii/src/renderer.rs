@@ -1374,6 +1374,10 @@ impl Renderer for VulkanRenderer {
         has_read_downloads()
     }
 
+    fn read_downloads_counter(&self) -> Option<&'static std::sync::atomic::AtomicU32> {
+        Some(&crate::buffer_cache::nx2_async_readback::G_READ_DOWNLOADS)
+    }
+
     fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
         read_downloads_may_cover(addr, size)
     }

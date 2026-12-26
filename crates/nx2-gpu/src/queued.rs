@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -616,7 +616,7 @@ enum Way {
 ///
 /// One that is written after Lichii's rasterizer is always called directly. [`crate::gpu::Gpu::new`] can split the front end for
 /// it: then this is on the back.
-pub struct Queue(Way, Arc<AtomicBool>, bool, bool);
+pub struct Queue(Way, Arc<AtomicBool>, bool, bool, Option<&'static AtomicU32>);
 
 macro_rules! passed_on {
     ($self:ident, $renderer:ident => $direct:expr, $thread:ident => $threaded:expr) => {
@@ -632,7 +632,14 @@ impl Queue {
     #[must_use]
     pub fn direct(renderer: Box<dyn Renderer>) -> Self {
         let is_rasterizer = renderer.is_rasterizer();
-        Self(Way::Direct(renderer, Box::default()), Arc::default(), is_rasterizer, false)
+        let read_downloads = renderer.read_downloads_counter();
+        Self(
+            Way::Direct(renderer, Box::default()),
+            Arc::default(),
+            is_rasterizer,
+            false,
+            read_downloads,
+        )
     }
 
     /// Starts a thread for the renderer, unless [`Renderer::is_rasterizer`] is true. It ends, with all work done, when this is
@@ -644,12 +651,19 @@ impl Queue {
         ranges: Arc<DeviceRanges>,
     ) -> Self {
         if renderer.is_rasterizer() {
-            return Self(Way::Direct(renderer, Box::default()), Arc::default(), true, true);
+            let read_downloads = renderer.read_downloads_counter();
+            return Self(
+                Way::Direct(renderer, Box::default()),
+                Arc::default(),
+                true,
+                true,
+                read_downloads,
+            );
         }
         let memory = Memory { physical, device: None, ranges, sparse_regions: Arc::default() };
         let ending = Arc::<AtomicBool>::default();
         let thread = Thread::new(renderer, memory, ending.clone());
-        Self(Way::Thread(Box::new(thread)), ending, false, false)
+        Self(Way::Thread(Box::new(thread)), ending, false, false, None)
     }
 
     /// Whether [`crate::gpu::Gpu::new`] may split the front end for it.
@@ -850,7 +864,11 @@ impl Queue {
         }
     }
 
+    #[inline]
     pub(crate) fn has_read_downloads(&self) -> bool {
+        if let Some(counter) = self.4 {
+            return counter.load(Ordering::Acquire) != 0;
+        }
         match &self.0 {
             Way::Direct(renderer, _) => renderer.has_read_downloads(),
             Way::Thread(_) => false,
@@ -859,6 +877,16 @@ impl Queue {
 
     #[inline]
     pub(crate) fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
+        if let Some(counter) = self.4
+            && counter.load(Ordering::Acquire) == 0
+        {
+            return false;
+        }
+        self.read_downloads_may_cover_slow(addr, size)
+    }
+
+    #[cold]
+    fn read_downloads_may_cover_slow(&self, addr: DAddr, size: u64) -> bool {
         match &self.0 {
             Way::Direct(renderer, _) => renderer.read_downloads_may_cover(addr, size),
             Way::Thread(_) => false,

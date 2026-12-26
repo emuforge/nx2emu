@@ -213,6 +213,9 @@ impl Renderer for Watched {
     fn has_read_downloads(&self) -> bool {
         self.renderer.has_read_downloads()
     }
+    fn read_downloads_counter(&self) -> Option<&'static std::sync::atomic::AtomicU32> {
+        self.renderer.read_downloads_counter()
+    }
     fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
         self.renderer.read_downloads_may_cover(addr, size)
     }

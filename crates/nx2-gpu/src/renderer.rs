@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 
 use nx2_types::{Fence, GpuVa, PAddr};
@@ -704,6 +705,11 @@ pub trait Renderer: Send {
     /// says `true`.
     fn has_read_downloads(&self) -> bool {
         true
+    }
+    /// Optional lock-free counter backing [`Renderer::has_read_downloads`] so [`crate::queued::Queue`]
+    /// can short-circuit `read_downloads_may_cover` without virtual dispatch when zero.
+    fn read_downloads_counter(&self) -> Option<&'static AtomicU32> {
+        None
     }
     /// `ReadDownloadsMayCover`: the same for a range.
     fn read_downloads_may_cover(&self, addr: DAddr, size: u64) -> bool {
