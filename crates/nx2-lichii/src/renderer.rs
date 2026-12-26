@@ -1165,7 +1165,17 @@ impl Renderer for VulkanRenderer {
     }
 
     fn sync_operation(&mut self, func: FenceFunction) {
-        self.inner().renderer.rasterizer.sync_operation(operation(func));
+        let op = operation(func);
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        match rasterizer.try_post_sync_operation(op) {
+            Ok(()) => {}
+            Err(op) => {
+                rasterizer.drain_render_follower();
+                rasterizer.note_cpu_writes();
+                rasterizer.sync_operation(op);
+            }
+        }
     }
 
     fn signal_sync_point(&mut self, func: FenceFunction) {

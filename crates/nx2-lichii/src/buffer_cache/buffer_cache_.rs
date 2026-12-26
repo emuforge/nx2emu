@@ -3922,12 +3922,21 @@ impl BufferCache {
         gpu_memory: &MemoryManager,
         stage: usize,
     ) {
-        for index in enabled_bits(channel!(self).enabled_storage_buffers[stage]) {
+        let mask = channel!(self).enabled_storage_buffers[stage];
+        if mask == 0 {
+            return;
+        }
+        let has_owed = self.nx2_has_owed(runtime);
+        let cur_tick = runtime.current_tick();
+        for index in enabled_bits(mask) {
             let slot = index as usize;
             let channel_state = &channel!(self);
             let binding = channel_state.storage_buffers[stage][slot];
             let is_written = (channel_state.written_storage_buffers[stage] >> index) & 1 != 0;
-            if self.bind_multi_range_storage(runtime, gpu_memory, &binding, is_written, false, !0) {
+            if binding.segment_count != 0
+                && self
+                    .bind_multi_range_storage(runtime, gpu_memory, &binding, is_written, false, !0)
+            {
                 continue;
             }
             let mut memo = self.storage_bind_memo[stage][slot];
@@ -3940,6 +3949,8 @@ impl BufferCache {
                 is_written,
                 mark,
                 false,
+                has_owed,
+                cur_tick,
             );
             self.storage_bind_memo[stage][slot] = memo;
             let offset = self.slot_buffers[binding.buffer_id].offset(binding.device_addr);
@@ -3960,16 +3971,17 @@ impl BufferCache {
         is_written: bool,
         mark: u32,
         needs_sync: bool,
+        has_owed: bool,
+        cur_tick: u64,
     ) {
         let &Binding { buffer_id, device_addr, size, .. } = binding;
         let bytes = u64::from(size);
         let offset = u64::from(self.slot_buffers[buffer_id].offset(device_addr));
         let has_memo = !is_written && buffer_id != NULL_BUFFER_ID;
         if has_memo
-            && !runtime.nx2_owes(device_addr, bytes)
+            && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
             && self.bind_memo_sync_hit(memo, buffer_id, device_addr, size)
         {
-            let cur_tick = runtime.current_tick();
             if !memo.usage_marked || memo.tick != cur_tick {
                 self.slot_buffers[buffer_id].mark_usage(runtime, offset, bytes);
                 memo.tick = cur_tick;
@@ -3985,7 +3997,7 @@ impl BufferCache {
         if mark != 0 {
             self.mark_written_buffer(runtime, buffer_id, device_addr, mark, needs_sync);
         } else if has_memo {
-            let owes = runtime.nx2_owes(device_addr, bytes);
+            let owes = has_owed && runtime.nx2_owes(device_addr, bytes);
             self.bind_memo_note(
                 runtime,
                 memo,
@@ -4033,7 +4045,8 @@ impl BufferCache {
         mut deferred_out: Option<&mut Vec<DeferredStreamUniform>>,
     ) {
         let can_defer = deferred_out.is_some() && runtime.has_render_inline();
-        let has_owed = can_defer && self.nx2_has_owed(runtime);
+        let has_owed = self.nx2_has_owed(runtime);
+        let cur_tick = runtime.current_tick();
         for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
             let slot = index as usize;
             let channel_state = &channel!(self);
@@ -4132,6 +4145,8 @@ impl BufferCache {
                 false,
                 0,
                 false,
+                has_owed,
+                cur_tick,
             );
             self.compute_uniform_bind_memo[slot] = memo;
             runtime.bind_uniform_buffer(&self.slot_buffers[buffer_id], offset, size);
@@ -4143,7 +4158,13 @@ impl BufferCache {
         runtime: &mut Runtime<'_>,
         gpu_memory: &MemoryManager,
     ) {
-        for index in enabled_bits(channel!(self).enabled_compute_storage_buffers) {
+        let mask = channel!(self).enabled_compute_storage_buffers;
+        if mask == 0 {
+            return;
+        }
+        let has_owed = self.nx2_has_owed(runtime);
+        let cur_tick = runtime.current_tick();
+        for index in enabled_bits(mask) {
             let slot = index as usize;
             let channel_state = &channel!(self);
             let binding = channel_state.compute_storage_buffers[slot];
@@ -4158,14 +4179,16 @@ impl BufferCache {
             } else {
                 !0
             };
-            if self.bind_multi_range_storage(
-                runtime,
-                gpu_memory,
-                &binding,
-                is_written,
-                true,
-                write_mark_limit,
-            ) {
+            if binding.segment_count != 0
+                && self.bind_multi_range_storage(
+                    runtime,
+                    gpu_memory,
+                    &binding,
+                    is_written,
+                    true,
+                    write_mark_limit,
+                )
+            {
                 continue;
             }
             let mark =
@@ -4179,6 +4202,8 @@ impl BufferCache {
                 is_written,
                 mark,
                 true,
+                has_owed,
+                cur_tick,
             );
             self.compute_storage_bind_memo[slot] = memo;
             let buffer = &self.slot_buffers[binding.buffer_id];

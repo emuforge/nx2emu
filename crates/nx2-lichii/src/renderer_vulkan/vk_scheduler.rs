@@ -1835,10 +1835,12 @@ impl Scheduler {
         }
     }
 
-    /// Submits deferred work only if the deferred batching window has elapsed.
-    pub fn flush_deferred_if_due(&mut self, state_tracker: &mut StateTracker) {
+    /// Whether a deferred submission exists and its batching window has elapsed.
+    #[inline]
+    #[must_use]
+    pub fn is_deferred_flush_due(&self) -> bool {
         if !self.flush_pending.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
             std::env::var("EDEN_NX2_FENCE_FLUSH_US")
@@ -1847,11 +1849,15 @@ impl Scheduler {
                 .unwrap_or(500)
         });
         let interval_us = *INTERVAL_US;
-        let due = interval_us <= 0
+        interval_us <= 0
             || self
                 .last_flush
-                .is_none_or(|last| last.elapsed() >= Duration::from_micros(interval_us as u64));
-        if due {
+                .is_none_or(|last| last.elapsed() >= Duration::from_micros(interval_us as u64))
+    }
+
+    /// Submits deferred work only if the deferred batching window has elapsed.
+    pub fn flush_deferred_if_due(&mut self, state_tracker: &mut StateTracker) {
+        if self.is_deferred_flush_due() {
             self.join_recorders();
             if self.flush_pending.load(Ordering::Acquire) {
                 self.flush(state_tracker);

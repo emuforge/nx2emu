@@ -945,7 +945,7 @@ struct RenderLargeUniformSlot {
 ///
 /// Owned exclusively by `GPURender` inside `RasterizerVulkan` so `GPURender` resolves deferred
 /// uniform binds and deferred handle cbuf slices without ever touching `BufferCacheRuntime`.
-const RENDER_GPU_PAGE_CACHE_SLOTS: usize = 16;
+const RENDER_GPU_PAGE_CACHE_SLOTS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct RenderGpuPageEntry {
@@ -981,7 +981,7 @@ pub struct RenderUniformResolver {
     reuse: Vec<Option<Box<UniformStreamReuse>>>,
     large_slots: Box<[RenderLargeUniformSlot; RENDER_LARGE_UNIFORM_SLOTS]>,
     large_scratch: Vec<u8>,
-    gpu_page_cache: [RenderGpuPageEntry; RENDER_GPU_PAGE_CACHE_SLOTS],
+    gpu_page_cache: Box<[RenderGpuPageEntry; RENDER_GPU_PAGE_CACHE_SLOTS]>,
 }
 
 impl RenderUniformResolver {
@@ -998,11 +998,11 @@ impl RenderUniformResolver {
             reuse: Vec::new(),
             large_slots: Box::new(std::array::from_fn(|_| RenderLargeUniformSlot::default())),
             large_scratch: Vec::new(),
-            gpu_page_cache: [RenderGpuPageEntry::default(); RENDER_GPU_PAGE_CACHE_SLOTS],
+            gpu_page_cache: Box::new([RenderGpuPageEntry::default(); RENDER_GPU_PAGE_CACHE_SLOTS]),
         }
     }
 
-    /// `LookupRenderGpuPageHost`: 16-entry GPURender-private GPU page -> direct host page pointer
+    /// `LookupRenderGpuPageHost`: 256-entry GPURender-private GPU page -> direct host page pointer
     /// cache for deferred handle reads (`vk_graphics_pipeline.cpp:1834`), with caller-hoisted
     /// `(memory_id, map_serial, trans_gen)` to avoid per-handle atomic loads.
     #[inline]
@@ -1019,7 +1019,8 @@ impl RenderUniformResolver {
         let offset = addr & PAGE_MASK;
         if offset <= 0xffc {
             let gpu_page = addr & !PAGE_MASK;
-            let idx = ((gpu_page >> 12) as usize) & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
+            let idx = (((gpu_page >> 12) ^ (gpu_page >> 20)) as usize)
+                & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
             let entry = &mut self.gpu_page_cache[idx];
             if entry.valid
                 && entry.gpu_page == gpu_page
@@ -1139,14 +1140,14 @@ impl RenderUniformResolver {
         ref_: &StreamUniformRef,
         slot_tick: u64,
     ) -> bool {
-        (ref_.stream_epoch0 != 0
-            && pool.is_stream_range_reusable(
-                u64::from(ref_.offset),
-                ref_.alloc_size as usize,
-                ref_.stream_epoch0,
-                ref_.stream_epoch1,
-            ))
-            || slot_tick == cur_tick
+        slot_tick == cur_tick
+            || (ref_.stream_epoch0 != 0
+                && pool.is_stream_range_reusable(
+                    u64::from(ref_.offset),
+                    ref_.alloc_size as usize,
+                    ref_.stream_epoch0,
+                    ref_.stream_epoch1,
+                ))
     }
 
     #[inline(always)]
@@ -1167,18 +1168,22 @@ impl RenderUniformResolver {
     fn rebind_ref(
         pool: &mut StagingBufferPool,
         cur_tick: u64,
+        slot_tick: &mut u64,
         target: &mut DescriptorUpdateEntry,
         ref_: &StreamUniformRef,
         bound_size: u32,
         use_descriptor_buffer: bool,
         use_bindless_bda: bool,
     ) {
-        if ref_.stream_epoch0 != 0 {
-            pool.touch_stream_range_with_tick(
-                u64::from(ref_.offset),
-                ref_.alloc_size as usize,
-                cur_tick,
-            );
+        if *slot_tick != cur_tick {
+            if ref_.stream_epoch0 != 0 {
+                pool.touch_stream_range_with_tick(
+                    u64::from(ref_.offset),
+                    ref_.alloc_size as usize,
+                    cur_tick,
+                );
+            }
+            *slot_tick = cur_tick;
         }
         Self::write_entry(target, ref_, bound_size, use_descriptor_buffer, use_bindless_bda);
     }
@@ -1272,6 +1277,7 @@ impl RenderUniformResolver {
                         Self::rebind_ref(
                             pool,
                             cur_tick,
+                            &mut slot.tick,
                             target,
                             &slot.ref_,
                             bound_size,
@@ -1415,6 +1421,7 @@ impl RenderUniformResolver {
                     Self::rebind_ref(
                         pool,
                         cur_tick,
+                        &mut slot.tick,
                         target,
                         &slot.ref_,
                         bound_size,
@@ -1536,6 +1543,7 @@ impl RenderUniformResolver {
                     Self::rebind_ref(
                         pool,
                         cur_tick,
+                        &mut slot.tick,
                         target,
                         &slot.ref_,
                         bound_size,
@@ -1613,6 +1621,7 @@ impl RenderUniformResolver {
                 Self::rebind_ref(
                     pool,
                     cur_tick,
+                    &mut lslot.tick,
                     target,
                     &lslot.ref_,
                     bound_size,

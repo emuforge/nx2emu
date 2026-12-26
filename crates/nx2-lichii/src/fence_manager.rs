@@ -284,6 +284,7 @@ impl FenceManager {
         let handle = std::thread::Builder::new()
             .name("GPUFencingThread".to_owned())
             .spawn(move || {
+                nx2_types::affinity::pin_cpu_core(0);
                 loop {
                     let (tick, generation) = {
                         let mut guard =

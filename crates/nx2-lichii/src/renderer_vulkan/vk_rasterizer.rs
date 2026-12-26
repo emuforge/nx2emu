@@ -1540,6 +1540,31 @@ impl CleanInvalCache {
     }
 
     #[inline]
+    fn is_clean_one(&self, epoch: u32, addr: DAddr, size: u64) -> bool {
+        if addr == 0 || size == 0 {
+            return true;
+        }
+        let page_idx = addr >> DEVICE_PAGEBITS;
+        if page_idx != ((addr + size - 1) >> DEVICE_PAGEBITS) {
+            return false;
+        }
+        let entry = self.table[Self::slot(page_idx)];
+        entry.epoch == epoch && entry.page == page_idx
+    }
+
+    #[inline]
+    fn mark_clean_one(&mut self, epoch: u32, addr: DAddr, size: u64) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        let page_idx = addr >> DEVICE_PAGEBITS;
+        if page_idx != ((addr + size - 1) >> DEVICE_PAGEBITS) {
+            return;
+        }
+        self.table[Self::slot(page_idx)] = CleanInvalEntry { page: page_idx, epoch };
+    }
+
+    #[inline]
     fn all_clean_usize(&self, epoch: u32, list: &[(DAddr, usize)]) -> bool {
         for &(addr, size) in list {
             if addr == 0 || size == 0 {
@@ -1668,6 +1693,7 @@ enum RenderPacketKind {
     FlushCommands,
     FlushDeferred,
     FlushDeferredIfDue,
+    SyncOperation,
     SignalFence,
     SignalReference,
     TextureWrites,
@@ -2706,11 +2732,96 @@ impl RasterizerVulkan {
             self.query_cache.page_filter.generation(),
             nx2_gpu_written_generation(),
         ));
-        if SKIP_CPU_INNER_INVALIDATION
-            && writes.inline_data.is_empty()
-            && self.clean_inval.all_clean_usize(clean_epoch, &writes.inner)
-            && self.clean_inval.all_clean_usize(clean_epoch, &writes.constant_buffer_data)
-        {
+        if SKIP_CPU_INNER_INVALIDATION {
+            if writes.inline_data.is_empty()
+                && self.clean_inval.all_clean_usize(clean_epoch, &writes.inner)
+                && self.clean_inval.all_clean_usize(clean_epoch, &writes.constant_buffer_data)
+            {
+                writes.clear();
+                self.cached_writes = writes;
+                return true;
+            }
+            // Check inline_data for blocking caches / GPU-modified buffers first so a fallback
+            // leaves buffer_cache untouched.
+            for &(addr, size) in &writes.inline_data {
+                let sz = size as u64;
+                if self.query_cache.page_filter.any(addr, sz)
+                    || self.pipeline_cache.page_filter.any(addr, sz)
+                {
+                    self.cached_writes = writes;
+                    return false;
+                }
+                let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
+                let page_end = align_up(addr + sz, DEVICE_PAGESIZE as usize);
+                let page_len = page_end - page_begin;
+                if nx2_may_be_gpu_written(page_begin, page_len)
+                    && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
+                {
+                    self.cached_writes = writes;
+                    return false;
+                }
+            }
+            // Single-pass per-entry clean_inval filter over `inner` + `constant_buffer_data`:
+            // skips query/pipeline/texture page-filter lookups on already-verified clean pages
+            // even when `inline_data` is non-empty or another entry hits a texture page.
+            let mut tex_writes = std::mem::take(&mut self.unlent_tex_writes);
+            tex_writes.clear();
+            let mut blocked = false;
+            'scan_clean: for list in [&writes.inner, &writes.constant_buffer_data] {
+                for &(addr, size) in list {
+                    let sz = size as u64;
+                    if self.clean_inval.is_clean_one(clean_epoch, addr, sz) {
+                        continue;
+                    }
+                    if self.query_cache.page_filter.any(addr, sz)
+                        || self.pipeline_cache.page_filter.any(addr, sz)
+                    {
+                        blocked = true;
+                        break 'scan_clean;
+                    }
+                    if self.texture_cache.page_filter.any(addr, sz) {
+                        tex_writes.push((addr, sz));
+                    } else {
+                        self.clean_inval.mark_clean_one(clean_epoch, addr, sz);
+                    }
+                }
+            }
+            if blocked {
+                tex_writes.clear();
+                self.unlent_tex_writes = tex_writes;
+                self.cached_writes = writes;
+                return false;
+            }
+            if !writes.inline_data.is_empty() {
+                let Self {
+                    buffer_cache,
+                    buffer_cache_runtime,
+                    memory_allocator,
+                    unlend_capture,
+                    ..
+                } = self;
+                let mut back_runtime = vk_buffer_cache::Runtime {
+                    this: buffer_cache_runtime,
+                    memory_allocator,
+                    scheduler: None,
+                    state_tracker: None,
+                    staging_pool: None,
+                    guest_descriptor_queue: unlend_capture,
+                    compute_pass_descriptor_queue: None,
+                    descriptor_pool: None,
+                };
+                for &(addr, size) in &writes.inline_data {
+                    let sz = size as u64;
+                    buffer_cache.write_memory(&mut back_runtime, addr, sz, true, true, false);
+                    if self.texture_cache.page_filter.any(addr, sz) {
+                        tex_writes.push((addr, sz));
+                    }
+                }
+            }
+            if !tex_writes.is_empty() {
+                self.post_texture_writes(&mut tex_writes);
+            }
+            self.unlent_tex_writes = tex_writes;
             writes.clear();
             self.cached_writes = writes;
             return true;
@@ -2848,11 +2959,14 @@ impl RasterizerVulkan {
     }
 
     fn flush_deferred_if_due_on_render(&mut self) {
-        if !self.scheduler.has_flush_pending() {
+        // Never flush mid-render-pass from the periodic timer (matches Lichii
+        // `vk_scheduler.cpp:283` + `gpu_split.cpp:1909`), and check due-ness before
+        // `with_render_flush_flags` so non-due packets pay zero dirty-flag clears.
+        if self.scheduler.is_render_pass_active() || !self.scheduler.is_deferred_flush_due() {
             return;
         }
         self.with_render_flush_flags(|this| {
-            this.scheduler.flush_deferred_if_due(&mut this.state_tracker);
+            this.scheduler.flush_deferred(&mut this.state_tracker);
         });
     }
 
@@ -2971,6 +3085,11 @@ impl RasterizerVulkan {
                 }
             }
             RenderPacketKind::FlushDeferredIfDue => self.flush_deferred_if_due_on_render(),
+            RenderPacketKind::SyncOperation => {
+                if let Some(op) = slot.fence_op.take() {
+                    self.fence_manager.sync_operation(op);
+                }
+            }
             RenderPacketKind::SignalFence => {
                 if let Some(op) = slot.fence_op.take() {
                     self.run_posted_fence_on_render(|this| {
@@ -3163,6 +3282,25 @@ impl RasterizerVulkan {
             return false;
         }
         true
+    }
+
+    /// Posts `sync_operation` onto `"GPURender"` in strict FIFO order without draining.
+    pub fn try_post_sync_operation(&mut self, func: Operation) -> Result<(), Operation> {
+        if self.render_follower.is_none() || self.bound_channel_id < 0 {
+            return Err(func);
+        }
+        if !self.render_flush_active.load(Ordering::Relaxed) {
+            self.render_flush_active.store(true, Ordering::Release);
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        let mut func = Some(func);
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::SyncOperation;
+            slot.fence_op = func.take();
+        });
+        Ok(())
     }
 
     /// Posts `signal_fence` / `signal_sync_point` onto `"GPURender"` when `fence_postable()`.

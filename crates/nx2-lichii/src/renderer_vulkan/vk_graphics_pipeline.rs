@@ -2232,6 +2232,33 @@ impl GraphicsBackSpec {
                                 break 'defer_handles;
                             }
                             let device_memory = buffer_cache.device_memory();
+                            if let Some(src) =
+                                device_memory.get_direct_ptr(dev_addr, watch_size as usize)
+                            {
+                                let Some((dst, ring_offset)) =
+                                    buffer_runtime.alloc_render_inline(watch_size)
+                                else {
+                                    can_defer_handles = false;
+                                    break 'defer_handles;
+                                };
+                                // SAFETY: `src` is valid for `watch_size` bytes in guest RAM and
+                                // `dst` is `watch_size` bytes inside `RenderInlineRing` (disjoint).
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src,
+                                        dst.as_mut_ptr(),
+                                        watch_size as usize,
+                                    );
+                                }
+                                let idx = half.inline_cbuf_count as usize;
+                                half.inline_cbuf_slices[idx] = InlineCbufSlice {
+                                    gpu_begin: slice_begin,
+                                    size: watch_size,
+                                    ring_offset,
+                                };
+                                half.inline_cbuf_count += 1;
+                                continue;
+                            }
                             let Some(paddr) = device_memory.get_pointer(dev_addr) else {
                                 can_defer_handles = false;
                                 break 'defer_handles;
@@ -2256,7 +2283,7 @@ impl GraphicsBackSpec {
                             half.inline_cbuf_count += 1;
                             continue;
                         }
-                        let mut chunks = [(nx2_types::PAddr(0), 0usize); 2];
+                        let mut chunks = [(std::ptr::null::<u8>(), nx2_types::PAddr(0), 0usize); 2];
                         let mut chunk_count = 0usize;
                         let mut cur = slice_begin;
                         let mut rem = watch_size as usize;
@@ -2283,15 +2310,19 @@ impl GraphicsBackSpec {
                                 break 'defer_handles;
                             }
                             let device_memory = buffer_cache.device_memory();
-                            let Some(paddr) = device_memory.get_pointer(dev_addr) else {
-                                can_defer_handles = false;
-                                break 'defer_handles;
-                            };
-                            if !device_memory.physical().contains(paddr, chunk as u64) {
-                                can_defer_handles = false;
-                                break 'defer_handles;
+                            if let Some(src) = device_memory.get_direct_ptr(dev_addr, chunk) {
+                                chunks[chunk_count] = (src, nx2_types::PAddr(0), chunk);
+                            } else {
+                                let Some(paddr) = device_memory.get_pointer(dev_addr) else {
+                                    can_defer_handles = false;
+                                    break 'defer_handles;
+                                };
+                                if !device_memory.physical().contains(paddr, chunk as u64) {
+                                    can_defer_handles = false;
+                                    break 'defer_handles;
+                                }
+                                chunks[chunk_count] = (std::ptr::null(), paddr, chunk);
                             }
-                            chunks[chunk_count] = (paddr, chunk);
                             chunk_count += 1;
                             cur += chunk as u64;
                             rem -= chunk;
@@ -2304,10 +2335,22 @@ impl GraphicsBackSpec {
                         };
                         let device_memory = buffer_cache.device_memory();
                         let mut dst_off = 0usize;
-                        for &(paddr, chunk) in &chunks[..chunk_count] {
-                            device_memory
-                                .physical()
-                                .copy_out(paddr, &mut dst[dst_off..dst_off + chunk]);
+                        for &(src, paddr, chunk) in &chunks[..chunk_count] {
+                            if !src.is_null() {
+                                // SAFETY: `src` is valid for `chunk` bytes in guest RAM and
+                                // `dst[dst_off..dst_off + chunk]` is inside `RenderInlineRing`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src,
+                                        dst.as_mut_ptr().add(dst_off),
+                                        chunk,
+                                    );
+                                }
+                            } else {
+                                device_memory
+                                    .physical()
+                                    .copy_out(paddr, &mut dst[dst_off..dst_off + chunk]);
+                            }
                             dst_off += chunk;
                         }
                         let idx = half.inline_cbuf_count as usize;
