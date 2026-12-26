@@ -438,6 +438,9 @@ pub struct VulkanRenderer {
     query_sync_owed: Arc<AtomicBool>,
     flush_pending: Arc<AtomicBool>,
     urgent_flush: Arc<AtomicBool>,
+    render_wake_flag: Arc<AtomicBool>,
+    render_flush_active: Arc<AtomicBool>,
+    render_wake: Option<Arc<WakeSignal>>,
     image_page_filter: Arc<ActivePageFilter>,
     query_page_filter: PageFilter,
     pending_reports: Arc<crate::query_cache::query_cache_base::PendingReports>,
@@ -509,17 +512,20 @@ impl VulkanRenderer {
         };
         let inner = Arc::new(Mutex::new(inner));
         guest.tracker().set_read_back(Some(Arc::new(Reader(Arc::downgrade(&inner)))));
+        let (urgent_fence, wake_flag, flush_active, render_wake) = {
+            let guard = lock(&inner);
+            (
+                guard.renderer.rasterizer.urgent_fence_release_flag(),
+                guard.renderer.rasterizer.render_wake_flag(),
+                guard.renderer.rasterizer.render_flush_active_flag(),
+                guard.renderer.rasterizer.render_wake_signal(),
+            )
+        };
+        let render_wake_flag = Arc::clone(&wake_flag);
+        let render_flush_active = Arc::clone(&flush_active);
+        let render_wake_signal = render_wake.clone();
         {
             let weak = Arc::downgrade(&inner);
-            let (urgent_fence, wake_flag, flush_active, render_wake) = {
-                let guard = lock(&inner);
-                (
-                    guard.renderer.rasterizer.urgent_fence_release_flag(),
-                    guard.renderer.rasterizer.render_wake_flag(),
-                    guard.renderer.rasterizer.render_flush_active_flag(),
-                    guard.renderer.rasterizer.render_wake_signal(),
-                )
-            };
             let pending_buf_flushes = Arc::clone(&pending_buffer_flushes);
             let wake_release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 if pending_buf_flushes.load(Ordering::Acquire) == 0
@@ -560,6 +566,9 @@ impl VulkanRenderer {
             query_sync_owed,
             flush_pending,
             urgent_flush,
+            render_wake_flag,
+            render_flush_active,
+            render_wake: render_wake_signal,
             image_page_filter,
             query_page_filter,
             pending_reports,
@@ -788,6 +797,7 @@ struct CacheView {
     urgent_flush: Arc<AtomicBool>,
     render_wake_flag: Arc<AtomicBool>,
     render_flush_active: Arc<AtomicBool>,
+    pending_fences: Arc<AtomicUsize>,
     pending_buffer_flushes: Arc<AtomicUsize>,
     query_sync_owed: Arc<AtomicBool>,
     render_wake: Option<Arc<WakeSignal>>,
@@ -836,6 +846,10 @@ impl View for CacheView {
         wake.notify_if_sleeping();
         self.pending_buffer_flushes.load(Ordering::Acquire) == 0
             && !self.query_sync_owed.load(Ordering::Acquire)
+    }
+
+    fn has_unlanded_fences(&self) -> Option<bool> {
+        Some(self.pending_fences.load(Ordering::Acquire) != 0)
     }
 
     fn acquire_list_slot(&self) -> Option<u32> {
@@ -916,6 +930,7 @@ impl Renderer for VulkanRenderer {
             urgent_flush: rasterizer.urgent_flush_flag(),
             render_wake_flag: rasterizer.render_wake_flag(),
             render_flush_active: rasterizer.render_flush_active_flag(),
+            pending_fences: Arc::clone(&self.pending_fences),
             pending_buffer_flushes: Arc::clone(&self.pending_buffer_flushes),
             query_sync_owed: Arc::clone(&self.query_sync_owed),
             render_wake: rasterizer.render_wake_signal(),
@@ -1186,7 +1201,7 @@ impl Renderer for VulkanRenderer {
                 return;
             }
             if self.pending_buffer_flushes.load(Ordering::Acquire) == 0
-                && lock(&self.inner).renderer.rasterizer.render_follower_active()
+                && self.render_flush_active.load(Ordering::Acquire)
             {
                 // SoftReleasesOnBack (Lichii `vk_rasterizer.cpp:5676`): GPUFencingThread posts
                 // ReleaseSignaledFences onto GPURender asynchronously, so GPUBack need not drain.
@@ -1363,7 +1378,15 @@ impl Renderer for VulkanRenderer {
         }
         nx2_mark_command_list_page(addr);
         if let Some(master) = self.master_semaphore.upgrade() {
-            let request_flush = || self.urgent_flush.store(true, Ordering::Release);
+            let request_flush = || {
+                self.urgent_flush.store(true, Ordering::SeqCst);
+                if self.render_flush_active.load(Ordering::Acquire)
+                    && let Some(wake) = &self.render_wake
+                {
+                    self.render_wake_flag.store(true, Ordering::SeqCst);
+                    wake.notify_if_sleeping();
+                }
+            };
             if let Some(read) = try_read_list_copy_direct(
                 &self.list_pages,
                 &master,

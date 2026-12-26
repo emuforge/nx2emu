@@ -178,6 +178,7 @@ struct FenceDecisions {
 
 struct FenceWatcherState {
     pending_ticks: VecDeque<u64>,
+    generation: u64,
     stop: bool,
 }
 
@@ -189,7 +190,11 @@ struct FenceWatcher {
 impl FenceWatcher {
     fn new() -> Self {
         Self {
-            state: Mutex::new(FenceWatcherState { pending_ticks: VecDeque::new(), stop: false }),
+            state: Mutex::new(FenceWatcherState {
+                pending_ticks: VecDeque::new(),
+                generation: 0,
+                stop: false,
+            }),
             cv: Condvar::new(),
         }
     }
@@ -210,6 +215,8 @@ impl FenceWatcher {
                 break;
             }
         }
+        guard.generation = guard.generation.wrapping_add(1);
+        self.cv.notify_all();
     }
 }
 
@@ -278,7 +285,7 @@ impl FenceManager {
             .name("GPUFencingThread".to_owned())
             .spawn(move || {
                 loop {
-                    let tick = {
+                    let (tick, generation) = {
                         let mut guard =
                             watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
                         while !guard.stop && guard.pending_ticks.is_empty() {
@@ -287,31 +294,72 @@ impl FenceManager {
                         if guard.stop {
                             return;
                         }
-                        guard.pending_ticks[0]
+                        (guard.pending_ticks[0], guard.generation)
                     };
                     if tick != 0 {
-                        // If a fence tick was held back by a deferred flush and the GPU thread
-                        // went idle, give it a brief coalescing window and then wake `wake_release`
-                        // to flush deferred work so the fence submits instead of stalling.
+                        // Mirror Lichii `Scheduler::WaitSubmitted` (`vk_scheduler.cpp:303-328`):
+                        // when a fence tick was held back by `defer_flush()`, wake `GPURender` /
+                        // `GPUBack` immediately to submit it instead of sleeping 2 ms blind, then
+                        // yield/sleep in 50 us slices until the tick is submitted or popped.
                         if tick >= master.current_tick() {
-                            let guard =
-                                watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
-                            let (guard, _) = watcher
-                                .cv
-                                .wait_timeout(guard, Duration::from_millis(2))
-                                .unwrap_or_else(PoisonError::into_inner);
-                            if guard.stop {
-                                return;
+                            wake_release();
+                            let mut spins = 0u32;
+                            let mut already_popped = false;
+                            while tick >= master.current_tick() {
+                                {
+                                    let guard = watcher
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    if guard.stop {
+                                        return;
+                                    }
+                                    if guard.generation != generation {
+                                        already_popped = true;
+                                        break;
+                                    }
+                                    if spins >= 64 {
+                                        let (guard, _) = watcher
+                                            .cv
+                                            .wait_timeout(guard, Duration::from_micros(50))
+                                            .unwrap_or_else(PoisonError::into_inner);
+                                        if guard.stop {
+                                            return;
+                                        }
+                                        if guard.generation != generation {
+                                            already_popped = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if spins < 64 {
+                                    std::thread::yield_now();
+                                } else if spins % 8 == 0 {
+                                    wake_release();
+                                }
+                                spins = spins.saturating_add(1);
                             }
-                            drop(guard);
-                            if tick >= master.current_tick() {
-                                wake_release();
+                            if already_popped {
                                 continue;
                             }
                         }
                         master.wait(tick);
                     }
                     wake_release();
+                    // Park briefly until `GPURender` / `GPUBack` pops the signaled fence(s)
+                    // instead of busy-spinning on `pending_ticks[0]` while `GPURender` finishes
+                    // its current packet.
+                    let mut guard = watcher.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !guard.stop && guard.generation == generation {
+                        let (g, _) = watcher
+                            .cv
+                            .wait_timeout(guard, Duration::from_micros(250))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        guard = g;
+                    }
+                    if guard.stop {
+                        return;
+                    }
                 }
             })
             .expect("spawn GPUFencingThread");

@@ -1666,6 +1666,7 @@ enum RenderPacketKind {
     FragmentBarrier,
     WaitForIdle,
     FlushCommands,
+    FlushDeferred,
     FlushDeferredIfDue,
     SignalFence,
     SignalReference,
@@ -2886,6 +2887,10 @@ impl RasterizerVulkan {
             // `gpu_split.cpp:1914`), avoiding "both sleep, and the card has work somebody waits for".
             self.flush_deferred_on_render();
             kick = true;
+        } else if self.scheduler.has_flush_pending() {
+            // Ensure deferred list copies / fences never wait past their 500 us window while
+            // GPURender is continuously busy playing draws.
+            self.flush_deferred_if_due_on_render();
         }
         if kick
             && !self.fence_manager.uncommitted_operations.is_empty()
@@ -2954,6 +2959,17 @@ impl RasterizerVulkan {
                 self.run_posted_fence_on_render(|this| this.wait_for_idle());
             }
             RenderPacketKind::FlushCommands => self.play_unlent_flush_commands(slot.channel_id),
+            RenderPacketKind::FlushDeferred => {
+                self.flush_deferred_on_render();
+                if !self.fence_manager.uncommitted_operations.is_empty()
+                    && !self.fence_manager.has_pending_buffer_flushes()
+                    && !self.query_cache.has_pending_fence_work(&mut self.query_cache_runtime)
+                {
+                    self.run_posted_fence_on_render(|this| {
+                        crate::fence_manager::FenceManager::kick_pending_fences(this);
+                    });
+                }
+            }
             RenderPacketKind::FlushDeferredIfDue => self.flush_deferred_if_due_on_render(),
             RenderPacketKind::SignalFence => {
                 if let Some(op) = slot.fence_op.take() {
@@ -3077,21 +3093,37 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `flush_deferred` to `"GPURender"` without draining when the follower is active.
+    /// Posts `flush_deferred` (`PostedOp::IdleHook`, Lichii `vk_rasterizer.cpp:749`) to
+    /// `"GPURender"` without draining when the follower is active.
+    ///
+    /// When packets are still queued in the follower ring, posts `RenderPacketKind::FlushDeferred`
+    /// in strict FIFO order so it runs after any just-enqueued dispatches, list copies, or fences
+    /// (instead of being consumed prematurely by `service_render_wake` on an earlier draw).
     pub fn try_post_flush_deferred(&mut self) -> bool {
         let Some(host) = &self.render_follower else {
             return false;
         };
         let pending = host.sender.pending();
-        if !self.scheduler.has_flush_pending() && !pending {
+        let flush_pending = self.scheduler.has_flush_pending();
+        if !flush_pending && !pending {
             return true;
         }
         if !self.render_flush_active.load(Ordering::Acquire) {
             return false;
         }
-        self.urgent_flush_requested.store(true, Ordering::SeqCst);
-        self.render_wake_flag.store(true, Ordering::SeqCst);
-        host.wake.notify_if_sleeping();
+        if flush_pending {
+            self.urgent_flush_requested.store(true, Ordering::SeqCst);
+            self.render_wake_flag.store(true, Ordering::SeqCst);
+            host.wake.notify_if_sleeping();
+        }
+        if pending {
+            self.unlend_sequence += 1;
+            let seq = self.unlend_sequence;
+            let host = self.render_follower.as_mut().expect("render_follower checked");
+            host.sender.emplace(seq, |slot| {
+                slot.kind = RenderPacketKind::FlushDeferred;
+            });
+        }
         true
     }
 

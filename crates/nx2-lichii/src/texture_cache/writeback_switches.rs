@@ -3,9 +3,10 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //!
-//! Collector/join write-backs and stale-page uploads are enabled game-agnostically by default so
-//! GPU-written images evicted or overlapped before resampling retain their contents instead of
-//! showing recycled host memory. `EDEN_NX2_WRITEBACK=0` disables them.
+//! Collector/join write-backs and stale-page uploads default to `false` to match Lichii's
+//! default behavior (downloading and CPU-swizzling every evicted or overlapped `BadOverlap`
+//! render target costs >50% of `GPURender` CPU time on titles with rotating render targets).
+//! `EDEN_NX2_WRITEBACK=1` enables them explicitly.
 
 use std::sync::OnceLock;
 
@@ -14,7 +15,8 @@ use std::sync::OnceLock;
 pub fn writeback_default() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var("EDEN_NX2_WRITEBACK").is_ok_and(|value| value.starts_with('0'))
+        std::env::var("EDEN_NX2_WRITEBACK")
+            .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
     })
 }
 

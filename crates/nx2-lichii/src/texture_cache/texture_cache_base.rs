@@ -7,7 +7,7 @@
 //! The runtime and the engine of the bound channel, which C++ keeps references to, are the first arguments of the functions
 //! that reach them. The guest's address space is an `Arc`, so the cache keeps the one that is bound.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -942,9 +942,9 @@ pub struct TextureCache {
     pub(super) gpu_memory: Option<Arc<MemoryManager>>,
     pub(super) channel_storage: Vec<TextureCacheChannelInfo>,
     pub(super) free_channel_ids: VecDeque<usize>,
-    pub(super) channel_map: HashMap<i32, usize>,
+    pub(super) channel_map: FastHashMap<i32, usize>,
     pub(super) active_channel_ids: Vec<usize>,
-    pub(super) address_spaces: HashMap<usize, AddressSpaceRef>,
+    pub(super) address_spaces: FastHashMap<usize, AddressSpaceRef>,
 
     /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).
     pub page_filter: Arc<PageFilter>,
@@ -1019,7 +1019,7 @@ pub struct TextureCache {
     /// Per image view, the (channel, descriptor) entries of the channels' image_views maps that
     /// point to it. Deleting an image erased them by scanning every map (title 1: ~5,000 entries,
     /// 50-130 us for each deleted image, dozens a frame while the collector runs).
-    pub(super) image_view_descriptors: HashMap<ImageViewId, Vec<(usize, TICEntry)>>,
+    pub(super) image_view_descriptors: FastHashMap<ImageViewId, Vec<(usize, TICEntry)>>,
     /// Flat per-ImageViewId index of the TIC table slots holding it, so DeleteImage and
     /// InvalidateScale evict only those slots instead of invalidating every channel's full table.
     pub(super) image_view_tic_slots: Vec<ImageViewTicSlots>,
@@ -1046,9 +1046,9 @@ pub struct TextureCache {
     pub(super) rt_view_cache: [RenderTargetViewCacheEntry; RENDER_TARGET_VIEW_CACHE_SIZE],
 
     pub(super) framebuffers: FastHashMap<RenderTargets, FramebufferId>,
-    pub(super) view_framebuffers: HashMap<ImageViewId, Vec<RenderTargets>>,
+    pub(super) view_framebuffers: FastHashMap<ImageViewId, Vec<RenderTargets>>,
     pub(super) page_table: PageMap<u64, Vec<ImageMapId>>,
-    pub(super) sparse_views: HashMap<ImageId, Vec<ImageViewId>>,
+    pub(super) sparse_views: FastHashMap<ImageId, Vec<ImageViewId>>,
 
     pub(super) virtual_invalid_space: DAddr,
 
@@ -1059,10 +1059,10 @@ pub struct TextureCache {
     pub(super) join_writeback_images: u64,
     /// Per 4 KiB device page: the newest modification tick of a dropped GPU-written overlapping
     /// image over it (written back or lost), so older ones are not written back over it.
-    pub(super) overlap_writeback_ticks: HashMap<DAddr, u64>,
+    pub(super) overlap_writeback_ticks: FastHashMap<DAddr, u64>,
     /// Whether OverlapHasNewerData's last call found a lost image's range among the cover.
     pub(super) last_cover_lost: bool,
-    pub(super) overlap_writeback_ranges: HashMap<DAddr, Vec<WritebackRange>>,
+    pub(super) overlap_writeback_ranges: FastHashMap<DAddr, Vec<WritebackRange>>,
     pub(super) overlap_partial_keeps: u64,
     pub(super) overlap_download_skips: u64,
     pub(super) overlap_download_batches: u64,
@@ -1139,7 +1139,7 @@ pub struct TextureCache {
     pub(super) free_guard: FreeGuardStats,
 
     /// Bytes of images per device memory block, for the collector (refreshed every 60 frames).
-    pub(super) block_image_bytes: HashMap<u64, u64>,
+    pub(super) block_image_bytes: FastHashMap<u64, u64>,
     pub(super) block_image_bytes_frame: u64,
     pub(super) gc_candidates: Vec<ImageId>,
     pub(super) gc_ordered: Vec<(f64, ImageId)>,
@@ -1175,7 +1175,7 @@ pub struct TextureCache {
     pub(super) join_ignore_textures: HashSet<ImageId>,
     pub(super) join_bad_overlap_ids: Vec<ImageId>,
     pub(super) join_copies_to_do: Vec<JoinCopy>,
-    pub(super) join_alias_indices: HashMap<ImageId, usize>,
+    pub(super) join_alias_indices: FastHashMap<ImageId, usize>,
 }
 
 /// `ChannelSetupCaches`
