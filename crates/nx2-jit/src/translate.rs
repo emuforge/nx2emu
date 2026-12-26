@@ -370,7 +370,7 @@ const TABLES: Reg = 15;
 /// The instructions that may still be done.
 const RBP: Reg = 5;
 /// The host's stack. Each call of the guest that has not returned can have 16 bytes there, see [`Block::call`].
-const RSP: Reg = 4;
+pub(super) const RSP: Reg = 4;
 /// Those that hold guest registers. No code around a block keeps anything in them.
 pub const POOL: [Reg; 8] = [8, 9, 10, 11, 3, 12, 13, 14];
 /// Those of vectors. XMM0 to XMM3 are for one instruction only.

@@ -4,7 +4,7 @@
 
 use nx2_cpu::Op;
 
-use super::{Block, RAX, RCX, RDX, Reg, bit, bits};
+use super::{Address, Block, RAX, RCX, RDX, RSP, Reg, bit, bits};
 
 /// The host's shifts of lanes by a number.
 const RIGHT: u8 = 2;
@@ -12,7 +12,6 @@ const LEFT: u8 = 6;
 
 /// Which of these instructions are translated.
 pub fn can(op: Op, word: u32) -> bool {
-    let scale = bits(word, 22, 2);
     match op {
         Op::AddSub
         | Op::Cmgt
@@ -46,6 +45,10 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::ShlSli
         | Op::Shll2
         | Op::Shrn
+        | Op::QshlImm
+        | Op::Qshlu
+        | Op::Qshrn
+        | Op::Qshrun
         | Op::AddSubLong
         | Op::AddSubWide
         | Op::Mull
@@ -69,6 +72,7 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::MinAcross
         | Op::Logic
         | Op::Mul
+        | Op::Pmul
         | Op::MlaMls
         | Op::AddPair
         | Op::AddAcross
@@ -82,6 +86,7 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Pmull
         | Op::Qadd
         | Op::Qsub
+        | Op::QaddOther
         | Op::QabsQneg
         | Op::Qxtn
         | Op::Qxtun
@@ -92,9 +97,11 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Qdmull
         | Op::QdmullElement
         | Op::Qdmlal
-        | Op::QdmlalElement => true,
-        // The host shifts these by a number for each lane, but signed ones of 64 bits.
-        Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
+        | Op::QdmlalElement
+        | Op::Shl
+        | Op::Rshl
+        | Op::Qshl
+        | Op::Qrshl => true,
         // LD1 and ST1, and those of two and four registers. Arm has no lanes of 64 bits in half a register.
         Op::Structures => match bits(word, 12, 4) {
             0b0000 | 0b1000 => bits(word, 10, 2) != 3 || bit(word, 30),
@@ -487,8 +494,8 @@ impl Block {
                 | Op::Abd
                 | Op::Aba
                 | Op::Mul
+                | Op::Pmul
                 | Op::MlaMls
-                | Op::Shl
                 | Op::Logic
                 | Op::AddPair
                 | Op::MaxPair
@@ -510,6 +517,28 @@ impl Block {
                 self.get_active(0, n, active);
                 self.get_active(1, m, active);
                 self.sat_add_sub_lanes(scale, u, op == Op::Qsub);
+                self.zero_above(active, 0);
+                self.set_v(d, 0);
+                return;
+            }
+            Op::QaddOther => {
+                // SUQADD (u=false): signed d + unsigned n -> signed d, via uqadd(d ^ S, n) ^ S.
+                // USQADD (u=true): unsigned d + signed n -> unsigned d, via sqadd(d ^ S, n) ^ S.
+                self.clobber();
+                let active = if scalar { 1 << scale } else { size };
+                self.get_active(0, d, active);
+                self.get_active(1, n, active);
+                let sign = [
+                    0x8080_8080_8080_8080_u64,
+                    0x8000_8000_8000_8000,
+                    0x8000_0000_8000_0000,
+                    1_u64 << 63,
+                ][scale as usize];
+                self.constant(2, (sign, sign));
+                self.packed(0xef, 0, 2); // d ^ S
+                self.sat_add_sub_lanes(scale, !u, false);
+                self.constant(2, (sign, sign));
+                self.packed(0xef, 0, 2); // res ^ S
                 self.zero_above(active, 0);
                 self.set_v(d, 0);
                 return;
@@ -884,7 +913,35 @@ impl Block {
                     self.copy(0, 1);
                 }
             }
-            Op::Shl => self.shift_by_lanes(scale, u),
+            Op::Pmul => {
+                // 8-bit carryless multiply mod x^8 across all 16 byte lanes via Horner's method.
+                self.zeros(2);
+                for step in 0..8 {
+                    if step != 0 {
+                        self.packed(0xfc, 2, 2); // PADDB xmm2, xmm2 (<< 1 per byte)
+                    }
+                    self.zeros(3);
+                    self.packed(0x64, 3, 1); // PCMPGTB xmm3, xmm1 (0xff iff bit 7 of b set)
+                    self.packed(0xdb, 3, 0); // PAND xmm3, xmm0
+                    self.packed(0xef, 2, 3); // PXOR xmm2, xmm3
+                    if step < 7 {
+                        self.packed(0xfc, 1, 1); // PADDB xmm1, xmm1
+                    }
+                }
+                self.copy(0, 2);
+            }
+            Op::Shl | Op::Rshl | Op::Qshl | Op::Qrshl => {
+                let round = matches!(op, Op::Rshl | Op::Qrshl);
+                let sat = matches!(op, Op::Qshl | Op::Qrshl);
+                if sat {
+                    self.clobber();
+                }
+                let active = if scalar { 1 << scale } else { size };
+                self.shift_by_lanes(scale, u, round, sat, active, n, m);
+                self.zero_above(active, 0);
+                self.set_v(d, 0);
+                return;
+            }
             Op::Logic => self.select(word, size),
             Op::ShrImm
             | Op::SraImm
@@ -892,7 +949,11 @@ impl Block {
             | Op::RsraImm
             | Op::Sri
             | Op::ShlSli
-            | Op::Shrn => {
+            | Op::QshlImm
+            | Op::Qshlu
+            | Op::Shrn
+            | Op::Qshrn
+            | Op::Qshrun => {
                 return self.shift_by_number(op, word, size);
             }
             Op::Cnt => {
@@ -926,62 +987,9 @@ impl Block {
                 self.clobber();
                 let in_bytes = if scalar { 2 << scale } else { 16 };
                 self.get_active(0, n, in_bytes);
-                let unsigned = bit(word, 29);
-                if scale == 2 {
-                    if op == Op::Qxtun {
-                        // Signed i64 -> unsigned u32 [0, 0xffff_ffff].
-                        self.copy(2, 0);
-                        self.zeros(1);
-                        self.greater(3, 1, 0); // xmm1 = (0 > x) i.e. x < 0
-                        self.packed(0xdf, 1, 0); // ~neg & x
-                        self.copy(0, 1);
-                        self.constant(1, (0xffff_ffff, 0xffff_ffff));
-                        self.copy(3, 0);
-                        self.greater(3, 3, 1); // xmm3 = (x > u32::MAX)
-                        self.packed(0xdb, 1, 3);
-                        self.packed(0xdf, 3, 0);
-                        self.copy(0, 3);
-                        self.packed(0xeb, 0, 1);
-                        self.saturated(2, 0);
-                        self.shuffle_words(0, 0, 0x08);
-                        self.only(8, 0);
-                    } else if unsigned {
-                        // Unsigned u64 -> unsigned u32 [0, 0xffff_ffff].
-                        self.copy(1, 0);
-                        self.shift_lanes(3, RIGHT, 1, 32); // [hi0, 0, hi1, 0]
-                        self.zeros(3);
-                        self.equal(2, 1, 3); // [hi0==0?-1:0, -1, hi1==0?-1:0, -1]
-                        self.invert(1); // [hi0!=0?-1:0, 0, hi1!=0?-1:0, 0]
-                        self.packed(0xeb, 0, 1);
-                        self.zeros(3);
-                        self.saturated(1, 3);
-                        self.shuffle_words(0, 0, 0x08);
-                        self.only(8, 0);
-                    } else {
-                        // Signed i64 -> signed i32 [-2^31, 2^31 - 1].
-                        self.saturate_i64_to_i32();
-                    }
-                } else {
-                    self.copy(2, 0);
-                    if op == Op::Qxtn && unsigned {
-                        // The host takes these for signed numbers. PMINUW or PMINUD.
-                        let most = [0x00ff_00ff_00ff_00ff, 0xffff_0000_ffff][scale as usize];
-                        self.constant(1, (most, most));
-                        self.packed_more([0x3a, 0x3b][scale as usize], 0, 1);
-                    }
-                    // PACKSSWB, PACKUSWB, PACKSSDW and PACKUSDW
-                    match (scale, unsigned) {
-                        (0, false) => self.packed(0x63, 0, 0),
-                        (0, true) => self.packed(0x67, 0, 0),
-                        (_, false) => self.packed(0x6b, 0, 0),
-                        (_, true) => self.packed_more(0x2b, 0, 0),
-                    }
-                    // QC, when they are not the same any more.
-                    self.copy(1, 0);
-                    self.widen(scale, unsigned, 1);
-                    self.saturated(1, 2);
-                    self.only(8, 0);
-                }
+                let unsigned_out = op == Op::Qxtun || bit(word, 29);
+                let unsigned_in = op == Op::Qxtn && bit(word, 29);
+                self.narrow_saturate(scale, unsigned_out, unsigned_in);
                 if scalar {
                     self.zero_above(1 << scale, 0);
                     return self.set_v(d, 0);
@@ -1372,29 +1380,324 @@ impl Block {
         }
     }
 
-    /// SSHL and USHL: XMM0 by the lowest byte of each lane of XMM1, to the right when that is negative.
-    fn shift_by_lanes(&mut self, scale: u32, unsigned: bool) {
-        let wide = scale == 3;
-        if wide {
-            self.shift_lanes(3, LEFT, 1, 56);
-            self.shift_signed(3, 1, 56);
+    /// Saturates lanes of size `2 << scale` in `xmm0` down to `1 << scale` in the low 8 bytes of
+    /// `xmm0`, updating `FPSR.QC`. Clobbers `xmm1..3`, `RAX`, `RCX`, and host flags.
+    fn narrow_saturate(&mut self, scale: u32, unsigned_out: bool, unsigned_in: bool) {
+        if scale == 2 {
+            if unsigned_out && !unsigned_in {
+                // Signed i64 -> unsigned u32 [0, 0xffff_ffff].
+                self.copy(2, 0);
+                self.zeros(1);
+                self.greater(3, 1, 0); // xmm1 = (0 > x) i.e. x < 0
+                self.packed(0xdf, 1, 0); // ~neg & x
+                self.copy(0, 1);
+                self.constant(1, (0xffff_ffff, 0xffff_ffff));
+                self.copy(3, 0);
+                self.greater(3, 3, 1); // xmm3 = (x > u32::MAX)
+                self.packed(0xdb, 1, 3);
+                self.packed(0xdf, 3, 0);
+                self.copy(0, 3);
+                self.packed(0xeb, 0, 1);
+                self.saturated(2, 0);
+                self.shuffle_words(0, 0, 0x08);
+                self.only(8, 0);
+            } else if unsigned_out {
+                // Unsigned u64 -> unsigned u32 [0, 0xffff_ffff].
+                self.copy(1, 0);
+                self.shift_lanes(3, RIGHT, 1, 32); // [hi0, 0, hi1, 0]
+                self.zeros(3);
+                self.equal(2, 1, 3); // [hi0==0?-1:0, -1, hi1==0?-1:0, -1]
+                self.invert(1); // [hi0!=0?-1:0, 0, hi1!=0?-1:0, 0]
+                self.packed(0xeb, 0, 1);
+                self.zeros(3);
+                self.saturated(1, 3);
+                self.shuffle_words(0, 0, 0x08);
+                self.only(8, 0);
+            } else {
+                // Signed i64 -> signed i32 [-2^31, 2^31 - 1].
+                self.saturate_i64_to_i32();
+            }
         } else {
-            self.shift_lanes(2, LEFT, 1, 24);
-            self.shift_signed(2, 1, 24);
+            self.copy(2, 0);
+            if unsigned_in {
+                // The host takes these for signed numbers. PMINUW or PMINUD.
+                let most = [0x00ff_00ff_00ff_00ff, 0xffff_0000_ffff][scale as usize];
+                self.constant(1, (most, most));
+                self.packed_more([0x3a, 0x3b][scale as usize], 0, 1);
+            }
+            // PACKSSWB, PACKUSWB, PACKSSDW and PACKUSDW
+            match (scale, unsigned_out) {
+                (0, false) => self.packed(0x63, 0, 0),
+                (0, true) => self.packed(0x67, 0, 0),
+                (_, false) => self.packed(0x6b, 0, 0),
+                (_, true) => self.packed_more(0x2b, 0, 0),
+            }
+            // QC, when they are not the same any more.
+            self.copy(1, 0);
+            self.widen(scale, unsigned_out, 1);
+            self.saturated(1, 2);
+            self.only(8, 0);
         }
-        self.zeros(2);
-        self.subtract_lanes(scale, 2, 1);
-        // The host gives zero, or the sign, for a number that is too large, as a negative one is here.
-        self.vex(wide, 1, 2, 3, 1, 0);
-        self.code.extend([0x47, 0xc0 | 3 << 3 | 1]); // VPSLLV XMM3, XMM0, XMM1
-        self.vex(wide, 1, 2, 0, 2, 0);
-        self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 2]); // VPSRLV or VPSRAV XMM0, XMM0, XMM2
-        if !unsigned {
-            // Only where the number was negative.
-            self.shift_lanes(2, 4, 1, 31);
-            self.packed(0xdb, 0, 1);
+    }
+
+    /// Loads one chunk of `(a, count)` for variable shift into `(xmm0, xmm1)`.
+    /// For `scale < 3`, produces 4 x 32-bit lanes; for `scale == 3`, produces 2 x 64-bit lanes.
+    fn load_shift_chunk(
+        &mut self,
+        scale: u32,
+        unsigned: bool,
+        active: u32,
+        chunk: u32,
+        n: u32,
+        m: u32,
+    ) {
+        if scale >= 2 {
+            self.get_active(0, n, active);
+            self.get_active(1, m, active);
+            if scale == 3 {
+                self.shift_lanes(3, LEFT, 1, 56);
+                self.shift_signed(3, 1, 56);
+            } else {
+                self.shift_lanes(2, LEFT, 1, 24);
+                self.shift_signed(2, 1, 24);
+            }
+        } else {
+            let chunk_bytes = 4 << scale;
+            if active < chunk_bytes {
+                self.get_active(0, n, active);
+                self.get_active(1, m, active);
+            } else {
+                self.get(0, n, chunk * chunk_bytes, chunk_bytes);
+                self.get(1, m, chunk * chunk_bytes, chunk_bytes);
+            }
+            let widen_a = match (scale, unsigned) {
+                (0, false) => 0x21, // PMOVSXBD
+                (0, true) => 0x31,  // PMOVZXBD
+                (_, false) => 0x23, // PMOVSXWD
+                (_, true) => 0x33,  // PMOVZXWD
+            };
+            self.packed_more(widen_a, 0, 0);
+            if scale == 0 {
+                self.packed_more(0x21, 1, 1); // PMOVSXBD
+            } else {
+                self.packed_more(0x33, 1, 1); // PMOVZXWD
+                self.shift_lanes(2, LEFT, 1, 24);
+                self.shift_signed(2, 1, 24);
+            }
         }
-        self.packed(0xeb, 0, 3);
+    }
+
+    /// SSHL, USHL, SRSHL, URSHL, SQSHL, UQSHL, SQRSHL, UQRSHL across all scales and vector/scalar.
+    #[allow(clippy::too_many_arguments)]
+    fn shift_by_lanes(
+        &mut self,
+        scale: u32,
+        unsigned: bool,
+        round: bool,
+        sat: bool,
+        active: u32,
+        n: u32,
+        m: u32,
+    ) {
+        let wide = scale == 3;
+        let work_scale = if wide { 3 } else { 2 };
+        let chunk_bytes = if scale < 2 { 4 << scale } else { 16 };
+        let chunks = if scale < 2 { active.div_ceil(chunk_bytes) } else { 1 };
+        if chunks > 1 {
+            self.code.extend([0x48, 0x8d, 0x64, 0x24, 0xf0]); // LEA RSP, [RSP - 16] (preserves flags)
+        }
+        for chunk in 0..chunks {
+            self.load_shift_chunk(scale, unsigned, active, chunk, n, m);
+            if !round && !sat {
+                // Fast path: Shl without rounding or saturation.
+                self.zeros(2);
+                self.subtract_lanes(work_scale, 2, 1); // xmm2 = -count
+                self.vex(wide, 1, 2, 3, 1, 0);
+                self.code.extend([0x47, 0xc0 | 3 << 3 | 1]); // VPSLLV xmm3, xmm0, xmm1
+                if wide && !unsigned {
+                    // 64-bit signed right shift via VPSRLVQ on XOR-inverted value.
+                    self.zeros(1);
+                    self.greater(3, 1, 0); // xmm1 = sign_a
+                    self.packed(0xef, 0, 1);
+                    self.vex(true, 1, 2, 0, 2, 0);
+                    self.code.extend([0x45, 0xc0 | 2]); // VPSRLVQ xmm0, xmm0, xmm2
+                    self.packed(0xef, 0, 1);
+                    self.zeros(1);
+                    self.greater(3, 2, 1); // xmm2 = (-count > 0) == (count < 0)
+                    self.packed(0xdb, 0, 2);
+                } else {
+                    self.vex(wide, 1, 2, 0, 2, 0);
+                    self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 2]);
+                    if !unsigned {
+                        self.shift_lanes(2, 4, 1, 31);
+                        self.packed(0xdb, 0, 1);
+                    }
+                }
+                self.packed(0xeb, 0, 3);
+            } else {
+                // Phase 1: Left shift (count >= 0), with saturation and FPSR.QC if `sat`.
+                if !sat {
+                    self.vex(wide, 1, 2, 0, 1, 0);
+                    self.code.extend([0x47, 0xc0 | 1]); // VPSLLV xmm0, xmm0, xmm1
+                } else {
+                    self.vex(wide, 1, 2, 2, 1, 0);
+                    self.code.extend([0x47, 0xc0 | 2 << 3 | 1]); // VPSLLV xmm2, xmm0, xmm1
+                    self.copy(3, 2);
+                    if scale < 2 {
+                        let drop = 32 - (8 << scale);
+                        self.shift_lanes(2, LEFT, 3, drop);
+                        if unsigned {
+                            self.shift_lanes(2, RIGHT, 3, drop);
+                        } else {
+                            self.shift_lanes(2, 4, 3, drop);
+                        }
+                    }
+                    if wide && !unsigned {
+                        // Signed 64-bit check = left >>_s count.
+                        // Compute check in xmm2, freeing xmm3 for sign_left.
+                        self.zeros(3);
+                        self.greater(3, 3, 2); // xmm3 = sign_left
+                        self.packed(0xef, 2, 3);
+                        self.vex(true, 1, 2, 2, 1, 2);
+                        self.code.extend([0x45, 0xc0 | 2 << 3 | 1]); // VPSRLVQ xmm2, xmm2, xmm1
+                        self.packed(0xef, 2, 3); // xmm2 = check
+                        self.equal(3, 2, 0); // xmm2 = (check == a)
+                        self.invert(2); // xmm2 = (check != a)
+                        self.zeros(3);
+                        self.greater(3, 1, 3); // xmm1 = (count > 0)
+                        self.packed(0xdb, 2, 1); // xmm2 = exact ovf
+                        // Reload count to recompute left into xmm3.
+                        self.get_active(1, m, active);
+                        self.shift_lanes(3, LEFT, 1, 56);
+                        self.zeros(3);
+                        self.greater(3, 3, 1);
+                        self.packed(0xef, 1, 3);
+                        self.shift_lanes(3, RIGHT, 1, 56);
+                        self.packed(0xef, 1, 3);
+                        self.vex(true, 1, 2, 3, 1, 0);
+                        self.code.extend([0x47, 0xc0 | 3 << 3 | 1]); // VPSLLVQ xmm3, xmm0, xmm1
+                        // sign_a -> sat_val in xmm0 (i64::MAX ^ sign_a).
+                        self.zeros(1);
+                        self.greater(3, 1, 0); // xmm1 = sign_a
+                        self.constant(0, (i64::MAX as u64, i64::MAX as u64));
+                        self.packed(0xef, 0, 1); // xmm0 = sat_val
+                        self.packed(0xdb, 0, 2); // xmm0 = sat_val & ovf
+                        self.copy(1, 2);
+                        self.packed(0xdf, 1, 3); // xmm1 = ~ovf & left
+                        self.packed(0xeb, 0, 1); // xmm0 = left_sat
+                        self.zeros(1);
+                        self.saturated(2, 1);
+                    } else {
+                        // check = trunc(left) >> count in xmm3.
+                        self.vex(wide, 1, 2, 3, 1, 3);
+                        self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 3 << 3 | 1]);
+                        self.equal(work_scale, 0, 3); // xmm0 = (a == check)
+                        self.invert(0); // xmm0 = (a != check)
+                        // Mask ovf by (count > 0).
+                        self.zeros(3);
+                        self.greater(work_scale, 1, 3); // xmm1 = (count > 0)
+                        self.packed(0xdb, 0, 1); // xmm0 = exact ovf
+                        self.copy(3, 0); // xmm3 = exact ovf
+                        if unsigned {
+                            self.copy(0, 2);
+                            self.packed(0xeb, 0, 3); // xmm0 = left | ovf
+                            self.zeros(1);
+                            self.saturated(3, 1);
+                        } else {
+                            // Reload a into xmm0 for sign_a.
+                            self.load_shift_chunk(scale, unsigned, active, chunk, n, m);
+                            self.shift_lanes(2, 4, 0, 31); // xmm0 = sign_a
+                            let max_s = [
+                                0x0000_007f_0000_007f_u64,
+                                0x0000_7fff_0000_7fff,
+                                0x7fff_ffff_7fff_ffff,
+                            ][scale as usize];
+                            self.constant(1, (max_s, max_s));
+                            self.packed(0xef, 0, 1); // xmm0 = MAX_s ^ sign_a
+                            self.packed(0xdb, 0, 3); // sat_val & ovf
+                            self.copy(1, 3);
+                            self.packed(0xdf, 1, 2); // ~ovf & left
+                            self.packed(0xeb, 0, 1); // xmm0 = left_sat
+                            self.zeros(1);
+                            self.saturated(3, 1);
+                        }
+                    }
+                }
+                // Save left_result (xmm0) in RCX (low 64) and RDX (high 64).
+                // RCX and RDX are preserved across Phase 2 (no `saturated` call there).
+                self.sse(0x66, true, 0x0f7e, 0, RCX);
+                self.sse_3a(true, 0x16, 0, RDX, 1);
+
+                // Phase 2: Right shift (count < 0), with optional rounding.
+                self.load_shift_chunk(scale, unsigned, active, chunk, n, m);
+                self.zeros(2);
+                self.subtract_lanes(work_scale, 2, 1); // xmm2 = right = -count
+                if round {
+                    let one = if wide { 1_u64 } else { 0x0000_0001_0000_0001 };
+                    self.constant(3, (one, one));
+                    self.copy(1, 2);
+                    self.subtract_lanes(work_scale, 1, 3); // xmm1 = right - 1
+                    if wide && !unsigned {
+                        self.zeros(3);
+                        self.greater(3, 3, 0); // xmm3 = sign_a
+                        self.packed(0xef, 0, 3); // a ^ sign_a
+                        self.vex(true, 1, 2, 1, 1, 0);
+                        self.code.extend([0x45, 0xc0 | 1 << 3 | 1]); // VPSRLVQ xmm1, xmm0, xmm1
+                        self.packed(0xef, 1, 3); // a >>_s (right - 1)
+                        self.vex(true, 1, 2, 0, 2, 0);
+                        self.code.extend([0x45, 0xc0 | 2]); // VPSRLVQ xmm0, xmm0, xmm2
+                        self.packed(0xef, 0, 3); // a >>_s right
+                        self.constant(3, (1, 1));
+                        self.packed(0xdb, 1, 3); // round_bit
+                        self.add_lanes(3, 0, 1);
+                    } else {
+                        self.vex(wide, 1, 2, 3, 1, 0);
+                        self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 3 << 3 | 1]);
+                        self.constant(1, (one, one));
+                        self.packed(0xdb, 3, 1); // xmm3 = round_bit
+                        self.vex(wide, 1, 2, 0, 2, 0);
+                        self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 2]);
+                        self.add_lanes(work_scale, 0, 3);
+                    }
+                } else if wide && !unsigned {
+                    self.zeros(3);
+                    self.greater(3, 3, 0); // xmm3 = sign_a
+                    self.packed(0xef, 0, 3);
+                    self.vex(true, 1, 2, 0, 2, 0);
+                    self.code.extend([0x45, 0xc0 | 2]);
+                    self.packed(0xef, 0, 3);
+                } else {
+                    self.vex(wide, 1, 2, 0, 2, 0);
+                    self.code.extend([if unsigned { 0x45 } else { 0x46 }, 0xc0 | 2]);
+                }
+                // Mask right_result by (right > 0), i.e., (count < 0).
+                self.zeros(1);
+                self.greater(work_scale, 2, 1);
+                self.packed(0xdb, 0, 2);
+                // Merge saved left_result from RCX/RDX.
+                self.sse(0x66, true, 0x0f6e, 1, RCX);
+                self.sse_3a(true, 0x22, 1, RDX, 1);
+                self.packed(0xeb, 0, 1);
+            }
+            if scale < 2 {
+                let pack = if scale == 0 {
+                    shuffle(|k| (k < 4).then_some(4 * k))
+                } else {
+                    Self::narrow_mask(1, false)
+                };
+                self.shuffled(0, pack);
+                if chunks > 1 {
+                    let addr =
+                        Address { base: RSP, index: None, offset: (chunk * chunk_bytes) as i32 };
+                    self.rm(0x66, scale == 1, 0x0f7e, 0, addr, false);
+                }
+            }
+        }
+        if chunks > 1 {
+            let addr = Address { base: RSP, index: None, offset: 0 };
+            self.load_vector(0, if active > 8 { 16 } else { 8 }, addr);
+            self.code.extend([0x48, 0x8d, 0x64, 0x24, 0x10]); // LEA RSP, [RSP + 16] (preserves flags)
+        }
     }
 
     /// AND and its relatives, and BSL, BIT and BIF.
@@ -1435,19 +1738,111 @@ impl Block {
         let scale = number.ilog2() - 3;
         let lane = 8 << scale;
         match op {
-            Op::Shrn => {
-                self.get(0, n, 0, 16);
+            Op::Shrn | Op::Qshrn | Op::Qshrun => {
+                let scalar = bit(word, 28);
+                let in_bytes = if scalar { 2 << scale } else { 16 };
                 let by = 2 * lane - number;
-                if bit(word, 11) {
-                    let half = 1_u64 << (by - 1);
-                    let width = 2 * lane;
-                    let half_word = (0..64 / width).fold(0, |all, k| all | half << (k * width));
-                    self.constant(1, (half_word, half_word));
+                let rounded = bit(word, 11);
+                if op == Op::Shrn {
+                    self.get(0, n, 0, 16);
+                    if rounded {
+                        let half = 1_u64 << (by - 1);
+                        let width = 2 * lane;
+                        let half_word = (0..64 / width).fold(0, |all, k| all | half << (k * width));
+                        self.constant(1, (half_word, half_word));
+                        self.add_lanes(scale + 1, 0, 1);
+                    }
+                    self.shift_lanes(scale + 1, RIGHT, 0, by);
+                    self.shuffled(0, Self::narrow_mask(scale, false));
+                    return self.set_half(d, bit(word, 30));
+                }
+                self.clobber();
+                self.get_active(0, n, in_bytes);
+                let unsigned_in = op == Op::Qshrn && bit(word, 29);
+                let unsigned_out = op == Op::Qshrun || bit(word, 29);
+                let wide_lane = 2 * lane;
+                if rounded {
+                    self.copy(1, 0);
+                    self.shift_lanes(scale + 1, LEFT, 1, wide_lane - by);
+                    self.shift_lanes(scale + 1, RIGHT, 1, wide_lane - 1);
+                }
+                if unsigned_in {
+                    self.shift_lanes(scale + 1, RIGHT, 0, by);
+                } else {
+                    self.shift_signed(scale + 1, 0, by);
+                }
+                if rounded {
                     self.add_lanes(scale + 1, 0, 1);
                 }
-                self.shift_lanes(scale + 1, RIGHT, 0, by);
-                self.shuffled(0, Self::narrow_mask(scale, false));
+                self.narrow_saturate(scale, unsigned_out, unsigned_in);
+                if scalar {
+                    self.zero_above(1 << scale, 0);
+                    return self.set_v(d, 0);
+                }
                 return self.set_half(d, bit(word, 30));
+            }
+            Op::QshlImm | Op::Qshlu => {
+                self.clobber();
+                let scalar = bit(word, 28);
+                let active = if scalar { 1 << scale } else { size };
+                let by = number - lane;
+                self.get_active(0, n, active);
+                if op == Op::Qshlu {
+                    self.zeros(1);
+                    self.greater(scale, 1, 0); // xmm1 = (0 >_s a)
+                    self.packed(0xdf, 1, 0); // xmm1 = clamped = max(a, 0)
+                    self.copy(0, 1);
+                    if by != 0 {
+                        self.shift_lanes(scale, LEFT, 0, by);
+                    }
+                    self.copy(2, 0);
+                    if by != 0 {
+                        self.shift_lanes(scale, RIGHT, 2, by);
+                    }
+                    self.equal(scale, 1, 2); // xmm1 = (clamped == check)
+                    self.invert(1); // xmm1 = ovf
+                    self.packed(0xeb, 0, 1); // res | ovf
+                    self.get_active(1, n, active);
+                    self.saturated(2, 1); // check != orig_a iff negative or overflowed
+                } else if by != 0 {
+                    if bit(word, 29) {
+                        self.copy(1, 0);
+                        self.shift_lanes(scale, LEFT, 0, by);
+                        self.copy(2, 0);
+                        self.shift_lanes(scale, RIGHT, 2, by);
+                        self.equal(scale, 2, 1);
+                        self.invert(2); // xmm2 = ovf
+                        self.packed(0xeb, 0, 2);
+                        self.zeros(1);
+                        self.saturated(2, 1);
+                    } else {
+                        self.shift_lanes(scale, LEFT, 0, by);
+                        self.copy(1, 0);
+                        self.shift_signed(scale, 1, by); // xmm1 = check
+                        self.get_active(2, n, active); // xmm2 = orig_a
+                        self.equal(scale, 1, 2);
+                        self.invert(1); // xmm1 = ovf
+                        self.zeros(3);
+                        self.greater(scale, 3, 2); // xmm3 = sign_a
+                        let max_s = [
+                            0x7f7f_7f7f_7f7f_7f7f_u64,
+                            0x7fff_7fff_7fff_7fff,
+                            0x7fff_ffff_7fff_ffff,
+                            i64::MAX as u64,
+                        ][scale as usize];
+                        self.constant(2, (max_s, max_s)); // low == high preserves xmm3
+                        self.packed(0xef, 2, 3); // xmm2 = MAX_s ^ sign_a
+                        self.packed(0xdb, 2, 1); // sat_val & ovf
+                        self.copy(3, 1);
+                        self.packed(0xdf, 3, 0); // ~ovf & res
+                        self.copy(0, 2);
+                        self.packed(0xeb, 0, 3);
+                        self.zeros(2);
+                        self.saturated(1, 2);
+                    }
+                }
+                self.zero_above(active, 0);
+                return self.set_v(d, 0);
             }
             Op::Sri => {
                 let by = 2 * lane - number;
