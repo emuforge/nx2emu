@@ -2518,7 +2518,11 @@ fn a_triangle() {
                 of_primitives: None,
                 state: State::default(),
             };
-            let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
+            let host = gpu
+                .as_ref()
+                .map_or(HostProfile { formatless_reads: true, ..HostProfile::default() }, |gpu| {
+                    gpu.host
+                });
             let translation =
                 translate(stage, set(stage), &mut drawn, &host).expect("a translation");
             validate(&translation.spirv);
@@ -2651,7 +2655,11 @@ fn whole_colours_and_a_sample_mask() {
                 of_primitives: None,
                 state: State::default(),
             };
-            let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
+            let host = gpu
+                .as_ref()
+                .map_or(HostProfile { formatless_reads: true, ..HostProfile::default() }, |gpu| {
+                    gpu.host
+                });
             let translation = translate(stage, set(stage), &mut drawn, &host);
             let translation = translation.expect("a translation");
             validate(&translation.spirv);
@@ -2972,7 +2980,11 @@ fn textures() {
             of_primitives: None,
             state: State::default(),
         };
-        let host = gpu.as_ref().map_or(HostProfile::default(), |gpu| gpu.host);
+        let host = gpu
+            .as_ref()
+            .map_or(HostProfile { formatless_reads: true, ..HostProfile::default() }, |gpu| {
+                gpu.host
+            });
         let translation = translate(stage, set(stage), &mut drawn, &host).expect("a translation");
         validate(&translation.spirv);
         translation
