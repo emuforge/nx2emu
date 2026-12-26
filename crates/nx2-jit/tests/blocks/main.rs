@@ -1127,3 +1127,207 @@ fn counter_and_id_mrs_and_stlr_preserve_state_and_match_interpreter() {
     #[cfg(target_arch = "x86_64")]
     assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
 }
+
+/// Vectorized integer ASIMD instructions (SDOT/UDOT, 8-bit MUL/MLA/ADDP/ADDV, ADDLV, ABDL/ABAL,
+/// ADDHN, RBIT, CLS/CLZ, PMUL/PMULL, saturating add/sub/abs/neg/narrow/DSP/shifts, and all-scale
+/// variable/rounding/saturating shifts) match the interpreter (including FPSR.QC and NZCV) with
+/// zero interpreter fallbacks.
+#[test]
+fn asimd_integer_sat_dsp_shift_and_poly_match_interpreter_without_fallbacks() {
+    let code = [
+        // 1. Arithmetic, dot products, reductions, bitwise, and polynomial multiplies.
+        0x4e82_9423_u32, // sdot v3.4s, v1.16b, v2.16b
+        0x6e82_9424,     // udot v4.4s, v1.16b, v2.16b
+        0x4f82_e025,     // sdot v5.4s, v1.16b, v2.4b[0]
+        0x6f82_e826,     // udot v6.4s, v1.16b, v2.4b[1]
+        0x4e22_9c27,     // mul v7.16b, v1.16b, v2.16b
+        0x4e22_9427,     // mla v7.16b, v1.16b, v2.16b
+        0x4e22_bc28,     // addp v8.16b, v1.16b, v2.16b
+        0x4e31_b829,     // addv b9, v1.16b
+        0x4e30_382a,     // saddlv h10, v1.16b
+        0x6e70_382b,     // uaddlv s11, v1.8h
+        0x6eb0_382c,     // uaddlv d12, v1.4s
+        0x0e22_702d,     // sabdl v13.8h, v1.8b, v2.8b
+        0x2ea2_502d,     // uabal v13.2d, v1.2s, v2.2s
+        0x0e62_402e,     // addhn v14.8b, v1.8h, v2.8h
+        0x2ea2_602f,     // rsubhn v15.4h, v1.4s, v2.4s
+        0x6e60_5830,     // rbit v16.16b, v1.16b
+        0x4e60_4831,     // cls v17.8h, v1.8h
+        0x6ea0_4832,     // clz v18.4s, v1.4s
+        0x6e22_9c33,     // pmul v19.16b, v1.16b, v2.16b
+        0x0e22_e034,     // pmull v20.8h, v1.8b, v2.8b
+        0x0ee2_e035,     // pmull v21.1q, v1.1d, v2.1d
+        // 2. Saturating integer & DSP ops (vector and scalar).
+        0x4ee2_0c36, // sqadd v22.2d, v1.2d, v2.2d
+        0x6ea2_2c37, // uqsub v23.4s, v1.4s, v2.4s
+        0x5ee2_0c38, // sqadd d24, d1, d2
+        0x4e60_3839, // suqadd v25.8h, v1.8h
+        0x6ea0_383a, // usqadd v26.4s, v1.4s
+        0x4e20_783b, // sqabs v27.16b, v1.16b
+        0x6ee0_783c, // sqneg v28.2d, v1.2d
+        0x0ea1_483d, // sqxtn v29.2s, v1.2d
+        0x2ea1_483e, // uqxtn v30.2s, v1.2d
+        0x2ea1_283f, // sqxtun v31.2s, v1.2d
+        0x4e62_b423, // sqdmulh v3.8h, v1.8h, v2.8h
+        0x6ea2_b424, // sqrdmulh v4.4s, v1.4s, v2.4s
+        0x6e62_8425, // sqrdmlah v5.8h, v1.8h, v2.8h
+        0x6ea2_8c26, // sqrdmlsh v6.4s, v1.4s, v2.4s
+        0x0e62_d027, // sqdmull v7.4s, v1.4h, v2.4h
+        0x0ea2_9028, // sqdmlal v8.2d, v1.2s, v2.2s
+        0x5ea2_b029, // sqdmlsl d9, s1, s2
+        // 3. Saturating immediate & variable/rounding/saturating lane shifts (preserving NZCV on non-sat).
+        0x4f13_742a, // sqshl v10.8h, v1.8h, #3
+        0x6f25_642b, // sqshlu v11.4s, v1.4s, #5
+        0x0f1c_9c2c, // sqrshrn v12.8b, v1.8h, #4
+        0x2f28_8c2d, // sqrshrun v13.4h, v1.4s, #8
+        0xeb02_0020, // subs x0, x1, x2 (live flags before Shl/Rshl)
+        0x4e22_442e, // sshl v14.16b, v1.16b, v2.16b
+        0x4ee2_442f, // sshl v15.2d, v1.2d, v2.2d
+        0x6e62_5430, // urshl v16.8h, v1.8h, v2.8h
+        0x4ee2_5431, // srshl v17.2d, v1.2d, v2.2d
+        0x9a82_b023, // csel x3, x1, x2, lt (consumes flags preserved across Shl/Rshl)
+        0x4e22_4c32, // sqshl v18.16b, v1.16b, v2.16b
+        0x6ea2_5c33, // uqrshl v19.4s, v1.4s, v2.4s
+        0x5ee2_5c34, // sqrshl d20, d1, d2
+        0xd420_0000, // brk #0
+    ];
+    let space = space_with(&code);
+    let j = jit();
+    let mut t = at(CODE);
+    t.x[1] = 10;
+    t.x[2] = 25;
+    t.v[1] = 0x8000_7fff_8000_0001_ffff_ff80_7f80_01ff;
+    t.v[2] = 0x8000_0003_fffe_0005_0002_00fc_03fe_0507;
+    t.v[5] = 0x7fff_8000_1234_5678_9abc_def0_0001_ffff;
+    t.v[6] = 0x7fff_ffff_8000_0000_0000_0001_ffff_fffe;
+    t.v[8] = 0x7fff_ffff_ffff_fff0_8000_0000_0000_0010;
+    t.v[9] = 0x8000_0000_0000_0005;
+    t.v[13] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+    t.v[25] = 0x7fff_8000_0010_ffe0_0001_ffff_7f00_8001;
+    t.v[26] = 0xffff_fffe_0000_0005_8000_0000_7fff_ffff;
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 200),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 200), Exit::Breakpoint(0));
+    assert_eq!((t.x, t.v, t.nzcv, t.fpsr), (expected.x, expected.v, expected.nzcv, expected.fpsr));
+    assert_ne!(t.fpsr & (1 << 27), 0, "expected FPSR.QC saturation flag");
+    assert_eq!(t.x[3], 10);
+    #[cfg(target_arch = "x86_64")]
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+}
+
+/// Vectorized FP and FP16 ASIMD paths (FP16 FABS/FNEG/FSQRT/FMLA/FMLS/compares/pairs/reductions/
+/// FCVTN/FCCMP/FCVT H<->D/CVTF/FCVT*/FRINT*, FRINTA, FCVTAS, 64-bit CVTF/FCVT*, FCVT fixed-point
+/// vector, and FMULX) match the interpreter with zero interpreter fallbacks.
+#[test]
+fn asimd_fp_and_fp16_remaining_paths_match_interpreter_without_fallbacks() {
+    let f16_bits = |v: f32| -> u16 {
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+        let frac = ((bits >> 13) & 0x03ff) as u16;
+        if v == 0.0 { sign } else { sign | ((exp as u16) << 10) | frac }
+    };
+    let pack_h = |vals: [f32; 8]| -> u128 {
+        vals.iter()
+            .enumerate()
+            .fold(0_u128, |acc, (i, &v)| acc | u128::from(f16_bits(v)) << (16 * i))
+    };
+    let pack_s = |vals: [f32; 4]| -> u128 {
+        vals.iter()
+            .enumerate()
+            .fold(0_u128, |acc, (i, &v)| acc | u128::from(v.to_bits()) << (32 * i))
+    };
+    let pack_d =
+        |a: f64, b: f64| -> u128 { u128::from(a.to_bits()) | u128::from(b.to_bits()) << 64 };
+
+    let fp16_code = [
+        0x4ef8_f823_u32, // fabs v3.8h, v1.8h
+        0x6ef8_f824,     // fneg v4.8h, v1.8h
+        0x6ef9_f865,     // fsqrt v5.8h, v3.8h
+        0x1ee1_c066,     // fsqrt h6, h3
+        0x1ee2_8827,     // fnmul h7, h1, h2
+        0x1fe2_0c28,     // fmadd h8, h1, h2, h3
+        0x4e42_0c29,     // fmla v9.8h, v1.8h, v2.8h
+        0x4ec2_0c2a,     // fmls v10.8h, v1.8h, v2.8h
+        0x4f02_102b,     // fmla v11.8h, v1.8h, v2.h[0]
+        0x4f02_582c,     // fmls v12.8h, v1.8h, v2.h[2]
+        0x4e42_242d,     // fcmeq v13.8h, v1.8h, v2.8h
+        0x6e42_242e,     // fcmge v14.8h, v1.8h, v2.8h
+        0x6ec2_2c2f,     // facgt v15.8h, v1.8h, v2.8h
+        0x6ef8_c830,     // fcmge v16.8h, v1.8h, #0.0
+        0x6ec2_1431,     // fabd v17.8h, v1.8h, v2.8h
+        0x6e42_1432,     // faddp v18.8h, v1.8h, v2.8h
+        0x6e42_3433,     // fmaxp v19.8h, v1.8h, v2.8h
+        0x5e30_d834,     // faddp h20, v1.2h
+        0x5eb0_f835,     // fminp h21, v1.2h
+        0x4e30_f836,     // fmaxv h22, v1.8h
+        0x4eb0_c837,     // fminnmv h23, v1.8h
+        0x0e21_6bf8,     // fcvtn v24.4h, v31.4s
+        0x1ee2_0425,     // fccmp h1, h2, #5, eq
+        0x1ee2_c020,     // fcvt d0, h1
+        0x1e63_c001,     // fcvt h1, d0
+        0x4e79_d839,     // scvtf v25.8h, v1.8h
+        0x6e79_d83a,     // ucvtf v26.8h, v1.8h
+        0x4ef9_b83b,     // fcvtzs v27.8h, v1.8h
+        0x4e79_c83c,     // fcvtas v28.8h, v1.8h
+        0x6e79_883d,     // frinta v29.8h, v1.8h
+        0x1ee6_403e,     // frinta h30, h1
+        0x4e42_1c2d,     // fmulx v13.8h, v1.8h, v2.8h
+        0xd420_0000,     // brk #0
+    ];
+    let space = space_with(&fp16_code);
+    let j = jit();
+    let mut t = at(CODE);
+    t.v[1] = pack_h([1.5, -2.25, 3.5, -0.5, 4.0, -7.5, 0.25, 9.0]);
+    t.v[2] = pack_h([2.0, 1.5, -1.25, 3.0, -0.5, 2.5, 4.0, -1.0]);
+    t.v[9] = pack_h([0.5, 1.0, -1.5, 2.0, 0.25, -0.75, 1.25, -2.5]);
+    t.v[10] = pack_h([1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0]);
+    t.v[11] = pack_h([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    t.v[12] = pack_h([2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]);
+    t.v[31] = pack_s([1.25, -3.5, 8.75, 0.5]);
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 200),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 200), Exit::Breakpoint(0));
+    assert_eq!((t.x, t.v, t.nzcv, t.fpsr), (expected.x, expected.v, expected.nzcv, expected.fpsr));
+    #[cfg(target_arch = "x86_64")]
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+
+    // Single/Double remaining paths: FRINTA, FCVTAS, 64-bit CVTF/FCVT*, FCVT fixed, FMULX.
+    let fp32_64_code = [
+        0x6e21_8943_u32, // frinta v3.4s, v10.4s
+        0x6e61_8964,     // frinta v4.2d, v11.2d
+        0x4e21_c945,     // fcvtas v5.4s, v10.4s
+        0x4e61_c966,     // fcvtas v6.2d, v11.2d
+        0x6e61_b967,     // fcvtzu v7.2d, v11.2d
+        0x9e64_0161,     // fcvtas x1, d11
+        0x9e65_0162,     // fcvtau x2, d11
+        0x6e61_d988,     // ucvtf v8.2d, v12.2d
+        0x4f30_fd49,     // fcvtzs v9.4s, v10.4s, #16
+        0x6f70_fd6d,     // fcvtzu v13.2d, v11.2d, #16
+        0x4e2e_dd4f,     // fmulx v15.4s, v10.4s, v14.4s
+        0x6f8e_9150,     // fmulx v16.4s, v10.4s, v14.s[0]
+        0xd420_0000,     // brk #0
+    ];
+    let space = space_with(&fp32_64_code);
+    let j = jit();
+    let mut t = at(CODE);
+    t.v[10] = pack_s([1.5, -2.5, 3.25, -0.75]);
+    t.v[11] = pack_d(2.5, 12.75);
+    t.v[12] = u128::from(0x9000_0000_0000_0005_u64) | u128::from(0x0000_0000_0000_1234_u64) << 64;
+    t.v[14] = pack_s([2.0, -0.5, 4.0, 1.25]);
+    let mut expected = t.clone();
+    assert_eq!(
+        Interpreter::new(space.clone(), Arc::new(Still)).run(&mut expected, 200),
+        Exit::Breakpoint(0)
+    );
+    assert_eq!(j.core(&space, Arc::new(Still)).run(&mut t, 200), Exit::Breakpoint(0));
+    assert_eq!((t.x, t.v, t.nzcv, t.fpsr), (expected.x, expected.v, expected.nzcv, expected.fpsr));
+    #[cfg(target_arch = "x86_64")]
+    assert!(j.counts().interpreted().is_empty(), "{:?}", j.counts().interpreted());
+}
