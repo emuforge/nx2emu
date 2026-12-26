@@ -17,7 +17,6 @@ pub mod pipeline_statistics;
 pub mod vk_descriptor_buffer;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -25,6 +24,7 @@ use ash::vk;
 
 use self::vk_descriptor_buffer::DescriptorBufferRing;
 use crate::memory_manager::MemoryManager;
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
 use crate::renderer_vulkan::vk_bindless::{BindlessHeap, BindlessRegistry};
 use crate::renderer_vulkan::vk_buffer_cache::{BufferCache, BufferCacheRuntime};
@@ -896,8 +896,8 @@ pub struct SeparateArrayRefs {
 #[derive(Default)]
 struct KeptArrays {
     pairs: Vec<u64>,
-    kept_arrays: HashMap<u64, KeptArrayDescriptors>,
-    kept_by_fill: HashMap<u64, (u64, u64)>,
+    kept_arrays: FastHashMap<u64, KeptArrayDescriptors>,
+    kept_by_fill: FastHashMap<u64, (u64, u64)>,
     memo: Option<Box<SampledDescriptorMemo>>,
 }
 
@@ -944,8 +944,8 @@ struct KeptBindlessArray {
 #[derive(Default)]
 struct KeptBindlessArrays {
     pairs: Vec<u64>,
-    kept_arrays: HashMap<u64, KeptBindlessArray>,
-    kept_by_fill: HashMap<u64, (u64, u64)>,
+    kept_arrays: FastHashMap<u64, KeptBindlessArray>,
+    kept_by_fill: FastHashMap<u64, (u64, u64)>,
     memo: Option<Box<BindlessSampledMemo>>,
 }
 

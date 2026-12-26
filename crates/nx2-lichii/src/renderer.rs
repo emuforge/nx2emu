@@ -717,6 +717,7 @@ impl VulkanRenderer {
 
     /// The renderer for a command, with `"GPURender"` drained and the processor's writes noted.
     #[inline(always)]
+    #[track_caller]
     fn inner(&self) -> MutexGuard<'_, Inner> {
         let mut inner = lock(&self.inner);
         inner.renderer.rasterizer.drain_render_follower();
@@ -726,6 +727,7 @@ impl VulkanRenderer {
 
     /// Calls `f` with the engines and the memory manager of a command's channel. Without those, which the front end says, it
     /// does nothing.
+    #[track_caller]
     fn with_channel<R: Default>(
         &self,
         state: &mut dyn EngineState,
@@ -1387,11 +1389,13 @@ impl Renderer for VulkanRenderer {
     }
 
     fn note_report_pending(&mut self, addr: DAddr, size: u64) -> bool {
-        self.inner().renderer.rasterizer.note_report_pending(addr, size)
+        // Touches only `GPUBack`'s `BufferCache`; no `GPURender` drain needed.
+        lock(&self.inner).renderer.rasterizer.note_report_pending(addr, size)
     }
 
     fn finish_report(&mut self, addr: DAddr, size: u64) {
-        self.inner().renderer.rasterizer.finish_report(addr, size);
+        // Touches only `GPUBack`'s `BufferCache`; no `GPURender` drain needed.
+        lock(&self.inner).renderer.rasterizer.finish_report(addr, size);
     }
 
     fn may_be_gpu_written(&mut self, addr: DAddr, size: u64) -> bool {
@@ -1771,7 +1775,14 @@ impl Renderer for VulkanRenderer {
         dst: &Surface,
         copy_config: &Config,
     ) -> bool {
-        self.with_channel(state, |inner, channel| {
+        self.with_channel_unlent(state, |inner, channel, _| {
+            if let Some(done) =
+                inner.renderer.rasterizer.try_unlend_surface_copy(channel, src, dst, copy_config)
+            {
+                return done;
+            }
+            inner.renderer.rasterizer.drain_render_follower();
+            inner.renderer.rasterizer.note_cpu_writes();
             inner.renderer.rasterizer.accelerate_surface_copy(channel, src, dst, copy_config)
         })
     }
@@ -1794,8 +1805,15 @@ impl Renderer for VulkanRenderer {
         amount: u64,
         value: u32,
     ) -> bool {
-        self.with_channel(state, |inner, channel| {
+        self.with_channel_unlent(state, |inner, channel, _| {
             let rasterizer = &mut inner.renderer.rasterizer;
+            if let Some(done) =
+                rasterizer.try_unlend_buffer_clear(channel, src_address, amount, value)
+            {
+                return done;
+            }
+            rasterizer.drain_render_follower();
+            rasterizer.note_cpu_writes();
             AccelerateDMA::buffer_clear(rasterizer, channel, src_address, amount, value)
         })
     }
@@ -1807,8 +1825,15 @@ impl Renderer for VulkanRenderer {
         dest_address: GPUVAddr,
         amount: u64,
     ) -> bool {
-        self.with_channel(state, |inner, channel| {
+        self.with_channel_unlent(state, |inner, channel, _| {
             let rasterizer = &mut inner.renderer.rasterizer;
+            if let Some(done) =
+                rasterizer.try_unlend_buffer_copy(channel, src_address, dest_address, amount)
+            {
+                return done;
+            }
+            rasterizer.drain_render_follower();
+            rasterizer.note_cpu_writes();
             AccelerateDMA::buffer_copy(rasterizer, channel, src_address, dest_address, amount)
         })
     }

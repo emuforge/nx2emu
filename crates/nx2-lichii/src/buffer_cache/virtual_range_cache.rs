@@ -3,12 +3,13 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry as MapEntry;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::cache_types::{DAddr, GPUVAddr};
 use crate::memory_manager::MemoryManager;
+use crate::renderer_vulkan::FastHashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VirtualSegment {
@@ -40,7 +41,7 @@ struct Deferred {
 
 #[derive(Default)]
 pub struct VirtualRangeCache {
-    entries: HashMap<u64, Entry>,
+    entries: FastHashMap<u64, Entry>,
     deferred: Mutex<Deferred>,
     has_deferred: AtomicBool,
 }
@@ -67,16 +68,21 @@ impl VirtualRangeCache {
         let key = Self::make_key(as_id, gpu_addr);
         // Titles bind one address with several sizes. Keep the walk of the longest: its prefixes
         // are contiguous too.
-        let is_cached = self.entries.get(&key).is_some_and(|cached| {
-            cached.as_id == as_id
-                && cached.gpu_addr == gpu_addr
-                && (cached.size == size || (cached.segments.len() == 1 && size < cached.size))
-        });
-        if !is_cached {
-            let entry = Self::walk(memory, as_id, gpu_addr, size);
-            self.entries.insert(key, entry);
+        match self.entries.entry(key) {
+            MapEntry::Occupied(mut occupied) => {
+                let cached = occupied.get();
+                if cached.as_id != as_id
+                    || cached.gpu_addr != gpu_addr
+                    || (cached.size != size && !(cached.segments.len() == 1 && size < cached.size))
+                {
+                    *occupied.get_mut() = Self::walk(memory, as_id, gpu_addr, size);
+                }
+                &occupied.into_mut().segments
+            }
+            MapEntry::Vacant(vacant) => {
+                &vacant.insert(Self::walk(memory, as_id, gpu_addr, size)).segments
+            }
         }
-        &self.entries[&key].segments
     }
 
     fn walk(memory: &MemoryManager, as_id: usize, gpu_addr: GPUVAddr, size: u32) -> Entry {

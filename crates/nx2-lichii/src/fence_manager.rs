@@ -610,11 +610,11 @@ impl FenceManager {
             rasterizer.flush_commands();
         }
         // A forced wait's caller submits the deferred work itself right after this returns.
-        // Stubbed fences on an empty queue already returned inline above; if we reached here,
-        // either should_flush is true or an earlier real fence sits ahead of us in `fences`
-        // and may still be awaiting a deferred submit.
+        // Stubbed fences on an empty queue already returned inline above; flush only if the
+        // deferred batching window has elapsed so rapid query-report fences still batch together
+        // (idle hooks and forced waits always flush before parking or blocking).
         if delay_by_setting {
-            Self::submit_deferred_work(rasterizer);
+            rasterizer.scheduler.flush_deferred_if_due(&mut rasterizer.state_tracker);
         }
         rasterizer.invalidate_gpu_cache();
     }
@@ -716,6 +716,11 @@ impl FenceManager {
                 _ => 64,
             });
         let RasterizerVulkan { fence_manager, scheduler, state_tracker, .. } = rasterizer;
+        if fence_manager.skip_buffer_half
+            && fence_manager.pending_flushes.front().is_some_and(|&f| f & BUFFER_FLUSHES != 0)
+        {
+            return false;
+        }
         let Some(front) = fence_manager.fences.front() else {
             return false;
         };
@@ -733,6 +738,8 @@ impl FenceManager {
         let mut batch = Vec::new();
         batch.extend(fence_manager.take_front());
         while batch.len() < *MAX_BATCH
+            && !(fence_manager.skip_buffer_half
+                && fence_manager.pending_flushes.front().is_some_and(|&f| f & BUFFER_FLUSHES != 0))
             && fence_manager
                 .fences
                 .front()

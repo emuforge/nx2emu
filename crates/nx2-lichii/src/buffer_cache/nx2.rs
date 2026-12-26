@@ -124,6 +124,7 @@ pub fn nx2_clear_gpu_written_pages() {
     G_NX2_GPU_WRITTEN_GENERATION.fetch_add(1, Ordering::Release);
 }
 
+#[inline]
 #[must_use]
 pub fn nx2_is_gpu_written(device_address: u64) -> bool {
     let page = device_address >> NX2_WRITTEN_PAGE_BITS;
@@ -134,6 +135,7 @@ pub fn nx2_is_gpu_written(device_address: u64) -> bool {
 
 /// False only when no page of [device_address, device_address + size) has been GPU-written.
 /// Ranges past the bitmap answer true.
+#[inline]
 #[must_use]
 pub fn nx2_may_be_gpu_written(device_address: u64, size: u64) -> bool {
     if size == 0 {

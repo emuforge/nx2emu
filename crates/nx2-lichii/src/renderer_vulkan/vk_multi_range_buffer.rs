@@ -3,11 +3,11 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
 
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::vulkan_common::vulkan_device::Device;
 use crate::vulkan_common::vulkan_memory_allocator::{MemoryAllocator, MemoryUsage};
@@ -83,7 +83,7 @@ struct Entry {
 pub struct MultiRangeBufferCache {
     pub block_size: vk::DeviceSize,
     pub use_sparse: bool,
-    entries: HashMap<u64, Entry>,
+    entries: FastHashMap<u64, Entry>,
     retired: Vec<Retired>,
     sparse_memory_type_bits: u32,
     sparse_usage: vk::BufferUsageFlags,
@@ -106,7 +106,7 @@ impl MultiRangeBufferCache {
         let mut cache = Self {
             block_size: Self::DEFAULT_BLOCK_SIZE,
             use_sparse: false,
-            entries: HashMap::new(),
+            entries: FastHashMap::default(),
             retired: Vec::with_capacity(Self::MAX_RETIRED),
             sparse_memory_type_bits: 0,
             sparse_usage,

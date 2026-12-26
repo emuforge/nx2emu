@@ -1858,6 +1858,9 @@ pub struct ValueSync {
     buffers_to_upload_to: Vec<(vk::Buffer, vk::DeviceSize)>,
     redirect_cache: Vec<usize>,
     copies_setup: Vec<Vec<vk::BufferCopy>>,
+    /// 4 KiB page -> `(vk::Buffer, page_offset)` pre-resolved by `GPUBack` for unlent query
+    /// reports so `GPURender` can execute `sync_values` without touching `BufferCache`.
+    pre_resolved_buffers: HashMap<DAddr, (vk::Buffer, vk::DeviceSize)>,
 }
 
 pub struct QueryCacheRuntime {
@@ -2224,6 +2227,19 @@ impl QueryCacheRuntime {
         }
     }
 
+    pub fn register_pre_resolved_buffer(
+        &mut self,
+        page_base: DAddr,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+    ) {
+        self.value_sync.pre_resolved_buffers.insert(page_base, (buffer, offset));
+    }
+
+    pub fn clear_pre_resolved_buffers(&mut self) {
+        self.value_sync.pre_resolved_buffers.clear();
+    }
+
     pub fn barriers(&mut self, context: &mut QueryContext<'_>, is_prebarrier: bool) {
         context.scheduler.request_outside_render_pass_operation_context();
         if is_prebarrier {
@@ -2284,6 +2300,7 @@ impl ValueSync {
         }
         self.redirect_cache.clear();
         self.little_cache.clear();
+        let has_buffer_cache = context.buffer_cache.is_some();
         let mut total_size = 0u64;
         for sync_val in values {
             total_size += sync_val.size();
@@ -2293,7 +2310,7 @@ impl ValueSync {
                 if base >= back.0 && base_end <= back.1 {
                     continue;
                 }
-                if back.1 == base {
+                if has_buffer_cache && back.1 == base {
                     back.1 = base_end;
                     continue;
                 }
@@ -2302,16 +2319,21 @@ impl ValueSync {
         }
         if self.little_cache.len() > 1 {
             self.little_cache.sort_unstable_by_key(|range| range.0);
-            let mut out = 0;
-            for i in 1..self.little_cache.len() {
-                if self.little_cache[i].0 <= self.little_cache[out].1 {
-                    self.little_cache[out].1 = self.little_cache[out].1.max(self.little_cache[i].1);
-                } else {
-                    out += 1;
-                    self.little_cache[out] = self.little_cache[i];
+            if has_buffer_cache {
+                let mut out = 0;
+                for i in 1..self.little_cache.len() {
+                    if self.little_cache[i].0 <= self.little_cache[out].1 {
+                        self.little_cache[out].1 =
+                            self.little_cache[out].1.max(self.little_cache[i].1);
+                    } else {
+                        out += 1;
+                        self.little_cache[out] = self.little_cache[i];
+                    }
                 }
+                self.little_cache.truncate(out + 1);
+            } else {
+                self.little_cache.dedup();
             }
-            self.little_cache.truncate(out + 1);
         }
         self.redirect_cache.reserve(values.len());
         for sync_val in values {
@@ -2328,7 +2350,7 @@ impl ValueSync {
         }
 
         // Vulkan part.
-        {
+        if has_buffer_cache {
             let little_cache = &self.little_cache;
             let buffers_to_upload_to = &mut self.buffers_to_upload_to;
             let (buffer_cache, mut runtime) = context.buffers();
@@ -2350,6 +2372,15 @@ impl ValueSync {
             // them must not keep the bytes they downloaded as the newest.
             for value in values {
                 context.buffer_cache().outdate_read_downloads(value.address(), value.size());
+            }
+        } else {
+            self.buffers_to_upload_to.clear();
+            for pair in &self.little_cache {
+                let &(buffer, offset) = self
+                    .pre_resolved_buffers
+                    .get(&pair.0)
+                    .expect("GPURender query sync page must be pre-resolved");
+                self.buffers_to_upload_to.push((buffer, offset));
             }
         }
 

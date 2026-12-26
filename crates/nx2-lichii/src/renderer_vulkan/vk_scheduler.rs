@@ -1785,6 +1785,14 @@ impl Scheduler {
         }
     }
 
+    pub fn count_profile_site(
+        kind: &'static str,
+        location: &'static Location<'static>,
+        amount: u64,
+    ) {
+        count_profile_site(kind, location, amount);
+    }
+
     /// Enables or disables deferred submission batching for the split GPU back thread.
     pub const fn set_split_active(&mut self, active: bool) {
         self.split_active = active;
@@ -1869,11 +1877,8 @@ impl Scheduler {
     /// outside a render pass (or at a natural pass boundary when `pass_ending` is true). Called by
     /// the recording thread before starting a draw or dispatch, or after recording list copies.
     pub fn idle_gpu_awaits_work(&mut self, pass_ending: bool) -> bool {
-        // Mario Kart World: the back records ~1 ms of draws per 128-draw submission while the GPU
-        // sits idle, then what waits on that work (a command list copy, a fence-delayed semaphore
-        // release) waits for the GPU to run all of it. 100 us left the least of that wait among 50,
-        // 100 and 200 us.
-        const AGE: Duration = Duration::from_micros(100);
+        // Keep an idle GPU fed without chopping high-draw-count frames into 50+ micro-submits/frame.
+        const AGE: Duration = Duration::from_micros(400);
         // A deferred clear belongs to the next pass.
         if (!pass_ending && self.state.renderpass != vk::RenderPass::null())
             || !self.deferred_clear.framebuffer.is_null()

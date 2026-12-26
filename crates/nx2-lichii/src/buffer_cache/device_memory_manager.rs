@@ -246,17 +246,17 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
         let mut watch_changed = false;
         let mem_change = nx2_fast_draw::try_begin_memory_change();
         fence(Ordering::Acquire);
+        let mut cache_begin = PAddr(0);
+        let mut cache_bytes = 0;
+        let release_pending = |cache_begin: PAddr, cache_bytes: &mut u64| {
+            if *cache_bytes > 0 {
+                self.memory.physical.tracker().watch(range(cache_begin, *cache_bytes));
+                *cache_bytes = 0;
+            }
+        };
         for &(addr, size) in ranges {
             let page_end = (addr + size as u64).div_ceil(DEVICE_PAGESIZE);
             let page_end = page_end.min(self.cached_pages.len() as u64);
-            let mut cache_begin = PAddr(0);
-            let mut cache_bytes = 0;
-            let release_pending = |cache_begin: PAddr, cache_bytes: &mut u64| {
-                if *cache_bytes > 0 {
-                    self.memory.physical.tracker().watch(range(cache_begin, *cache_bytes));
-                    *cache_bytes = 0;
-                }
-            };
             for page in addr >> DEVICE_PAGEBITS..page_end {
                 // A page without memory is not counted.
                 let Some(place) = self.get_pointer(page << DEVICE_PAGEBITS) else {
@@ -279,8 +279,8 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
                     release_pending(cache_begin, &mut cache_bytes);
                 }
             }
-            release_pending(cache_begin, &mut cache_bytes);
         }
+        release_pending(cache_begin, &mut cache_bytes);
         if mem_change {
             nx2_fast_draw::end_memory_change(watch_changed);
         }

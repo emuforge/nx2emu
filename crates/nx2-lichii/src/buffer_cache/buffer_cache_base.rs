@@ -1313,7 +1313,9 @@ impl BufferCache {
     #[must_use]
     pub fn may_be_read_back_page(&self, device_addr: DAddr) -> bool {
         let page = align_down(device_addr, DEVICE_PAGESIZE);
-        page >= self.read_back_first && page <= self.read_back_last
+        page >= self.read_back_first
+            && page <= self.read_back_last
+            && self.read_back_pages.binary_search_by_key(&page, |entry| entry.page).is_ok()
     }
 
     /// The core consumed the read traps of these pages for a read the texture cache answered: the

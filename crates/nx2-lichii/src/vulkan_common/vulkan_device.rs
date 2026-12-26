@@ -9,7 +9,7 @@
 //! `GPU::Logging`, the address map (`EDEN_NX2_FAULT_MAP`), the patched Adreno driver on Android, `VK_KHR_present_id2` with
 //! `VK_KHR_present_wait2`, which `ash` 0.38 does not have, and the timing of memory calls for `EDEN_NX2_STUTTER_TRACE`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::io::Write as _;
 use std::ops::Deref;
@@ -672,7 +672,9 @@ const FORMATS: [vk::Format; 149] = [
     vk::Format::EAC_R11G11_SNORM_BLOCK,
 ];
 
-fn get_format_properties(physical: PhysicalDevice) -> HashMap<vk::Format, vk::FormatProperties> {
+fn get_format_properties(
+    physical: PhysicalDevice,
+) -> crate::renderer_vulkan::FastHashMap<vk::Format, vk::FormatProperties> {
     FORMATS.iter().map(|&format| (format, physical.get_format_properties(format))).collect()
 }
 
@@ -970,7 +972,7 @@ pub struct DeviceInfo {
     device_buffer_pool_block_size: vk::DeviceSize,
 
     /// Format properties dictionary.
-    format_properties: HashMap<vk::Format, vk::FormatProperties>,
+    format_properties: crate::renderer_vulkan::FastHashMap<vk::Format, vk::FormatProperties>,
 }
 
 /// Handles data specific to a physical device.

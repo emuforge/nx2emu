@@ -6,7 +6,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -15,6 +15,7 @@ use crate::page_filter::{ActivePageFilter, PageFilter};
 use crate::query_cache::query_base::QueryBase;
 use crate::query_cache::query_cache_::MAX_QUERY_TYPES;
 use crate::query_cache::types::QueryType;
+use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_query_cache::{QueryCacheRuntime, QueryContext};
 
 /// `found_query` is a copy: it is only read.
@@ -64,8 +65,9 @@ impl Default for PendingPage {
 
 #[derive(Default)]
 struct PendingReportsState {
-    pending_reports: HashMap<DAddr, u32>,
-    pending_pages: HashMap<DAddr, PendingPage>,
+    pending_reports: FastHashMap<DAddr, u32>,
+    pending_pages: FastHashMap<DAddr, PendingPage>,
+    free_pages: Vec<PendingPage>,
 }
 
 /// Thread-safe tracker for query reports whose writes have not yet landed (`QueryFlushesOnBack`,
@@ -91,8 +93,11 @@ impl PendingReports {
         let count = state.pending_reports.entry(addr).or_default();
         *count += 1;
         if *count == 1 {
+            let PendingReportsState { pending_pages, free_pages, .. } = &mut *state;
             for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
-                let entry = state.pending_pages.entry(page).or_default();
+                let entry = pending_pages
+                    .entry(page)
+                    .or_insert_with(|| free_pages.pop().unwrap_or_default());
                 entry.slot_counts[slot] += 1;
                 if entry.slot_counts[slot] == 1 {
                     entry.mask[slot >> 6] |= 1 << (slot & 63);
@@ -109,15 +114,19 @@ impl PendingReports {
         *count -= 1;
         if *count == 0 {
             state.pending_reports.remove(&addr);
+            let PendingReportsState { pending_pages, free_pages, .. } = &mut *state;
             for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
-                let Some(entry) = state.pending_pages.get_mut(&page) else { continue };
+                let Some(entry) = pending_pages.get_mut(&page) else { continue };
                 entry.slot_counts[slot] -= 1;
                 if entry.slot_counts[slot] == 0 {
                     entry.mask[slot >> 6] &= !(1 << (slot & 63));
                 }
                 entry.page_count -= 1;
-                if entry.page_count == 0 {
-                    state.pending_pages.remove(&page);
+                if entry.page_count == 0
+                    && let Some(recycled) = pending_pages.remove(&page)
+                    && free_pages.len() < 64
+                {
+                    free_pages.push(recycled);
                 }
             }
             self.pending_total.fetch_sub(1, Ordering::Release);
@@ -166,7 +175,7 @@ impl PendingReports {
     }
 }
 
-type ContentCache = HashMap<u64, HashMap<u32, QueryLocation>>;
+type ContentCache = FastHashMap<u64, FastHashMap<u32, QueryLocation>>;
 
 pub struct QueryCacheBase {
     /// Device pages this cache ever registered objects on (InnerInvalidation skips the rest).

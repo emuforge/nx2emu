@@ -2000,7 +2000,7 @@ impl PipelineCache {
         };
         let lookup = dispatch_lookup_key(kepler_compute, &key);
         let at = find_compute_pipeline(&self.compute_cache, &lookup)?;
-        let entry = self.compute_cache.get(&at)?;
+        let entry = self.compute_cache.get_mut(&at)?;
         if entry.pending_rebuild.is_some()
             || (!entry.null_pointer_slots.is_empty()
                 && entry.rebuilds < MAX_COMPUTE_REBUILDS
@@ -2017,7 +2017,17 @@ impl PipelineCache {
                 || entry.write_schema_addr != program_address
                 || entry.write_schema_as != as_id
             {
-                return None;
+                if let Some(pipeline) = &entry.pipeline {
+                    nx2_compute_writes::publish(
+                        as_id,
+                        program_address,
+                        pipeline.shader_info(),
+                        &entry.null_pointer_slots,
+                    );
+                }
+                entry.write_schema_generation = schema_gen;
+                entry.write_schema_addr = program_address;
+                entry.write_schema_as = as_id;
             }
         }
         let (ptr, spec) = self.unlent_compute_by_key.get(&at)?;

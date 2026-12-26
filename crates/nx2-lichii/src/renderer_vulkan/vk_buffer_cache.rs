@@ -2413,10 +2413,20 @@ impl Runtime<'_> {
         if dst_buffer == vk::Buffer::null() || src_buffer == vk::Buffer::null() {
             return;
         }
-        let vk_copies: Vec<vk::BufferCopy> = copies.iter().map(make_buffer_copy).collect();
+        let mut stack_copies = [vk::BufferCopy::default(); 8];
+        let heap_copies;
+        let vk_copies: &[vk::BufferCopy] = if copies.len() <= stack_copies.len() {
+            for (dst, copy) in stack_copies.iter_mut().zip(copies) {
+                *dst = make_buffer_copy(copy);
+            }
+            &stack_copies[..copies.len()]
+        } else {
+            heap_copies = copies.iter().map(make_buffer_copy).collect::<Vec<_>>();
+            &heap_copies
+        };
         let stream = src_buffer == self.upload_pool().stream_buf();
         if stream && can_reorder_upload {
-            self.arena_copy(src_buffer, dst_buffer, &vk_copies, CopyMode::UploadBuffer, false);
+            self.arena_copy(src_buffer, dst_buffer, vk_copies, CopyMode::UploadBuffer, false);
             return;
         }
         self.arena_outside_render_pass();
@@ -2429,7 +2439,7 @@ impl Runtime<'_> {
             Scheduler::count_copy(1);
         }
         let mode = if batched { CopyMode::Batched } else { CopyMode::Plain };
-        self.arena_copy(src_buffer, dst_buffer, &vk_copies, mode, barrier);
+        self.arena_copy(src_buffer, dst_buffer, vk_copies, mode, barrier);
     }
 
     pub fn pre_copy_barrier(&mut self) {
