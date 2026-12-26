@@ -7,7 +7,7 @@
 //! The runtime and the engine of the bound channel, which C++ keeps references to, are the first arguments of the functions
 //! that reach them. The guest's address space is an `Arc`, so the cache keeps the one that is bound.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -27,12 +27,12 @@ use crate::delayed_destruction_ring::DelayedDestructionRing;
 use crate::fermi_2d;
 use crate::memory_manager::MemoryManager;
 use crate::page_filter::{ActivePageFilter, ActivePageRefCounts, PageFilter};
-use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::renderer_vulkan::vk_texture_cache::{
     AsyncBuffer, Framebuffer, Image, ImageAlloc, ImageView, Runtime, Sampler, TextureCacheParams,
     TextureCacheRuntime,
 };
+use crate::renderer_vulkan::{FastHashMap, FastHashSet};
 use crate::surface::PixelFormat;
 use crate::texture_cache::descriptor_table::{DescriptorTable, Snapshot};
 use crate::texture_cache::image_base::{ImageBase, ImageFlagBits, SAMPLING_CHANGE_SERIAL};
@@ -1170,10 +1170,10 @@ pub struct TextureCache {
 
     // Join caching
     pub(super) join_overlap_ids: Vec<ImageId>,
-    pub(super) join_overlaps_found: HashSet<ImageId>,
+    pub(super) join_overlaps_found: FastHashSet<ImageId>,
     pub(super) join_left_aliased_ids: Vec<ImageId>,
     pub(super) join_right_aliased_ids: Vec<ImageId>,
-    pub(super) join_ignore_textures: HashSet<ImageId>,
+    pub(super) join_ignore_textures: FastHashSet<ImageId>,
     pub(super) join_bad_overlap_ids: Vec<ImageId>,
     pub(super) join_copies_to_do: Vec<JoinCopy>,
     pub(super) join_alias_indices: FastHashMap<ImageId, usize>,

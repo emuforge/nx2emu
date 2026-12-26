@@ -530,6 +530,61 @@ unsafe fn copy_aligned32_from_guest_avx2(mut from: *const u8, mut to: *mut u8, m
     unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
 }
 
+/// Fast zero-prologue AVX2 copy into guest memory when `to` is 32-byte aligned and `len` is a
+/// non-zero multiple of 32 bytes (the common case for 256-byte-aligned Maxwell constant buffers).
+///
+/// # Safety
+/// `to` is 32-byte aligned in guest memory, `len` is a multiple of 32, `len` bytes are valid at
+/// `from` and `to`, and the CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_aligned32_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut len: usize) {
+    while len >= 128 {
+        // SAFETY: `to` is 32-byte aligned and `len >= 128`. Aligned 32-byte AVX2 stores preserve
+        // 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "vmovdqu {a}, [{from}]",
+                "vmovdqu {b}, [{from} + 32]",
+                "vmovdqu {c}, [{from} + 64]",
+                "vmovdqu {d}, [{from} + 96]",
+                "vmovdqa [{to}], {a}",
+                "vmovdqa [{to} + 32], {b}",
+                "vmovdqa [{to} + 64], {c}",
+                "vmovdqa [{to} + 96], {d}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(128);
+            to = to.add(128);
+        }
+        len -= 128;
+    }
+    while len >= 32 {
+        // SAFETY: `to` is 32-byte aligned and `len >= 32`.
+        unsafe {
+            asm!(
+                "vmovdqu {a}, [{from}]",
+                "vmovdqa [{to}], {a}",
+                a = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(32);
+            to = to.add(32);
+        }
+        len -= 32;
+    }
+    // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+    unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
+}
+
 /// Copies words that are aligned in guest memory, so that none of them is torn, and what is around them.
 ///
 /// # Safety
@@ -538,10 +593,30 @@ unsafe fn copy_aligned32_from_guest_avx2(mut from: *const u8, mut to: *mut u8, m
 #[inline]
 unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
     let len = out.len();
-    if len >= 32 && ((at as usize) | len) & 31 == 0 && has_avx2() {
-        // SAFETY: `at` is 32-byte aligned, `len` is a multiple of 32, and AVX2 is supported.
-        unsafe { copy_aligned32_from_guest_avx2(at, out.as_mut_ptr(), len) };
-        return;
+    if len >= 32 && has_avx2() {
+        let to = out.as_mut_ptr();
+        if ((at as usize) | len) & 31 == 0 {
+            // SAFETY: `at` is 32-byte aligned, `len` is a multiple of 32, and AVX2 is supported.
+            unsafe { copy_aligned32_from_guest_avx2(at, to, len) };
+            return;
+        }
+        let align_head = (32 - (at as usize & 31)) & 31;
+        if len >= align_head + 32 {
+            let body = (len - align_head) & !31;
+            let tail_off = align_head + body;
+            // SAFETY: `align_head` + `body` + tail == `len`; `at.add(align_head)` is 32-byte
+            // aligned and `body` is a positive multiple of 32 bytes.
+            unsafe {
+                if align_head != 0 {
+                    copy_out_general(at, &mut out[..align_head]);
+                }
+                copy_aligned32_from_guest_avx2(at.add(align_head), to.add(align_head), body);
+                if tail_off < len {
+                    copy_out_general(at.add(tail_off), &mut out[tail_off..]);
+                }
+            }
+            return;
+        }
     }
     // SAFETY: caller's guarantee.
     unsafe { copy_out_general(at, out) }
@@ -569,7 +644,44 @@ unsafe fn copy_out_general(at: *const u8, out: &mut [u8]) {
 /// # Safety
 /// `at` has as many bytes of guest memory as `data`.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 unsafe fn copy_in(at: *mut u8, data: &[u8]) {
+    let len = data.len();
+    if len >= 32 && has_avx2() {
+        let from = data.as_ptr();
+        if ((at as usize) | len) & 31 == 0 {
+            // SAFETY: `at` is 32-byte aligned, `len` is a multiple of 32, and AVX2 is supported.
+            unsafe { copy_aligned32_to_guest_avx2(from, at, len) };
+            return;
+        }
+        let align_head = (32 - (at as usize & 31)) & 31;
+        if len >= align_head + 32 {
+            let body = (len - align_head) & !31;
+            let tail_off = align_head + body;
+            // SAFETY: `align_head` + `body` + tail == `len`; `at.add(align_head)` is 32-byte
+            // aligned and `body` is a positive multiple of 32 bytes.
+            unsafe {
+                if align_head != 0 {
+                    copy_in_general(at, &data[..align_head]);
+                }
+                copy_aligned32_to_guest_avx2(from.add(align_head), at.add(align_head), body);
+                if tail_off < len {
+                    copy_in_general(at.add(tail_off), &data[tail_off..]);
+                }
+            }
+            return;
+        }
+    }
+    // SAFETY: caller's guarantee.
+    unsafe { copy_in_general(at, data) }
+}
+
+/// General unaligned/small fallback for [`copy_in`].
+///
+/// # Safety
+/// `at` has as many bytes of guest memory as `data`.
+#[cfg(target_arch = "x86_64")]
+unsafe fn copy_in_general(at: *mut u8, data: &[u8]) {
     let (head, words) = parts(at, data.len());
     let from = data.as_ptr();
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.

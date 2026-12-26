@@ -1983,7 +1983,6 @@ impl BufferCache {
                 && keep.channel_id == self.current_channel_id
         });
         let same_deferred_frame = keep.deferred_frame == frame_tick;
-        let same_ext_cpu = keep.ext_cpu_serial == ext_cpu_serial;
         keep.draw_deletions = self.buffer_deletions;
         keep.ext_cpu_serial = ext_cpu_serial;
         keep.deferred_frame = frame_tick;
@@ -1996,7 +1995,7 @@ impl BufferCache {
             keep.deferred_clean = [0; STAGES];
             return;
         };
-        if !same_deferred_frame || !same_ext_cpu {
+        if !same_deferred_frame {
             keep.deferred_clean = [0; STAGES];
         }
         if (keep.clean[0]
@@ -2499,6 +2498,7 @@ impl BufferCache {
 /// Downloads at fences, and what is asked of a range.
 impl BufferCache {
     pub fn flush_cached_writes(&mut self) {
+        self.uniform_keep.deferred_clean = [0; STAGES];
         self.memory_tracker.flush_cached_writes();
     }
 
@@ -3133,8 +3133,6 @@ impl BufferCache {
         let mut last_bound_size = 0u32;
         let mut cache_hits = 0u32;
         let mut shots = 0u32;
-        let mut cached_dev_page = u64::MAX;
-        let mut cached_page_ptr: *const u8 = std::ptr::null();
         for index in enabled_bits(mask) {
             if index != 17 {
                 let slot = index as usize;
@@ -3234,40 +3232,7 @@ impl BufferCache {
                         || !self.gpu_modified_ranges.intersects(device_addr, bytes)
                     {
                         if let Some((dst, ring_off)) = runtime.alloc_render_inline(size) {
-                            let page_off = device_addr & DEVICE_PAGEMASK;
-                            if page_off + bytes <= DEVICE_PAGESIZE {
-                                let dev_page = device_addr & !DEVICE_PAGEMASK;
-                                let ptr = if dev_page == cached_dev_page
-                                    && !cached_page_ptr.is_null()
-                                {
-                                    // SAFETY: `cached_page_ptr` is a full 4 KiB page and
-                                    // `page_off + bytes <= DEVICE_PAGESIZE`.
-                                    Some(unsafe { cached_page_ptr.add(page_off as usize) })
-                                } else if let Some(page_ptr) =
-                                    self.device_memory.get_direct_page_ptr(dev_page)
-                                {
-                                    cached_dev_page = dev_page;
-                                    cached_page_ptr = page_ptr;
-                                    // SAFETY: `page_ptr` is a full 4 KiB page and
-                                    // `page_off + bytes <= DEVICE_PAGESIZE`.
-                                    Some(unsafe { page_ptr.add(page_off as usize) })
-                                } else {
-                                    self.device_memory.get_direct_ptr(device_addr, size as usize)
-                                };
-                                if let Some(src) = ptr {
-                                    // SAFETY: `src` is valid for `size` bytes in guest RAM and
-                                    // `dst` is `size` bytes inside `RenderInlineRing` (disjoint).
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            src,
-                                            dst.as_mut_ptr(),
-                                            size as usize,
-                                        );
-                                    }
-                                } else {
-                                    self.device_memory.read_block_unsafe(device_addr, dst);
-                                }
-                            } else if let Some(src) =
+                            if let Some(src) =
                                 self.device_memory.get_direct_ptr(device_addr, size as usize)
                             {
                                 // SAFETY: `src` is valid for `size` contiguous bytes in guest RAM
@@ -5521,9 +5486,9 @@ impl BufferCache {
                 run_with_helpers(|queued| queued + 1 < num_chunks, &run);
             } else if let Some(ptr) = device_memory.get_direct_ptr(device_addr, copy.size) {
                 // SAFETY: `get_direct_ptr` verified `[device_addr .. device_addr + copy.size)` maps
-                // to a contiguous slice of guest physical memory backed by `PhysicalMemory`.
-                let src = unsafe { std::slice::from_raw_parts(ptr, copy.size) };
-                src_pointer.copy_from_slice(src);
+                // to a contiguous slice of guest physical memory backed by `PhysicalMemory`, and
+                // `src_pointer` is disjoint mapped staging memory of `copy.size` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(ptr, src_pointer.as_mut_ptr(), copy.size) };
             } else {
                 device_memory.read_block_unsafe(device_addr, src_pointer);
             }

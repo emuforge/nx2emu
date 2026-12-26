@@ -12,7 +12,7 @@
 //! number of what it points to: the channel for a channel and its engine, the space for a memory
 //! manager.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -936,7 +936,7 @@ pub struct BufferCache {
     // ChannelSetupCaches
     pub(super) channel_storage: Vec<BufferCacheChannelInfo>,
     pub(super) free_channel_ids: VecDeque<usize>,
-    pub(super) channel_map: HashMap<i32, usize>,
+    pub(super) channel_map: FastHashMap<i32, usize>,
     pub(super) current_channel_id: usize,
 
     pub any_buffer_uploaded: bool,
@@ -944,7 +944,7 @@ pub struct BufferCache {
     pub native_indirect_uniforms_this_frame: RangeSet,
     pub last_native_indirect_begin: DAddr,
     pub last_native_indirect_end: DAddr,
-    pub native_indirect_hashes: HashMap<DAddr, NativeBankHash>,
+    pub(crate) native_indirect_hashes: FastHashMap<DAddr, NativeBankHash>,
     pub next_buffer_creation_id: u64,
 
     /// What `kepler_compute` holds of the dispatch being made: the rasterizer sets it before each.
@@ -2034,13 +2034,13 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
     BufferCache {
         channel_storage: Vec::new(),
         free_channel_ids: VecDeque::new(),
-        channel_map: HashMap::new(),
+        channel_map: FastHashMap::default(),
         current_channel_id: UNSET_CHANNEL,
         any_buffer_uploaded: false,
         native_indirect_uniforms_this_frame: RangeSet::default(),
         last_native_indirect_begin: 0,
         last_native_indirect_end: 0,
-        native_indirect_hashes: HashMap::new(),
+        native_indirect_hashes: FastHashMap::default(),
         next_buffer_creation_id: 1,
         compute_launch: ComputeLaunch::default(),
         device_memory,

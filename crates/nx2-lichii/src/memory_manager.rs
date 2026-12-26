@@ -13,8 +13,8 @@
 //! stands for it, which is read and written through [`MemoryManager::memory`]. The rasterizer that C++ binds to the memory
 //! manager is an argument, or is in a [`BoundMemoryManager`]. The writes that tell the caches are the front end's.
 
+use crate::renderer_vulkan::FastHashMap;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -481,7 +481,8 @@ impl BoundMemoryManager<'_> {
 pub struct MemoryManagers {
     memory: Arc<MaxwellDeviceMemoryManager>,
     sparse_regions: Arc<SparseRegions>,
-    managers: HashMap<u32, Arc<MemoryManager>>,
+    managers: FastHashMap<u32, Arc<MemoryManager>>,
+    last: Option<(u32, Arc<MemoryManager>)>,
 }
 
 impl MemoryManagers {
@@ -490,12 +491,20 @@ impl MemoryManagers {
         memory: Arc<MaxwellDeviceMemoryManager>,
         sparse_regions: Arc<SparseRegions>,
     ) -> Self {
-        Self { memory, sparse_regions, managers: HashMap::new() }
+        Self { memory, sparse_regions, managers: FastHashMap::default(), last: None }
     }
 
     /// That of a command's channel, with the mappings that hold for the command.
     pub fn get(&mut self, state: &dyn EngineState) -> Arc<MemoryManager> {
         let space = state.mappings().space;
+        if let Some((last_space, ref manager)) = self.last
+            && last_space == space
+        {
+            if let Some(front) = state.memory_manager() {
+                manager.follow(front);
+            }
+            return Arc::clone(manager);
+        }
         let manager = self.managers.entry(space).or_insert_with(|| {
             let (memory, regions) = (self.memory.clone(), self.sparse_regions.clone());
             Arc::new(MemoryManager::new(memory, regions, space as usize))
@@ -503,12 +512,20 @@ impl MemoryManagers {
         if let Some(front) = state.memory_manager() {
             manager.follow(front);
         }
-        manager.clone()
+        let cloned = Arc::clone(manager);
+        self.last = Some((space, Arc::clone(&cloned)));
+        cloned
     }
 
     /// Takes over the mappings of address space `space`, which needs not be that of the bound channel: the old ones in
     /// `ModifyGPUMemory`, which comes before a change, and the new ones in [`nx2_gpu::Renderer::mappings_changed`].
     pub fn follow(&self, space: u32, front: front::MemoryManager<'_>) {
+        if let Some((last_space, ref manager)) = self.last
+            && last_space == space
+        {
+            manager.follow(front);
+            return;
+        }
         if let Some(manager) = self.managers.get(&space) {
             manager.follow(front);
         }
@@ -516,6 +533,9 @@ impl MemoryManagers {
 
     /// nvdrv closes the address space.
     pub fn close(&mut self, space: u32) {
+        if self.last.as_ref().is_some_and(|(last_space, _)| *last_space == space) {
+            self.last = None;
+        }
         self.managers.remove(&space);
     }
 }

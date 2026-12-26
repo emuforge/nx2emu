@@ -6,8 +6,10 @@
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+use crate::renderer_vulkan::FastHashSet;
 
 use super::device_memory_manager::DeviceTracker;
 use super::word_manager::{
@@ -68,7 +70,7 @@ pub struct MemoryTrackerBase {
     tracked_writes: [TrackedWrite; TRACKED_WRITE_RING_SIZE as usize],
     manager_pool: Vec<WordManager>,
     free_managers: VecDeque<u32>,
-    cached_pages: HashSet<u32>,
+    cached_pages: FastHashSet<u32>,
     synchronized_ranges: [(VAddr, VAddr); 64],
     synchronized_mask: u64,
     ever_synchronized_pages: Arc<PageFilter>,
@@ -88,7 +90,7 @@ impl MemoryTrackerBase {
             tracked_writes: [TrackedWrite::default(); TRACKED_WRITE_RING_SIZE as usize],
             manager_pool: Vec::new(),
             free_managers: VecDeque::new(),
-            cached_pages: HashSet::new(),
+            cached_pages: FastHashSet::default(),
             synchronized_ranges: [(0, 0); 64],
             synchronized_mask: 0,
             ever_synchronized_pages: Arc::new(PageFilter::new()),

@@ -32,9 +32,19 @@ pub trait DeviceTracker: Send + Sync {
 
 pub struct MaxwellDeviceMemoryManager {
     memory: DeviceMemory,
+    /// Direct base pointer and length of contiguous guest main memory (null in slow memory mode).
+    ram_base: *const u8,
+    ram_size: u64,
     /// The counts of all pages of the device's address space.
     cached_pages: Box<[AtomicU8]>,
 }
+
+// SAFETY: `ram_base` points into `memory.physical`'s immutable backing mapping, which stays
+// valid for the entire lifetime of `MaxwellDeviceMemoryManager`.
+unsafe impl Send for MaxwellDeviceMemoryManager {}
+// SAFETY: `ram_base` is read-only from `MaxwellDeviceMemoryManager` and backed by
+// `memory.physical`'s thread-safe guest RAM mapping.
+unsafe impl Sync for MaxwellDeviceMemoryManager {}
 
 fn range(addr: PAddr, size: u64) -> std::ops::Range<PAddr> {
     addr..PAddr(addr.0 + size)
@@ -44,9 +54,17 @@ impl MaxwellDeviceMemoryManager {
     /// The front end has the same `ranges`.
     #[must_use]
     pub fn new(memory: PhysicalMemory, ranges: Arc<DeviceRanges>) -> Self {
-        let pages = DEVICE_SPACE.max(memory.size()).div_ceil(DEVICE_PAGESIZE);
+        let mem_size = memory.size();
+        let (ram_base, ram_size) =
+            match usize::try_from(mem_size).ok().and_then(|len| memory.direct_ptr(PAddr(0), len)) {
+                Some(ptr) => (ptr, mem_size),
+                None => (std::ptr::null(), 0),
+            };
+        let pages = DEVICE_SPACE.max(mem_size).div_ceil(DEVICE_PAGESIZE);
         Self {
             memory: DeviceMemory { physical: memory, ranges },
+            ram_base,
+            ram_size,
             cached_pages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
         }
     }
@@ -73,6 +91,10 @@ impl MaxwellDeviceMemoryManager {
     #[inline(always)]
     #[must_use]
     pub fn get_direct_page_ptr(&self, page_addr: DAddr) -> Option<*const u8> {
+        if !self.ram_base.is_null() && page_addr + DEVICE_PAGESIZE <= self.ram_size {
+            // SAFETY: `page_addr + DEVICE_PAGESIZE <= self.ram_size` inside the main RAM mapping.
+            return Some(unsafe { self.ram_base.add(page_addr as usize) });
+        }
         let paddr = self.memory.ranges.place(page_addr)?;
         self.memory.physical.direct_ptr(paddr, DEVICE_PAGESIZE as usize)
     }
@@ -85,6 +107,12 @@ impl MaxwellDeviceMemoryManager {
     pub fn get_direct_ptr(&self, address: DAddr, size: usize) -> Option<*const u8> {
         if size == 0 {
             return None;
+        }
+        if !self.ram_base.is_null()
+            && address.checked_add(size as u64).is_some_and(|end| end <= self.ram_size)
+        {
+            // SAFETY: `[address .. address + size)` lies within the contiguous guest RAM mapping.
+            return Some(unsafe { self.ram_base.add(address as usize) });
         }
         let (place, len) = self.memory.ranges.find(address, size as u64);
         if len >= size as u64 {

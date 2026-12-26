@@ -633,6 +633,54 @@ impl Context<'_> {
         self.process_cb_bind(stage);
     }
 
+    /// Fast split-back dispatch for `Class::Threed` (`Maxwell3D::CallMethodBackExecutable`,
+    /// `maxwell_3d.cpp:728-785`): skips macro, front-side, and non-executable overhead and routes
+    /// hot executable methods directly to their handlers.
+    #[inline]
+    pub(crate) fn maxwell_3d_call_method_back(
+        &mut self,
+        method: usize,
+        method_argument: u32,
+        is_last_call: bool,
+    ) {
+        if method >= MACRO_REGISTERS_START
+            || self.channel.engines.maxwell_3d.executing_macro != 0
+            || method == reg_index::SHADOW_RAM_CONTROL
+        {
+            return self.maxwell_3d_call_method(method, method_argument, is_last_call, &mut []);
+        }
+        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        let argument = maxwell_3d.process_shadow_ram(method, method_argument);
+        if !is_method_executable(method) {
+            if maxwell_3d.regs.reg_array_fixed()[method] != argument {
+                self.maxwell_3d_process_dirty_registers(method, argument);
+            }
+            return;
+        }
+        self.maxwell_3d_process_dirty_registers(method, argument);
+        if method.wrapping_sub(CONST_BUFFER_DATA) < NUM_CB_DATA {
+            return self.process_cb_multi_data(&[argument]);
+        }
+        match method {
+            draw_manager::DRAW_BEGIN => self.draw_begin(),
+            draw_manager::DRAW_END => self.draw_end(1, false),
+            draw_manager::VERTEX_BUFFER_FIRST
+            | draw_manager::VERTEX_BUFFER_COUNT
+            | draw_manager::INDEX_BUFFER_FIRST => {}
+            reg_index::TOPOLOGY_OVERRIDE => {
+                nx2_fast_draw::break_(Reason::Method, method as u32);
+            }
+            0x904 => self.process_cb_bind(0),
+            0x90c => self.process_cb_bind(1),
+            0x914 => self.process_cb_bind(2),
+            0x91c => self.process_cb_bind(3),
+            0x924 => self.process_cb_bind(4),
+            _ => {
+                self.maxwell_3d_process_method_call(method, argument, method_argument, is_last_call)
+            }
+        }
+    }
+
     /// `Maxwell3D::CallMethod`.
     pub(crate) fn maxwell_3d_call_method(
         &mut self,

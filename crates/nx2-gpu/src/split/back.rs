@@ -363,6 +363,19 @@ impl BackState {
                                 );
                                 1
                             }
+                            Entry::Method {
+                                class: Class::Threed,
+                                method,
+                                argument,
+                                is_last_call,
+                            } => {
+                                context.maxwell_3d_call_method_back(
+                                    method.into(),
+                                    argument,
+                                    is_last_call,
+                                );
+                                1
+                            }
                             Entry::Method { class, method, argument, is_last_call } => {
                                 context.do_method(class, method.into(), argument, is_last_call);
                                 1
@@ -603,7 +616,7 @@ impl Context<'_> {
             nx2_fast_draw::break_unsplit(Reason::OtherEngine);
         }
         match class {
-            Class::Threed => self.maxwell_3d_call_method(method, argument, is_last_call, &mut []),
+            Class::Threed => self.maxwell_3d_call_method_back(method, argument, is_last_call),
             Class::Compute => {
                 self.kepler_compute_call_method(method, argument, is_last_call, &mut []);
             }

@@ -375,7 +375,7 @@ impl Context<'_> {
         }
     }
 
-    fn draw_begin(&mut self) {
+    pub(crate) fn draw_begin(&mut self) {
         let draw = self.channel.engines.maxwell_3d.regs.draw;
         if draw.instance_id() == draw::InstanceId::First {
             self.draw_deferred(false);
@@ -390,7 +390,7 @@ impl Context<'_> {
         self.draw_state().topology = draw.topology();
     }
 
-    fn draw_end(&mut self, instance_count: u32, force_draw: bool) {
+    pub(crate) fn draw_end(&mut self, instance_count: u32, force_draw: bool) {
         let Maxwell3D { regs, draw_manager, dirty, .. } = &mut self.channel.engines.maxwell_3d;
         let draw_state = &mut draw_manager.draw_state;
         match draw_state.draw_mode {

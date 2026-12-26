@@ -39,7 +39,7 @@ pub mod vk_state_tracker;
 pub mod vk_texture_cache;
 pub mod vk_update_descriptor;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 /// Fast non-cryptographic hasher (FxHash) for Vulkan handles and internal pipeline cache keys.
@@ -112,3 +112,4 @@ impl Hasher for FastHasher {
 }
 
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub(crate) type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastHasher>>;
