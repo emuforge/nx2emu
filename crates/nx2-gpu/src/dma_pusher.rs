@@ -498,10 +498,9 @@ impl Context<'_> {
             }
         }
         if let Some(split) = self.shared.split.as_deref_mut() {
-            split.defer(|context| {
-                context.shared.renderer.flush_commands();
-                context.release_fences(false);
-            });
+            split.ring.end_of_command_list();
+            let pos = split.ring.position();
+            split.writes.note_caches(pos);
             split.ring.publish();
             (self.shared.busy, self.shared.sent) = (true, true);
             return;

@@ -214,6 +214,12 @@ impl BackState {
                 Entry::Call(f) => f(self),
                 Entry::FastDrawBreak => nx2_fast_draw::break_unsplit(Reason::Call),
                 Entry::FastDrawSync => nx2_fast_draw::note_sync(),
+                Entry::EndOfCommandList => {
+                    self.gpu.shared.renderer.flush_commands();
+                    if self.view.has_unlanded_fences() != Some(false) {
+                        self.gpu.shared.renderer.release_fences(false);
+                    }
+                }
                 Entry::NoteOwedListWord { device, value } => {
                     self.gpu.shared.renderer.nx2_note_owed_list_word(device, value);
                 }
@@ -374,6 +380,13 @@ impl BackState {
                             }
                             Entry::EndOfMacro => {
                                 context.draw_deferred(false);
+                                1
+                            }
+                            Entry::EndOfCommandList => {
+                                context.shared.renderer.flush_commands();
+                                if self.view.has_unlanded_fences() != Some(false) {
+                                    context.release_fences(false);
+                                }
                                 1
                             }
                         };
@@ -562,6 +575,10 @@ impl Context<'_> {
                 maxwell_3d.draw_manager.add_deferred_instances(PrimitiveTopology(topology), count);
             }
             Entry::EndOfMacro => self.draw_deferred(false),
+            Entry::EndOfCommandList => {
+                self.shared.renderer.flush_commands();
+                self.release_fences(false);
+            }
             Entry::Call(_)
             | Entry::Channel(_)
             | Entry::FastDrawBreak

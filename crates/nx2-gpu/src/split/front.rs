@@ -1289,6 +1289,7 @@ impl Context<'_> {
             let qmd = inline.as_ref().map(|inline| &inline.qmd);
             split.signal(memory, space, address, argument, qmd)
         });
+        let had_signal = signalled.is_some();
         if let Some(signalled) = signalled {
             split.waits.add(
                 match &signalled {
@@ -1304,6 +1305,11 @@ impl Context<'_> {
             split.note_signalled(memory, &semaphores, signalled);
         }
         split.ring.set_publish_hold(false);
+        if had_signal {
+            // Publish compute QMD dispatches immediately so list-copy writers reach `draws` and
+            // `GPURender` without sitting in an unpublished front batch.
+            split.ring.publish();
+        }
     }
 
     /// Methods of the classes that have no front in the C++: they are only noted (`NoteEngineWrites`).
@@ -1383,6 +1389,9 @@ impl Context<'_> {
                                 },
                             );
                             split.note_placed_writer(memory, sem_addr, sem_size);
+                        }
+                        if dst_size != 0 || sem_size != 0 {
+                            split.ring.publish();
                         }
                         continue;
                     }

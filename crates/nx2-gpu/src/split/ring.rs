@@ -16,15 +16,19 @@ use crate::classes::Class;
 use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
-/// `PublishEvery`: entries that go over together while the back has something to do (matches
-/// Lichii `GpuSplit::PublishEvery = 64` for low semaphore/list sync latency).
-const TOGETHER: usize = 64;
-/// `PublishAfterWait`: the same for a back that waits for work.
-const AFTER_WAIT: usize = 8;
+/// `PublishEvery`: approximate 8-byte ring words that go over together while the back is busy
+/// (matches Lichii `GpuSplit::PublishEvery = 64` words: ~32 methods, ~64 state writes, or ~128 CB
+/// words for low compute/list-copy/semaphore latency).
+const PUBLISH_EVERY_WORDS: usize = 64;
+/// `PublishAfterWait`: words published immediately when the back is idle or right after a wait
+/// (matches Lichii `GpuSplit::PublishAfterWait = 8`).
+const AFTER_WAIT_WORDS: usize = 8;
+/// Initial entry vector capacity per batch.
+const INITIAL_BATCH_ENTRIES: usize = 32;
 /// Max state writes per batch before publishing.
-const STATE_WRITES_PUBLISH: usize = 256;
+const STATE_WRITES_PUBLISH: usize = 128;
 /// Max CB words per batch before publishing.
-const CB_WORDS_PUBLISH: usize = 256;
+const CB_WORDS_PUBLISH: usize = 128;
 /// Power-of-two number of batch slots in the SPSC ring (1024 slots x 64..256 entries gives
 /// ample burst headroom so `graphics` does not stall in `hand_over` while `draws` catches up,
 /// matching Lichii's 8 MiB ring).
@@ -88,6 +92,8 @@ pub(crate) enum Entry<T> {
     AddInstances { count: u32, topology: u32 },
     /// `FinishFrontMacro`: a macro of the 3D class that sent draws has ended.
     EndOfMacro,
+    /// Zero-alloc end-of-command-list flush + fence release (`dma_pusher.cpp:378-385`).
+    EndOfCommandList,
     /// Zero-alloc inline `nx2_fast_draw::break_unsplit(Reason::Call)`.
     FastDrawBreak,
     /// Zero-alloc inline `nx2_fast_draw::note_sync()`.
@@ -127,7 +133,7 @@ pub(crate) struct Batch<T> {
 impl<T> Default for Batch<T> {
     fn default() -> Self {
         Self {
-            entries: Vec::with_capacity(TOGETHER),
+            entries: Vec::with_capacity(INITIAL_BATCH_ENTRIES),
             words: Vec::new(),
             state_writes: Vec::with_capacity(STATE_WRITES_PUBLISH),
             cb_words: Vec::with_capacity(CB_WORDS_PUBLISH),
@@ -257,6 +263,11 @@ impl<T> Common<T> {
 /// The front's end. Positions count entries.
 pub(crate) struct Front<T> {
     batch: Batch<T>,
+    /// Approximate 8-byte ring words accumulated in `batch` since the last publish.
+    batch_words: usize,
+    /// Adaptive publish threshold in ring words (`8 -> 16 -> 32 -> 64`, matching Lichii
+    /// `GpuSplit::publish_every`).
+    publish_every: usize,
     /// Behind the last entry sent, handed over or not.
     position: u64,
     channel: Option<i32>,
@@ -278,6 +289,8 @@ pub(crate) fn ring<T>() -> (Front<T>, Back<T>) {
     let common = Arc::new(Common::<T>::new());
     let front = Front {
         batch: Batch::default(),
+        batch_words: 0,
+        publish_every: PUBLISH_EVERY_WORDS,
         position: 0,
         channel: None,
         write_seq: 0,
@@ -331,6 +344,11 @@ impl<T> Front<T> {
         self.push(Entry::EndOfMacro);
     }
 
+    /// Zero-alloc end-of-command-list flush + fence check (`dma_pusher.cpp:378-385`).
+    pub fn end_of_command_list(&mut self) {
+        self.push(Entry::EndOfCommandList);
+    }
+
     /// Zero-alloc fast draw break.
     pub fn fast_draw_break(&mut self) {
         self.push(Entry::FastDrawBreak);
@@ -365,11 +383,9 @@ impl<T> Front<T> {
         if self.publish_held {
             return;
         }
-        let count = self.batch.entries.len();
-        if count >= TOGETHER
-            || self.batch.state_writes.len() >= STATE_WRITES_PUBLISH
-            || self.batch.cb_words.len() >= CB_WORDS_PUBLISH
-            || (count >= AFTER_WAIT && self.common.is_idle.0.load(Ordering::Relaxed))
+        if self.batch_words >= self.publish_every
+            || (self.batch_words >= AFTER_WAIT_WORDS
+                && self.common.is_idle.0.load(Ordering::Relaxed))
         {
             self.publish();
         }
@@ -378,6 +394,7 @@ impl<T> Front<T> {
     fn push(&mut self, entry: Entry<T>) {
         self.batch.entries.push(entry);
         self.position += 1;
+        self.batch_words += 2;
         self.maybe_publish();
     }
 
@@ -414,9 +431,8 @@ impl<T> Front<T> {
                 *first_break_method = method_meta & 0xfff;
             }
             self.position += 1;
-            if !self.publish_held && self.batch.state_writes.len() >= STATE_WRITES_PUBLISH {
-                self.publish();
-            }
+            self.batch_words += 1;
+            self.maybe_publish();
             return;
         }
         let start = self.batch.state_writes.len() as u32;
@@ -424,6 +440,7 @@ impl<T> Front<T> {
         let mut dirty_bits = [0u64; 4];
         dirty_bits[d0 >> 6] |= 1u64 << (d0 & 63);
         dirty_bits[d1 >> 6] |= 1u64 << (d1 & 63);
+        self.batch_words += 1;
         self.push(Entry::StateBlock {
             start,
             count: 1,
@@ -456,9 +473,8 @@ impl<T> Front<T> {
             slot_last[slot] = word_idx;
             *count += 1;
             self.position += 1;
-            if !self.publish_held && self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
-                self.publish();
-            }
+            self.batch_words += usize::from((*count & 1) == 0);
+            self.maybe_publish();
             return;
         }
         let start = self.batch.cb_words.len() as u32;
@@ -508,12 +524,11 @@ impl<T> Front<T> {
                 }
                 *count += take as u16;
                 self.position += take as u64;
+                self.batch_words += take.div_ceil(2);
                 first_slot = first_slot.wrapping_add(take as u8) & 15;
                 base_offset = base_offset.wrapping_add(take as u32 * 4);
                 words = &words[take..];
-                if !self.publish_held && self.batch.cb_words.len() >= CB_WORDS_PUBLISH {
-                    self.publish();
-                }
+                self.maybe_publish();
                 continue;
             }
             let take = words.len().min(MAX_CB_BLOCK as usize);
@@ -535,6 +550,7 @@ impl<T> Front<T> {
                 draw_pending,
             });
             self.position += take as u64;
+            self.batch_words += 2 + take.div_ceil(2);
             first_slot = first_slot.wrapping_add(take as u8) & 15;
             base_offset = base_offset.wrapping_add(take as u32 * 4);
             words = &words[take..];
@@ -580,6 +596,7 @@ impl<T> Front<T> {
     /// `MultiMethod`.
     pub fn multi_method(&mut self, class: Class, method: usize, words: &[u32], pending: usize) {
         self.batch.words.extend_from_slice(words);
+        self.batch_words += words.len().div_ceil(2);
         let (count, pending) = (words.len() as u32, pending as u32);
         self.push(Entry::Multi { class, method: method as u16, count, pending });
     }
@@ -662,6 +679,8 @@ impl<T> Front<T> {
     }
 
     fn hand_over(&mut self) {
+        self.batch_words = 0;
+        self.publish_every = (self.publish_every * 2).min(PUBLISH_EVERY_WORDS);
         if self.common.is_gone.load(Ordering::Acquire) {
             self.batch.clear();
             return;
@@ -696,9 +715,12 @@ impl<T> Front<T> {
             return false;
         }
         // Arm `target` BEFORE publishing and spinning so the back publishes `consumed` mid-batch
-        // the instant it finishes `position` instead of waiting for the rest of a 256-entry batch.
+        // the instant it finishes `position` instead of waiting for the rest of a batch.
         self.common.target.0.store(position, Ordering::SeqCst);
         self.publish();
+        // Lichii `gpu_split.cpp:640`: ramp publish size back up from `AFTER_WAIT_WORDS` after
+        // waiting so the back restarts promptly with minimal starving latency.
+        self.publish_every = AFTER_WAIT_WORDS;
         let common = &self.common;
         let _reset = ResetTarget(&common.target.0);
         for _ in 0..FAST_SPIN_ITERS {
@@ -742,6 +764,7 @@ impl<T> Front<T> {
         let (send, answer) = channel();
         self.defer(move |state| _ = send.send(f(state)));
         self.publish();
+        self.publish_every = AFTER_WAIT_WORDS;
         answer.recv().ok()
     }
 
@@ -767,6 +790,7 @@ impl<T> Front<T> {
     ) -> Option<R> {
         let (send, answer) = channel();
         self.urge(after, move |state| _ = send.send(f(state)));
+        self.publish_every = AFTER_WAIT_WORDS;
         answer.recv().ok()
     }
 
@@ -867,9 +891,14 @@ impl<T> Back<T> {
     /// Parks on the condition variable after [`Self::spin_for_next`] returned `None` (and the
     /// caller ran its post-spin idle hook). Always clears `is_idle` on return.
     pub fn park_for_next(&mut self, wait: Option<Duration>, spin_start: Instant) -> Next<T> {
-        if let Some(next) = self.try_next() {
-            self.common.is_idle.0.store(false, Ordering::Relaxed);
-            return next;
+        // Lichii `gpu_split.cpp:2400-2409`: brief post-flush spin so a front waking right after
+        // our idle hook can publish its next 8-word batch without a kernel futex round-trip.
+        for _ in 0..FAST_SPIN_ITERS {
+            if let Some(next) = self.try_next() {
+                self.common.is_idle.0.store(false, Ordering::Relaxed);
+                return next;
+            }
+            std::hint::spin_loop();
         }
         {
             let common = &self.common;
@@ -1034,6 +1063,7 @@ mod tests {
                         Entry::CbBind { raw_config, .. } => seen.push(raw_config),
                         Entry::AddInstances { count, .. } => seen.push(count),
                         Entry::EndOfMacro
+                        | Entry::EndOfCommandList
                         | Entry::FastDrawBreak
                         | Entry::FastDrawSync
                         | Entry::NoteOwedListWord { .. }
