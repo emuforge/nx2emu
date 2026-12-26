@@ -6180,7 +6180,7 @@ impl GraphicsPipeline {
                     sampled,
                     attachment,
                     desc.type_,
-                    self.depth_feedback,
+                    depth_feedback,
                 );
                 if snapshot != vk::ImageView::null() {
                     *resolved_depth_feedback = true;

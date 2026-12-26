@@ -1238,9 +1238,36 @@ impl BufferCache {
 
 /// Read downloads in guest memory, and the copies of the GPU's engines.
 impl BufferCache {
+    /// Disarms `ON_CARD` read traps on unaliased pages in `[start, end)` that have no remaining
+    /// GPU-modified buffer bytes, GPU-modified images, or owed list words.
+    fn disarm_clean_pages(&mut self, runtime: &Runtime<'_>, start: DAddr, end: DAddr) {
+        let images_active =
+            self.image_async_downloads.as_ref().is_some_and(|c| c.load(Ordering::Acquire) != 0);
+        let last = align_up(end, DEVICE_PAGESIZE);
+        let mut page = align_down(start, DEVICE_PAGESIZE);
+        while page < last {
+            if !self.gpu_modified_ranges.intersects(page, DEVICE_PAGESIZE) {
+                self.memory_tracker.unmark_region_as_gpu_modified(page, DEVICE_PAGESIZE);
+                if !images_active
+                    && !self
+                        .image_gpu_modified
+                        .as_ref()
+                        .is_some_and(|f| f.any(page, DEVICE_PAGESIZE))
+                    && !runtime.nx2_owes(page, DEVICE_PAGESIZE)
+                    && self
+                        .device_memory
+                        .disarm_read_traps_if_unaliased(page, DEVICE_PAGESIZE as usize)
+                {
+                    self.read_trapped_ranges.subtract(page, DEVICE_PAGESIZE);
+                }
+            }
+            page += DEVICE_PAGESIZE;
+        }
+    }
+
     /// Writes the read downloads up to `tick` to guest memory, oldest first (the host GPU past
     /// `tick`).
-    pub fn write_read_downloads(&mut self, _runtime: &mut Runtime<'_>, tick: u64) {
+    pub fn write_read_downloads(&mut self, runtime: &mut Runtime<'_>, tick: u64) {
         for download in &mut self.read_downloads {
             if !Self::resolve_pending_read_download(download) {
                 break;
@@ -1351,16 +1378,11 @@ impl BufferCache {
                 self.gpu_modified_ranges.subtract(start, end - start);
             }
             // As a synchronous download leaves them: pages without GPU-modified bytes left are
-            // clean in the tracker too.
+            // clean in the tracker too. Also disarm `ON_CARD` read traps on unaliased pages with
+            // no remaining GPU-modified image or owed list words so the guest CPU does not fault
+            // and drain `GPURender` on pages already landed in guest memory.
             for &(start, end) in clean.iter().chain(&speculative) {
-                let last = align_up(end, DEVICE_PAGESIZE);
-                let mut page = align_down(start, DEVICE_PAGESIZE);
-                while page < last {
-                    if !self.gpu_modified_ranges.intersects(page, DEVICE_PAGESIZE) {
-                        self.memory_tracker.unmark_region_as_gpu_modified(page, DEVICE_PAGESIZE);
-                    }
-                    page += DEVICE_PAGESIZE;
-                }
+                self.disarm_clean_pages(runtime, start, end);
             }
             // Freed by tick_frame.
             if !download.copies.is_empty() {
@@ -2650,6 +2672,7 @@ impl BufferCache {
                 let data = &bytes[from..from + (end - start) as usize];
                 self.write_downloaded_memory(&cpu_written, start, data);
                 self.gpu_modified_ranges.subtract(start, end - start);
+                self.disarm_clean_pages(runtime, start, end);
             }
         }
         self.async_buffers_death_ring.push_back(async_buffer);

@@ -539,7 +539,7 @@ macro_rules! pipelines {
 
 /// `submission_policy.h`
 pub mod submission_policy {
-    pub const DEFAULT_NATIVE_BUDGET: u32 = 128;
+    pub const DEFAULT_NATIVE_BUDGET: u32 = 512;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Action {
@@ -2073,6 +2073,10 @@ impl RasterizerVulkan {
                 compute_pass_descriptor_queue: Some(&mut compute_pass_descriptor_queue),
                 descriptor_pool: Some(&mut descriptor_pool),
             },
+        );
+        buffer_cache.set_image_read_trap_guards(
+            Arc::clone(&texture_cache.gpu_modified_page_filter),
+            Arc::clone(&texture_cache.async_overlap_download_count),
         );
         let mut uncommitted_operations = OperationList::new();
         let mut query_cache_runtime = QueryCacheRuntime::new(&mut QueryContext {

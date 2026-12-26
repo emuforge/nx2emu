@@ -14,11 +14,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nx2_types::PAddr;
+
+use crate::page_filter::ActivePageFilter;
 
 use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
@@ -995,6 +997,8 @@ pub struct BufferCache {
     pub(super) uncommitted_gpu_modified_ranges: RangeSet,
 
     pub(super) read_trapped_ranges: ReadTrapTracker,
+    pub(super) image_gpu_modified: Option<Arc<ActivePageFilter>>,
+    pub(super) image_async_downloads: Option<Arc<AtomicUsize>>,
     /// Ranges the guest CPU read after GPU writes. A read that must flush downloads the GPU writes
     /// in all of them, so the reads that usually follow it find nothing left to flush.
     pub(super) cpu_read_ranges: RangeSet,
@@ -1979,6 +1983,15 @@ impl BufferCache {
         self.arm_read_traps(device_addr, size);
     }
 
+    pub fn set_image_read_trap_guards(
+        &mut self,
+        image_gpu_modified: Arc<ActivePageFilter>,
+        image_async_downloads: Arc<AtomicUsize>,
+    ) {
+        self.image_gpu_modified = Some(image_gpu_modified);
+        self.image_async_downloads = Some(image_async_downloads);
+    }
+
     /// GPU writes that are not downloaded at fences: trap the guest CPU's next read of their pages,
     /// which flushes them on demand (or marks them Preflushable with preflushing enabled).
     pub(super) fn arm_read_traps(&mut self, device_addr: DAddr, size: u64) {
@@ -2042,6 +2055,8 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         memory_tracker: MemoryTrackerBase::new(tracker),
         uncommitted_gpu_modified_ranges: RangeSet::default(),
         read_trapped_ranges: ReadTrapTracker::default(),
+        image_gpu_modified: None,
+        image_async_downloads: None,
         cpu_read_ranges: RangeSet::default(),
         download_cpu_read_ranges: false,
         gpu_modified_ranges: RangeSet::default(),

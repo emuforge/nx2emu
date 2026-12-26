@@ -143,6 +143,62 @@ fn is_newer_maxwell_write(image: &ImageBase, tick: u64) -> bool {
         && (image.flags & (ImageFlagBits::Remapped | ImageFlagBits::GuestReplacedContents)).none()
 }
 
+fn stencil_op_is_keep(op: crate::maxwell_3d::regs::stencil_op::Op) -> bool {
+    op == crate::maxwell_3d::regs::stencil_op::Op::Keep_D3D
+        || op == crate::maxwell_3d::regs::stencil_op::Op::Keep_GL
+}
+
+fn stencil_can_write(regs: &crate::maxwell_3d::regs::Regs) -> bool {
+    if regs.stencil_enable == 0 {
+        return false;
+    }
+    let front = regs.stencil_front_mask != 0
+        && (!stencil_op_is_keep(regs.stencil_front_op.fail)
+            || !stencil_op_is_keep(regs.stencil_front_op.zfail)
+            || !stencil_op_is_keep(regs.stencil_front_op.zpass));
+    if front {
+        return true;
+    }
+    regs.stencil_two_side_enable != 0
+        && regs.stencil_back_mask != 0
+        && (!stencil_op_is_keep(regs.stencil_back_op.fail)
+            || !stencil_op_is_keep(regs.stencil_back_op.zfail)
+            || !stencil_op_is_keep(regs.stencil_back_op.zpass))
+}
+
+fn depth_target_is_modified(regs: &crate::maxwell_3d::regs::Regs, is_clear: bool) -> bool {
+    if is_clear {
+        regs.clear_surface.z() != 0 || regs.clear_surface.s() != 0
+    } else {
+        regs.depth_write_enabled != 0 || stencil_can_write(regs)
+    }
+}
+
+fn color_target_is_modified(
+    regs: &crate::maxwell_3d::regs::Regs,
+    index: usize,
+    is_clear: bool,
+) -> bool {
+    if is_clear {
+        let s = regs.clear_surface;
+        (s.r() | s.g() | s.b() | s.a()) != 0 && s.rt() as usize == index
+    } else if regs.color_mask_common != 0 {
+        let mask = &regs.color_mask[0];
+        (mask.r() | mask.g() | mask.b() | mask.a()) != 0
+    } else {
+        let count = (regs.rt_control.count() as usize).min(NUM_RT);
+        for slot in 0..count {
+            if regs.rt_control.map(slot) as usize == index {
+                let mask = &regs.color_mask[slot];
+                if (mask.r() | mask.g() | mask.b() | mask.a()) != 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Game-agnostic mode for Switch 2 hinted Maxwell-GOB texture layouts (`load_store_hint`):
 /// - `0` / `off`: disabled (only BC7 and cube-arrays handled in `ImageInfo::from_tic`)
 /// - `1` / `standard`: standard hinted Maxwell-GOB formats with full native GPU provenance tracking
@@ -866,6 +922,7 @@ impl TextureCache {
             virtual_invalid_space: 0,
             join_writeback_reuses: 0,
             async_overlap_downloads: VecDeque::new(),
+            async_overlap_download_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             async_overlap_cancels: 0,
             join_writebacks: 0,
             join_writeback_images: 0,
@@ -1075,6 +1132,10 @@ impl TextureCache {
                     address_space: download.address_space,
                     gob_view: false,
                 });
+                self.async_overlap_download_count.store(
+                    self.async_overlap_downloads.len(),
+                    std::sync::atomic::Ordering::Release,
+                );
             }
             return;
         }
@@ -1236,6 +1297,8 @@ impl TextureCache {
             }
             // Out of the queue while it lands. Nothing below looks for it there.
             let mut download = self.async_overlap_downloads.pop_front().expect("not empty");
+            self.async_overlap_download_count
+                .store(self.async_overlap_downloads.len(), std::sync::atomic::Ordering::Release);
             if let (false, Some(memory)) = (download.cancelled, memory) {
                 let end = cpu_addr + size;
                 let _landing = DownloadLanding::new(cpu_addr, end, Source::TextureCache);
@@ -1374,6 +1437,8 @@ impl TextureCache {
             address_space: source.address_space,
             gob_view: true,
         });
+        self.async_overlap_download_count
+            .store(self.async_overlap_downloads.len(), std::sync::atomic::Ordering::Release);
         self.note_overlap_writeback(&source, false, source.modification_tick);
         self.join_writebacks += 1;
         self.join_writeback_images += 1;
@@ -1585,6 +1650,10 @@ impl TextureCache {
                     address_space: overlap.address_space,
                     gob_view: false,
                 });
+                self.async_overlap_download_count.store(
+                    self.async_overlap_downloads.len(),
+                    std::sync::atomic::Ordering::Release,
+                );
                 self.note_overlap_writeback(&overlap, false, overlap.modification_tick);
             }
             self.join_writebacks += 1;
@@ -2812,7 +2881,7 @@ impl TextureCache {
             return;
         }
         let regs = &maxwell3d.regs;
-        let writes_depth_stencil = regs.depth_write_enabled != 0 || regs.stencil_enable != 0;
+        let writes_depth_stencil = regs.depth_write_enabled != 0 || stencil_can_write(regs);
         self.barrier_feedback_loop(runtime, views, bound_view_serial, skip_depth_barrier);
         if writes_depth_stencil {
             self.feedback_depth_dirty = true;
@@ -3157,16 +3226,20 @@ impl TextureCache {
         maxwell3d: &Maxwell3D,
         is_clear: bool,
     ) {
+        let regs = &maxwell3d.regs;
         for index in 0..NUM_RT {
             let color_buffer_id = self.render_targets.color_buffer_ids[index];
+            let is_mod = color_target_is_modified(regs, index, is_clear);
             let full_clear =
-                is_clear && self.is_full_clear(maxwell3d, color_buffer_id, index as u32);
-            self.prepare_image_view(runtime, color_buffer_id, true, full_clear);
+                is_clear && is_mod && self.is_full_clear(maxwell3d, color_buffer_id, index as u32);
+            self.prepare_image_view(runtime, color_buffer_id, is_mod, full_clear);
         }
         let depth_buffer_id = self.render_targets.depth_buffer_id;
-        let full_clear =
-            is_clear && self.is_full_clear(maxwell3d, depth_buffer_id, CLEAR_DEPTH_SLOT);
-        self.prepare_image_view(runtime, depth_buffer_id, true, full_clear);
+        let depth_mod = depth_target_is_modified(regs, is_clear);
+        let full_clear = is_clear
+            && depth_mod
+            && self.is_full_clear(maxwell3d, depth_buffer_id, CLEAR_DEPTH_SLOT);
+        self.prepare_image_view(runtime, depth_buffer_id, depth_mod, full_clear);
         if is_clear {
             self.note_cleared_whole(maxwell3d);
         }
@@ -3221,16 +3294,32 @@ impl TextureCache {
                 while mask != 0 {
                     let index = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    let image_id = if index < NUM_RT {
-                        self.rt_image_id[index]
+                    let (image_id, is_mod) = if index < NUM_RT {
+                        (
+                            self.rt_image_id[index],
+                            color_target_is_modified(&maxwell3d.regs, index, false),
+                        )
                     } else {
-                        self.rt_depth_image_id
+                        (self.rt_depth_image_id, depth_target_is_modified(&maxwell3d.regs, false))
                     };
                     if !image_id.is_valid() || image_id == NULL_IMAGE_ID {
                         continue;
                     }
                     let image = &mut self.slot_images[image_id];
-                    if (image.flags & rt_fast_mask) == ImageFlagBits::GpuModified
+                    if !is_mod {
+                        if (image.flags
+                            & (ImageFlagBits::CpuModified | ImageFlagBits::GuestReplacedContents))
+                            .none()
+                            && image.newest_alias_tick <= image.modification_tick
+                        {
+                            if image.last_lru_tick != self.frame_tick {
+                                image.last_lru_tick = self.frame_tick;
+                                self.lru_cache.touch(image.lru_index, self.frame_tick);
+                            }
+                        } else {
+                            self.prepare_image(runtime, image_id, false, false);
+                        }
+                    } else if (image.flags & rt_fast_mask) == ImageFlagBits::GpuModified
                         && !image.info.forced_flushed
                         && image.aliased_images.is_empty()
                         && image.overlapping_images.is_empty()

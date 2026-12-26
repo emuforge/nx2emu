@@ -197,6 +197,24 @@ impl MaxwellDeviceMemoryManager {
         }
     }
 
+    /// Disarms read traps (`ON_CARD`) for a page-aligned range when every page maps directly to
+    /// main memory with no sparse device-address alias that could still be GPU-written.
+    pub fn disarm_read_traps_if_unaliased(&self, addr: DAddr, size: usize) -> bool {
+        let end = addr.saturating_add(size as u64);
+        let mut cur = addr;
+        while cur < end {
+            let Some(paddr) = self.memory.ranges.place(cur) else {
+                return false;
+            };
+            if paddr.0 != cur || !self.memory.ranges.device_addresses(paddr).is_empty() {
+                return false;
+            }
+            cur += DEVICE_PAGESIZE;
+        }
+        self.memory.physical.tracker().clear_gpu_written(range(PAddr(addr), size as u64));
+        true
+    }
+
     /// Calls `f` with each watched page the guest wrote, by every device address that it has. The page is not watched until
     /// `watch_cached`, or until a cache tracks it anew.
     pub fn take_all_written(&self, mut f: impl FnMut(DAddr)) {
