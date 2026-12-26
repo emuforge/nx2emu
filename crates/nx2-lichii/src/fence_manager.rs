@@ -559,7 +559,18 @@ impl FenceManager {
         should_flush |=
             rasterizer.query_cache.has_uncommitted_flushes(&mut rasterizer.query_cache_runtime);
         queries!(rasterizer, commit_async_flushes());
-        if !should_flush
+        // Under `delay_fence` (`GPU accuracy: High`, fence-flagged query reports, or forced waits),
+        // never complete inline or create a stubbed fence while commands are recorded or still
+        // executing on the host GPU; otherwise a posted fence on `GPURender` can release a guest
+        // syncpoint at recording time before the host GPU finishes reading dynamic buffers.
+        let gpu_has_in_flight_work = rasterizer.scheduler.recorded_since_submit()
+            || rasterizer.scheduler.has_flush_pending()
+            || {
+                let cur = rasterizer.scheduler.current_tick();
+                cur > 1 && !rasterizer.scheduler.is_free(cur - 1)
+            };
+        let must_wait_for_gpu = should_flush || (delay_fence && gpu_has_in_flight_work);
+        if !must_wait_for_gpu
             && committed_flushes == 0
             && !forced_wait
             && let Some(mut inline_ops) = rasterizer.fence_manager.take_inline_operations()
@@ -574,7 +585,7 @@ impl FenceManager {
             rasterizer.invalidate_gpu_cache();
             return;
         }
-        let mut new_fence = Fence::new(!should_flush);
+        let mut new_fence = Fence::new(!must_wait_for_gpu);
         let mut func = Some(func);
         let manager = &mut rasterizer.fence_manager;
         if delay_fence {
