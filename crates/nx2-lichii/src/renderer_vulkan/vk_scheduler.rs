@@ -2782,6 +2782,13 @@ impl Scheduler {
         true
     }
 
+    /// Whether any lent `BufferArena` commands are waiting to be flushed.
+    #[must_use]
+    #[inline]
+    pub const fn has_pending_arena(&self) -> bool {
+        self.arena_pending
+    }
+
     /// Flushes any pending lent `BufferArena` commands before `GPUBack` begins collecting unlent
     /// packets so `ArenaPlayer::queued` and `ArenaClock` never run out of order.
     pub fn flush_pending_arena(&mut self) {

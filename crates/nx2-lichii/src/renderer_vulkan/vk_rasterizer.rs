@@ -2462,9 +2462,19 @@ impl RasterizerVulkan {
         self.render_follower.as_ref().is_some_and(|host| host.sender.pending())
     }
 
-    /// Waits for `"GPURender"` to finish all in-flight unlent packets (fast atomic check when idle).
+    /// Waits for `"GPURender"` to finish all in-flight unlent packets (fast local check when already drained).
     #[inline]
     pub fn drain_render_follower(&mut self) {
+        // Every post to `render_follower` sets `render_flush_active = true` on `GPUBack` before
+        // enqueueing, and `drain_render_follower` clears it with `SeqCst` and synchronizes
+        // `render_wake_lock`. If it is already false with no pending channel/invalidation flags,
+        // `GPURender` is already idle and nothing needs synchronization.
+        if !self.render_flush_active.load(Ordering::Relaxed)
+            && self.pending_channel_flags.is_null()
+            && !self.render_back_invalidation_pending
+        {
+            return;
+        }
         self.render_flush_active.store(false, Ordering::SeqCst);
         if let Some(host) = &self.render_follower
             && host.sender.pending()
@@ -2617,7 +2627,9 @@ impl RasterizerVulkan {
         if writes.is_empty() {
             return;
         }
-        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+        if self.scheduler.has_pending_arena()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
             self.scheduler.flush_pending_arena();
         }
         if !self.render_flush_active.load(Ordering::Relaxed) {
@@ -2981,6 +2993,9 @@ impl RasterizerVulkan {
     }
 
     fn service_render_wake_idle(&mut self, before_sleep: bool) {
+        if !self.render_flush_active.load(Ordering::Acquire) {
+            return;
+        }
         let wake_lock = Arc::clone(&self.render_wake_lock);
         let _guard = wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.render_flush_active.load(Ordering::Acquire) {
@@ -3798,7 +3813,9 @@ impl RasterizerVulkan {
                 // Guest bytes are already written; inline_buffer_half is idempotent on guest RAM.
                 return false;
             }
-            if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+            if self.scheduler.has_pending_arena()
+                && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+            {
                 self.scheduler.flush_pending_arena();
             }
             self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
@@ -4129,7 +4146,9 @@ impl RasterizerVulkan {
             }
         }
 
-        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+        if self.scheduler.has_pending_arena()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
             self.scheduler.flush_pending_arena();
         }
         self.buffer_cache.apply_deleted_flags(channel.maxwell3d);
@@ -4501,7 +4520,9 @@ impl RasterizerVulkan {
             return true;
         }
 
-        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+        if self.scheduler.has_pending_arena()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
             self.scheduler.flush_pending_arena();
         }
         if !self.render_flush_active.load(Ordering::Relaxed) {
@@ -4621,7 +4642,9 @@ impl RasterizerVulkan {
             return false;
         };
 
-        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+        if self.scheduler.has_pending_arena()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
             self.scheduler.flush_pending_arena();
         }
         self.buffer_cache.compute_launch = ComputeLaunch::from(&*channel.kepler_compute);
@@ -8130,7 +8153,9 @@ impl RasterizerVulkan {
         {
             return false;
         }
-        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+        if self.scheduler.has_pending_arena()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
             self.scheduler.flush_pending_arena();
         }
         let is_wide = self.takes_wide_grids();
@@ -8202,7 +8227,9 @@ impl RasterizerVulkan {
                 }
             }
         }
-        if !self.render_follower.as_ref().is_some_and(|h| h.sender.pending()) {
+        if self.scheduler.has_pending_arena()
+            && !self.render_follower.as_ref().is_some_and(|h| h.sender.pending())
+        {
             self.scheduler.flush_pending_arena();
         }
         let guest_word = self.device_memory.read_u32(device_addr);

@@ -3102,7 +3102,15 @@ impl BufferCache {
         let reuse_enabled = uniform_stream_reuse_enabled();
         let uniform_alignment = runtime.get_uniform_buffer_alignment();
         let uniform_align_pow2 = uniform_alignment <= 1 || uniform_alignment.is_power_of_two();
-        let cur_tick = runtime.current_tick();
+        let mut cur_tick: Option<u64> = None;
+        let (stage_uniforms, stage_sizes) = {
+            let cs = &self.channel_storage[channel_id];
+            (
+                cs.uniform_buffers[stage],
+                cs.uniform_buffer_sizes.as_ref().expect("the pipeline set them")[stage],
+            )
+        };
+        let deferred_clean = self.uniform_keep.deferred_clean[stage];
         let mut deferred_mask = 0u32;
         let mut last_bound_size = 0u32;
         let mut cache_hits = 0u32;
@@ -3112,14 +3120,8 @@ impl BufferCache {
         for index in enabled_bits(mask) {
             if index != 17 {
                 let slot = index as usize;
-                let (binding, shader_size) = {
-                    let cs = &self.channel_storage[channel_id];
-                    (
-                        cs.uniform_buffers[stage][slot],
-                        cs.uniform_buffer_sizes.as_ref().expect("the pipeline set them")[stage]
-                            [slot],
-                    )
-                };
+                let binding = stage_uniforms[slot];
+                let shader_size = stage_sizes[slot];
                 let size = binding.size.min(shader_size);
                 let device_addr = binding.device_addr;
                 let bytes = u64::from(size);
@@ -3127,10 +3129,10 @@ impl BufferCache {
                 // Fast keep path: when nothing since the previous draw modified this slot's
                 // binding or guest bytes, rebind GPURender's existing StreamUniformRef without
                 // reading guest memory or copying through RenderInlineRing.
-                if reuse_enabled
+                if ((deferred_clean >> index) & 1) != 0
+                    && reuse_enabled
                     && has_host_buffer
                     && shader_size != 0x1_0000
-                    && ((self.uniform_keep.deferred_clean[stage] >> index) & 1) != 0
                     && self.uniform_keep.ranges[stage][slot] == (device_addr, size)
                     && self.uniform_keep.deferred_bound_sizes[stage][slot] == size
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
@@ -3174,10 +3176,11 @@ impl BufferCache {
                                 offset % uniform_alignment == 0
                             };
                         if aligned {
+                            let tick = *cur_tick.get_or_insert_with(|| runtime.current_tick());
                             let buffer = &mut self.slot_buffers[binding.buffer_id];
-                            if !memo.usage_marked || memo.tick != cur_tick {
+                            if !memo.usage_marked || memo.tick != tick {
                                 buffer.mark_usage(runtime, u64::from(offset), bytes);
-                                memo.tick = cur_tick;
+                                memo.tick = tick;
                                 memo.usage_marked = true;
                             }
                             self.uniform_bind_memo[stage][slot] = memo;
