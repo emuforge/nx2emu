@@ -203,6 +203,10 @@ pub(crate) struct Writes {
     synced_writer: u64,
     /// `last_sync_position`.
     sync: u64,
+    /// Last single-granule `fine` note `(granule, position)` to skip repeated per-word notes
+    /// within the same 256-byte granule at the same coalesced ring position (`CONST_BUFFER_DATA`).
+    last_fine_granule: u64,
+    last_fine_pos: u64,
     semaphores: SemaphoreMap,
     mirror_semaphores: SemaphoreMap,
 }
@@ -230,6 +234,8 @@ impl Default for Writes {
             writer: 0,
             synced_writer: 0,
             sync: 0,
+            last_fine_granule: u64::MAX,
+            last_fine_pos: 0,
             semaphores: SemaphoreMap::default(),
             mirror_semaphores: SemaphoreMap::default(),
         }
@@ -247,7 +253,16 @@ impl Writes {
         if at.checked_add(size).is_none() || size > COARSE.2 {
             self.note_anywhere(position);
         } else if size <= FINE.2 {
+            let g0 = at >> FINE.0;
+            let g1 = (at + size - 1) >> FINE.0;
+            if g0 == g1 && g0 == self.last_fine_granule && position <= self.last_fine_pos {
+                return;
+            }
             self.fine.note(at, size, position);
+            if g0 == g1 {
+                self.last_fine_granule = g0;
+                self.last_fine_pos = position;
+            }
         } else {
             self.coarse.note(at, size, position);
         }

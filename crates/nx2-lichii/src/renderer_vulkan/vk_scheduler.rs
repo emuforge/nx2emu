@@ -1877,8 +1877,8 @@ impl Scheduler {
     /// outside a render pass. Called by the recording thread before starting a draw or dispatch,
     /// or after recording list copies.
     pub fn idle_gpu_awaits_work(&mut self, _pass_ending: bool) -> bool {
-        // Keep an idle GPU fed without chopping high-draw-count frames into 50+ micro-submits/frame.
-        const AGE: Duration = Duration::from_micros(400);
+        // Keep an idle GPU fed without chopping high-draw-count frames into dozens of micro-submits.
+        const AGE: Duration = Duration::from_micros(1500);
         // Never chop an active render pass (Lichii `vk_scheduler.cpp:285`). A deferred clear
         // belongs to the next pass.
         if self.state.renderpass != vk::RenderPass::null()
