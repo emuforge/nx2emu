@@ -3254,6 +3254,14 @@ impl GraphicsPipeline {
             handle_constant_buffers: handles.constant_buffers,
             handle_ranges: handles.ranges,
         });
+        let has_2d_frag_texture = shared.stage_infos[4].texture_descriptors.iter().any(|d| {
+            matches!(
+                d.type_,
+                TextureType::Color2D | TextureType::ColorArray2D | TextureType::Color2DRect
+            )
+        });
+        let depth_feedback =
+            if has_2d_frag_texture { DepthFeedback::Capture } else { DepthFeedback::None };
         let build = Arc::new(PipelineBuild::new(build_queue, task, emit));
         Ok(Self {
             shared,
@@ -3266,7 +3274,7 @@ impl GraphicsPipeline {
             mapped_pointers: Default::default(),
             last_use_frame: 0,
             used: false,
-            depth_feedback: DepthFeedback::None,
+            depth_feedback,
             enabled_uniform_buffer_masks,
             uniform_buffer_sizes,
             separate_set_layout,

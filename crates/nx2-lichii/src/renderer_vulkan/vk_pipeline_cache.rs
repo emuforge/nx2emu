@@ -930,7 +930,6 @@ struct AsyncRuntimeBuild {
     gpu_setup_us: Duration,
     translate_wait: Duration,
     keep_pointers: evicted_pointer_slots::Slots,
-    depth_feedback: DepthFeedback,
     snapshot_bytes: usize,
     evicted: bool,
     /// What the job has and leaves. In C++ it writes into the entry.
@@ -1801,6 +1800,7 @@ impl PipelineCache {
             && self.current_pipeline.is_some()
             && !self.vertex_input_lent
             && !mesh_draw
+            && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
             && self.base.stages_clean(maxwell3d, &bound_memory!(caches, gpu_memory))
         {
             return self.use_current(caches, maxwell3d);
@@ -1872,7 +1872,9 @@ impl PipelineCache {
         let mut flushed = false;
         if key_unchanged
             && let Some(ptr) = self.current_pipeline
-            && (mesh_draw || !self.vertex_input_lent)
+            && !mesh_draw
+            && !self.vertex_input_lent
+            && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
         {
             let bound = BoundMemoryManager {
                 memory: gpu_memory,
@@ -1919,7 +1921,8 @@ impl PipelineCache {
         }
         if key_unchanged
             && let Some(ptr) = self.current_pipeline
-            && (mesh_draw || !self.vertex_input_lent)
+            && !mesh_draw
+            && !self.vertex_input_lent
             && hashes == self.graphics_key.unique_hashes
             && can_keep_draw_color_formats(&maxwell3d.regs, &self.graphics_key.state.color_formats)
         {
@@ -3997,7 +4000,8 @@ impl PipelineCache {
                     && unused(pipeline)
                 {
                     keys.push(*key);
-                    last_uses.push(if pipeline.was_used() { last_use_of(pipeline) } else { 0 });
+                    let last_use = last_use_of(pipeline);
+                    last_uses.push(if pipeline.was_used() || last_use != 0 { last_use } else { 0 });
                 }
             }
             for index in pipelines_to_evict(&last_uses, built, kept) {
@@ -4009,7 +4013,10 @@ impl PipelineCache {
                 let Some(pipeline) = pipeline.as_ref().filter(|pipeline| unused(pipeline)) else {
                     continue;
                 };
-                if !pipeline.was_used() && kept_prebuilt < MAX_UNUSED_PREBUILT_PIPELINES {
+                if !pipeline.was_used()
+                    && last_use_of(pipeline) == 0
+                    && kept_prebuilt < MAX_UNUSED_PREBUILT_PIPELINES
+                {
                     kept_prebuilt += 1;
                     continue;
                 }
@@ -5671,7 +5678,6 @@ impl PipelineCache {
                 gpu_setup_us,
                 translate_wait: Duration::ZERO,
                 keep_pointers: keep_pointers.cloned().unwrap_or_default(),
-                depth_feedback: DepthFeedback::None,
                 snapshot_bytes,
                 evicted,
                 result,
@@ -5721,10 +5727,7 @@ impl PipelineCache {
             }
             return None;
         }
-        let mut pipeline = result.pipeline;
-        if let Some(pipeline) = &mut pipeline {
-            pipeline.set_depth_feedback(entry.depth_feedback);
-        }
+        let pipeline = result.pipeline;
         let built = self.cache_graphics_pipeline(&entry.key, pipeline);
         if let Some(mut environments) = result.environments {
             for env in environments.envs.iter_mut().flatten() {
