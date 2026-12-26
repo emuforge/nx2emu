@@ -145,10 +145,15 @@ pub fn catch() {
     });
 }
 
-/// Calls `run`, which runs generated code, with the handler knowing of it. Gives its result, and where the code has stopped.
-pub fn with(running: &Running, run: impl FnOnce() -> u64) -> (u64, Option<Stopped>) {
+/// Calls `run`, which runs generated code, with the handler knowing of it.
+pub fn with<R>(running: &Running, run: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RUNNING.set(std::ptr::null());
+        }
+    }
     RUNNING.set((&raw const *running).cast());
-    let exit = run();
-    RUNNING.set(std::ptr::null());
-    (exit, running.stopped.take())
+    let _reset = Reset;
+    run()
 }

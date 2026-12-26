@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Relaxed, SeqCst},
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
@@ -74,11 +74,12 @@ impl Table {
     }
 
     /// The code for an address. The core is inside from then on.
+    #[inline]
     pub fn find(&self, pc: u64) -> Option<usize> {
         self.inside.store(true, SeqCst);
         let index = Self::index(pc);
-        if self.entries[index].load(SeqCst) == pc {
-            return Some(self.entries[index + 1].load(SeqCst) as usize);
+        if self.entries[index].load(Acquire) == pc {
+            return Some(self.entries[index + 1].load(Acquire) as usize);
         }
         self.leave();
         None
@@ -117,8 +118,11 @@ impl Table {
         &self.entries[WORD_STACK]
     }
 
+    #[inline]
     pub fn leave(&self) {
-        self.inside.store(false, SeqCst);
+        if self.inside.load(Relaxed) {
+            self.inside.store(false, Release);
+        }
     }
 }
 
@@ -342,7 +346,7 @@ impl Cache {
             state.to.entry(pc).or_default().push(link);
         }
         let index = Table::index(pc);
-        table.entries[index + 1].store(code as u64, SeqCst);
+        table.entries[index + 1].store(code as u64, Release);
         table.entries[index].store(pc, SeqCst);
         table.inside.store(true, SeqCst);
         code

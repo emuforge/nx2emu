@@ -104,10 +104,13 @@ impl Core {
         check: bool,
     ) -> Self {
         fault::catch();
+        let table = cache.table();
+        table.arithmetic(outside, &counts);
+        table.ticks(ticks);
         Self {
             interpreter: Interpreter::new(space.clone(), Arc::clone(&clock)),
             clock,
-            table: cache.table(),
+            table,
             space,
             cache,
             halt: Halt::default(),
@@ -151,29 +154,39 @@ impl Core {
 
     /// Runs from the block at PC on, which is there or can be made, and takes what it does from `budget`.
     pub fn run_code(&self, t: &mut ThreadContext, budget: &mut u64, link: Option<u32>) -> Back {
-        let pc = t.pc;
-        let given = (*budget).min(AT_ONCE);
-        self.table.budget().store(given, Relaxed);
-        self.table.control().store(control(t.fpcr), Relaxed);
-        self.table.arithmetic(outside, &self.counts);
         self.table.atomic(atomic, self);
-        self.table.ticks(ticks);
-        let found = if link.is_none() { self.table.find(pc) } else { None };
-        let code = found.unwrap_or_else(|| {
-            self.cache.block(&self.table, pc, link, |usual| self.trace(pc, usual))
-        });
-        // The view is that of `self.space`, which lives as long as `self`.
-        let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
+        let found = if link.is_none() { self.table.find(t.pc) } else { None };
         let running = Running {
             stack: self.table.stack(),
             code: self.cache.code(),
             back: self.cache.back,
             stopped: Cell::new(None),
         };
-        let (exit, stopped) = fault::with(&running, || {
-            // SAFETY: the code was just found or made, the core has been inside since, and `new` has put the handler there.
-            unsafe { self.cache.enter(t, view, &self.table, code) }
+        fault::with(&running, || self.run_code_inner(t, budget, found, link, &running))
+    }
+
+    fn run_code_inner(
+        &self,
+        t: &mut ThreadContext,
+        budget: &mut u64,
+        found: Option<usize>,
+        link: Option<u32>,
+        running: &Running<'_>,
+    ) -> Back {
+        let pc = t.pc;
+        let given = (*budget).min(AT_ONCE);
+        self.table.budget().store(given, Relaxed);
+        self.table.control().store(control(t.fpcr), Relaxed);
+        let code = found.unwrap_or_else(|| {
+            self.cache.block(&self.table, pc, link, |usual| self.trace(pc, usual))
         });
+        // The view is that of `self.space`, which lives as long as `self`.
+        let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
+        running.stopped.set(None);
+        // SAFETY: the code was just found or made, the core has been inside since, `fault::with`
+        // registered `running` for this thread, and `new` installed the signal handler.
+        let exit = unsafe { self.cache.enter(t, view, &self.table, code) };
+        let stopped = running.stopped.take();
         *budget -= given - self.table.budget().load(Relaxed);
         // Invalid, division by zero, overflow, underflow and inexact, in the order of both. A denormal operand is not one of them.
         let flags = self.table.control().load(Relaxed) as u32;
@@ -236,41 +249,56 @@ impl Core {
     }
 
     fn run_blocks(&mut self, t: &mut ThreadContext, budget: &mut u64) -> Exit {
-        let mut link = None;
-        let all = *budget;
-        while *budget > 0 && !self.halt.take() {
-            // What comes after a link or a lookup that found nothing can be for the interpreter.
-            let word = self.word(t.pc);
-            let translated =
-                word.is_some_and(|word| self.decoder.decode(word).is_some_and(|op| can(op, word)));
-            let mut count = 1;
-            if translated {
-                match self.run_code(t, budget, link.take()) {
-                    Back::GoOn(next) => {
-                        link = next;
-                        continue;
+        self.table.atomic(atomic, self);
+        let table = Arc::clone(&self.table);
+        let running = Running {
+            stack: table.stack(),
+            code: self.cache.code(),
+            back: self.cache.back,
+            stopped: Cell::new(None),
+        };
+        fault::with(&running, || {
+            let mut link = None;
+            let all = *budget;
+            while *budget > 0 && !self.halt.take() {
+                // Fast path: if the target PC is already in this core's dispatch table and we are
+                // not patching a pending link, skip `AddressSpace::fetch` + `Decoder::decode`.
+                let found = if link.is_none() { self.table.find(t.pc) } else { None };
+                let translated = found.is_some() || {
+                    let word = self.word(t.pc);
+                    word.is_some_and(|word| {
+                        self.decoder.decode(word).is_some_and(|op| can(op, word))
+                    })
+                };
+                let mut count = 1;
+                if translated {
+                    match self.run_code_inner(t, budget, found, link.take(), &running) {
+                        Back::GoOn(next) => {
+                            link = next;
+                            continue;
+                        }
+                        Back::Exit(exit) => return exit,
+                        Back::Late if *budget >= LONGEST as u64 => continue,
+                        // Up to LONGEST-1 instructions early: the interpreter would take much longer.
+                        Back::Late if *budget < all => break,
+                        Back::Late => count = *budget,
+                        // The interpreter tells the tracker, or gives the guest's fault.
+                        Back::Fault => {}
                     }
-                    Back::Exit(exit) => return exit,
-                    Back::Late if *budget >= LONGEST as u64 => continue,
-                    // Up to 63 instructions early: the interpreter would take much longer for them.
-                    Back::Late if *budget < all => break,
-                    Back::Late => count = *budget,
-                    // The interpreter tells the tracker, or gives the guest's fault.
-                    Back::Fault => {}
+                } else {
+                    link = None;
+                    self.table.leave();
                 }
-            } else {
-                link = None;
-                self.table.leave();
-            }
-            for _ in 0..count {
-                *budget -= 1;
-                let exit = self.interpret(t);
-                if exit != Exit::Preempted {
-                    return exit;
+                for _ in 0..count {
+                    *budget -= 1;
+                    let exit = self.interpret(t);
+                    if exit != Exit::Preempted {
+                        return exit;
+                    }
                 }
             }
-        }
-        Exit::Preempted
+            Exit::Preempted
+        })
     }
 }
 

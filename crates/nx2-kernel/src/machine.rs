@@ -15,7 +15,10 @@ use crate::threads::{ThreadId, Threads};
 use crate::{CORES, Config, Stopped};
 
 /// How many instructions a core runs before it looks whether something else is due.
-const BUDGET: u64 = 100_000;
+/// Event wakeups, priority changes, and thread pauses signal `halts[core]` immediately (checked
+/// every `AT_ONCE = 65,536` instructions in `nx2-jit`), so a 400k quantum cuts global kernel-lock
+/// contention 4x without delaying wakeups.
+const BUDGET: u64 = 400_000;
 
 /// Where a thread's storage says how often it asked not to be interrupted.
 const DISABLE_COUNT: u64 = 0x100;
