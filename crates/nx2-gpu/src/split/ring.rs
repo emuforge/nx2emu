@@ -29,10 +29,10 @@ const INITIAL_BATCH_ENTRIES: usize = 32;
 const STATE_WRITES_PUBLISH: usize = 128;
 /// Max CB words per batch before publishing.
 const CB_WORDS_PUBLISH: usize = 128;
-/// Power-of-two number of batch slots in the SPSC ring (1024 slots x 64..256 entries gives
+/// Power-of-two number of batch slots in the SPSC ring (2048 slots x 64..256 entries gives
 /// ample burst headroom so `graphics` does not stall in `hand_over` while `draws` catches up,
 /// matching Lichii's 8 MiB ring).
-const RING_SLOTS: usize = 1024;
+const RING_SLOTS: usize = 2048;
 const RING_MASK: usize = RING_SLOTS - 1;
 /// Batches preallocated at startup; remaining ring slots allocate lazily on demand.
 const INITIAL_FREE_BATCHES: usize = 64;
@@ -613,6 +613,7 @@ impl<T> Front<T> {
         }
     }
 
+    #[inline(never)]
     fn take_free_batch(&mut self) -> Batch<T> {
         let common = &self.common;
         // Fast path: check if a recycled batch is ready.

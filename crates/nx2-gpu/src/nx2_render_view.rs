@@ -585,6 +585,9 @@ impl Writes {
         self.key_words_written |= key_dirty != 0;
         self.key_dirty = 0;
         if wm_all != 0 {
+            if packet.words.capacity() < 32 {
+                packet.words.reserve(32);
+            }
             let mut wm = wm_all;
             while wm != 0 {
                 let word = wm.trailing_zeros() as usize;
@@ -594,7 +597,6 @@ impl Writes {
                 wm &= wm - 1;
                 let mut bits = std::mem::replace(&mut self.dirty[word], 0);
                 let reg_base = (word * 64) as u32;
-                packet.words.reserve(bits.count_ones() as usize);
                 while bits != 0 {
                     let index = reg_base + bits.trailing_zeros();
                     bits &= bits - 1;

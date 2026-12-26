@@ -168,8 +168,12 @@ impl Context<'_> {
             return true;
         }
         if self.is_front() {
-            match self.front_check_acquire(acquire.address, acquire.operation, acquire.value, true)
-            {
+            let drain_why = match self.front_check_acquire(
+                acquire.address,
+                acquire.operation,
+                acquire.value,
+                true,
+            ) {
                 AcquireCheck::MetByQueued(release) => {
                     // Lichii `puller.cpp:358`: sync only up to the release position itself.
                     if let Some(split) = &mut self.shared.split {
@@ -203,6 +207,7 @@ impl Context<'_> {
                             acquire.operation,
                             acquire.value,
                             Some(true),
+                            "a semaphore drain (timeout_2s)",
                         );
                         if self.shared.semaphores.latched(owner) || met {
                             return true;
@@ -217,7 +222,7 @@ impl Context<'_> {
                     }
                     return false;
                 }
-                AcquireCheck::Drain => {
+                AcquireCheck::Drain(why) => {
                     if self.shared.semaphores.latched(owner) {
                         return true;
                     }
@@ -226,8 +231,9 @@ impl Context<'_> {
                     if acquire.last_drain.elapsed() < Duration::from_millis(1) {
                         return false;
                     }
+                    why
                 }
-            }
+            };
             let now = Instant::now();
             let kick = now - acquire.last_fences >= Duration::from_millis(1);
             if kick && let Some(pending) = &mut self.channel.puller.pending_acquire {
@@ -240,6 +246,7 @@ impl Context<'_> {
                 acquire.operation,
                 acquire.value,
                 kick.then_some(false),
+                drain_why,
             );
             // Reset the 1 ms valve from the end of the drain (Lichii `puller.cpp:447`).
             if let Some(pending) = &mut self.channel.puller.pending_acquire {
@@ -414,7 +421,7 @@ impl Context<'_> {
                     self.shared.note_fast_draw_sync();
                     return;
                 }
-                AcquireCheck::NotMet | AcquireCheck::Drain => {}
+                AcquireCheck::NotMet | AcquireCheck::Drain(_) => {}
             }
             if !registered && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address) {
                 let seen = self.front_semaphore_word(address);
@@ -430,9 +437,14 @@ impl Context<'_> {
                     ));
                 }
             }
-            if check == AcquireCheck::Drain {
-                let (_, met) =
-                    self.front_drain_and_check_semaphore(address, operation, payload, Some(true));
+            if let AcquireCheck::Drain(why) = check {
+                let (_, met) = self.front_drain_and_check_semaphore(
+                    address,
+                    operation,
+                    payload,
+                    Some(false),
+                    why,
+                );
                 if self.shared.semaphores.latched(owner) || met {
                     self.shared.note_fast_draw_sync();
                     return self.shared.semaphores.remove(owner);
@@ -456,7 +468,7 @@ impl Context<'_> {
                         self.shared.note_fast_draw_sync();
                         return self.shared.semaphores.remove(owner);
                     }
-                    AcquireCheck::NotMet | AcquireCheck::Drain => {}
+                    AcquireCheck::NotMet | AcquireCheck::Drain(_) => {}
                 }
             }
             let now = Instant::now();

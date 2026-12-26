@@ -55,8 +55,8 @@ pub(crate) enum AcquireCheck {
     MetByQueued(u64),
     /// Nothing sent to the word can meet it yet.
     NotMet,
-    /// Drain the split and read the word through the back.
-    Drain,
+    /// Drain the split and read the word through the back (carries reason label for profiling).
+    Drain(&'static str),
 }
 
 /// Per-method 1-byte L1 LUT for `Context::front_threed` (3.5 KiB): eliminates repeated
@@ -143,6 +143,8 @@ pub(crate) struct ChannelFront {
     pub why: &'static str,
     /// The value that is waited for is one that the back releases, which wakes the front.
     pub is_coming: bool,
+    /// Ring position of the queued release when `is_coming` is true (`0` if already promised).
+    pub coming_position: u64,
     /// Those that the card takes over.
     pub(super) list_words: ListWordsFront,
     /// Those of the compute class.
@@ -234,6 +236,7 @@ impl Default for ChannelFront {
             list: None,
             why: "a list",
             is_coming: false,
+            coming_position: 0,
             list_words: ListWordsFront::default(),
             upload: UploadKeeper::default(),
             memory_upload: UploadKeeper::default(),
@@ -1656,9 +1659,11 @@ impl Context<'_> {
         resumed_poll: bool,
     ) -> AcquireCheck {
         if let Some(sp_id) = self.syncpoint_shim_id(address) {
-            let Some(split) = self.shared.split.as_deref_mut() else { return AcquireCheck::Drain };
+            let Some(split) = self.shared.split.as_deref_mut() else {
+                return AcquireCheck::Drain("a semaphore drain (no split)");
+            };
             let Some(sp_pos) = split.writes.syncpoint_write_position(sp_id) else {
-                return AcquireCheck::Drain;
+                return AcquireCheck::Drain("a semaphore drain (syncpoint shim)");
             };
             if sp_pos > split.ring.last_run() {
                 let start = Instant::now();
@@ -1676,25 +1681,48 @@ impl Context<'_> {
         }
         let Some(device) = self.gpu_memory().gpu_to_cpu_address(address) else {
             self.shared.unknown("a channel waits where nothing is mapped".into());
-            return AcquireCheck::Drain;
+            return AcquireCheck::Drain("a semaphore drain (unmapped)");
         };
         // Track whether a queued or promised release is coming for front sleep accounting.
         {
             let semaphores = &self.shared.semaphores;
             if let Some(split) = self.shared.split.as_deref() {
                 let queued = Self::merged_queued_write(split, device);
-                let is_queued = queued.is_some();
-                self.channel.front.is_coming = is_queued || semaphores.promised(device).is_some();
+                self.channel.front.is_coming =
+                    queued.is_some() || semaphores.promised(device).is_some();
+                self.channel.front.coming_position = queued.map_or(0, |q| q.position);
             }
         }
-        // A word the buffer cache may hold newer than guest memory must be read through the back.
+        // A word the buffer cache may hold newer than guest memory must be read through the back,
+        // unless a known queued/promised monotonic release already satisfies this acquire with no
+        // newer non-semaphore write behind it.
         let may_be_gpu_written = self
             .shared
             .split
             .as_deref()
             .is_none_or(|split| split.view.may_be_gpu_written(device, 4));
         if may_be_gpu_written {
-            return AcquireCheck::Drain;
+            if operation == ACQUIRE_GEQUAL
+                && let Some(split) = self.shared.split.as_deref()
+            {
+                if let Some(q) = Self::merged_queued_write(split, device)
+                    && q.known
+                    && matches(operation, value, q.payload)
+                    && split.writes.other_target(device, 4) <= q.position
+                {
+                    return AcquireCheck::MetByQueued(q.position);
+                }
+                if self
+                    .shared
+                    .semaphores
+                    .promised(device)
+                    .is_some_and(|p| matches(operation, value, p))
+                    && split.writes.other_target(device, 4) <= split.ring.last_run()
+                {
+                    return AcquireCheck::MetByQueued(split.ring.position());
+                }
+            }
+            return AcquireCheck::Drain("a semaphore drain (gpu_written)");
         }
         let read_current = |this: &Self| -> Option<u32> {
             let mut word = [0; 4];
@@ -1740,7 +1768,7 @@ impl Context<'_> {
                         }
                         AcquireCheck::NotMet
                     } else if read_current(self).is_some_and(|cur| matches(operation, value, cur)) {
-                        AcquireCheck::Drain
+                        AcquireCheck::Drain("a semaphore drain (equal_fenced)")
                     } else {
                         if !ran && let Some(split) = self.shared.split() {
                             split.ring.publish();
@@ -1785,7 +1813,7 @@ impl Context<'_> {
                         }
                         AcquireCheck::NotMet
                     } else {
-                        AcquireCheck::Drain
+                        AcquireCheck::Drain("a semaphore drain (equal_writes)")
                     }
                 }
                 Err(_) => {
@@ -1798,7 +1826,7 @@ impl Context<'_> {
                         }
                         AcquireCheck::NotMet
                     } else {
-                        AcquireCheck::Drain
+                        AcquireCheck::Drain("a semaphore drain (equal_other)")
                     }
                 }
             };
@@ -1824,7 +1852,7 @@ impl Context<'_> {
                         return AcquireCheck::NotMet;
                     }
                 }
-                return AcquireCheck::Drain;
+                return AcquireCheck::Drain("a semaphore drain (gequal_diverted)");
             }
             if !ran {
                 if q.known {
@@ -1838,7 +1866,7 @@ impl Context<'_> {
                         return AcquireCheck::Met;
                     }
                 }
-                return AcquireCheck::Drain;
+                return AcquireCheck::Drain("a semaphore drain (gequal_unran)");
             }
             // Else a fenced release the back ran whose fence has yet to land decides nothing:
             // fall through to memory, as once it landed.
@@ -1850,7 +1878,7 @@ impl Context<'_> {
         match read_current(self) {
             Some(cur) if matches(operation, value, cur) => AcquireCheck::Met,
             Some(_) => AcquireCheck::NotMet,
-            None => AcquireCheck::Drain,
+            None => AcquireCheck::Drain("a semaphore drain (gequal_placeholder)"),
         }
     }
 
@@ -1879,13 +1907,14 @@ impl Context<'_> {
         operation: u32,
         value: u32,
         release_fences: Option<bool>,
+        why: &'static str,
     ) -> (u32, bool) {
         let Some(split) = self.shared.split() else {
             let word = self.front_semaphore_word(address);
             return (word, matches(operation, value, word));
         };
         let after = split.ring.position();
-        self.on_back("a semaphore drain", after, move |context| {
+        self.on_back(why, after, move |context| {
             let word = context.read_semaphore_word(address);
             if matches(operation, value, word) {
                 return (word, true);
@@ -1894,6 +1923,7 @@ impl Context<'_> {
                 if force {
                     context.release_fences(true);
                 } else {
+                    context.release_fences(false);
                     context.shared.renderer.kick_pending_fences();
                 }
                 let word = context.read_semaphore_word(address);

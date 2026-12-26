@@ -550,16 +550,29 @@ impl Worker {
                     continue;
                 }
                 if !last_was_timeout && let Some(split) = self.gpu.shared.split.as_deref_mut() {
-                    let needs_gpu_flush = self.gpu.channels.values().any(|channel| {
-                        matches!(channel.hold, Some(Hold::List { .. }))
-                            || (matches!(channel.hold, Some(Hold::Memory { .. }))
-                                && channel.front.is_coming)
-                    });
-                    if needs_gpu_flush {
-                        split.ring.publish();
-                        if !split.view.request_render_flush() {
-                            split.ring.request_flush();
+                    let mut needs_publish = false;
+                    let mut needs_gpu_flush = false;
+                    for channel in self.gpu.channels.values() {
+                        if matches!(channel.hold, Some(Hold::List { .. })) {
+                            needs_publish = true;
+                            needs_gpu_flush = true;
+                            break;
                         }
+                        if matches!(channel.hold, Some(Hold::Memory { .. }))
+                            && channel.front.is_coming
+                        {
+                            needs_publish = true;
+                            if split.ring.ran(channel.front.coming_position) {
+                                needs_gpu_flush = true;
+                                break;
+                            }
+                        }
+                    }
+                    if needs_publish {
+                        split.ring.publish();
+                    }
+                    if needs_gpu_flush && !split.view.request_render_flush() {
+                        split.ring.request_flush();
                     }
                 }
                 let after = self.look_again().unwrap_or(POLL_SLOW);
@@ -615,6 +628,12 @@ impl Worker {
             }
             self.settle();
             while self.show() {}
+        }
+        if std::env::var("EDEN_NX2_GPU_PROFILE")
+            .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
+        {
+            self.gpu.shared.catch_up();
+            eprintln!("GPU split report:\n{}", self.report());
         }
         // Whoever waits for an image gets it back.
         self.released.into_iter().for_each(|released| released());

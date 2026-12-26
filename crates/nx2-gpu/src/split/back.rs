@@ -391,12 +391,14 @@ impl BackState {
                             }
                         };
                         pos += next_step;
-                        if ring.waiting_target() <= pos {
-                            ring.notify_mid_batch(pos);
-                            last_progress = pos;
-                        } else if pos - last_progress >= 64 {
-                            ring.publish_progress(pos);
-                            last_progress = pos;
+                        if pos - last_progress >= 16 {
+                            if ring.waiting_target() <= pos {
+                                ring.notify_mid_batch(pos);
+                                last_progress = pos;
+                            } else if pos - last_progress >= 64 {
+                                ring.publish_progress(pos);
+                                last_progress = pos;
+                            }
                         }
                     }
                     continue;

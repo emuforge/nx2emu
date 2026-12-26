@@ -5,9 +5,38 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::memory_manager::DAddr;
 use crate::port::SYNCPOINTS;
+
+/// Fast non-cryptographic multiply-shift hasher for `DAddr` keys in hot semaphore tracking maps.
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = x ^ (x >> 32);
+    }
+}
+
+type SemaphoreMap = HashMap<DAddr, SemaphoreWrite, BuildHasherDefault<FastU64Hasher>>;
 
 /// `WriteGranuleBits`, `WriteSlotBits`, `MaxNotedBytes`.
 const FINE: (u32, u32, u64) = (8, 14, 0x4000);
@@ -174,8 +203,8 @@ pub(crate) struct Writes {
     synced_writer: u64,
     /// `last_sync_position`.
     sync: u64,
-    semaphores: HashMap<DAddr, SemaphoreWrite>,
-    mirror_semaphores: HashMap<DAddr, SemaphoreWrite>,
+    semaphores: SemaphoreMap,
+    mirror_semaphores: SemaphoreMap,
 }
 
 impl Default for Writes {
@@ -201,8 +230,8 @@ impl Default for Writes {
             writer: 0,
             synced_writer: 0,
             sync: 0,
-            semaphores: HashMap::new(),
-            mirror_semaphores: HashMap::new(),
+            semaphores: SemaphoreMap::default(),
+            mirror_semaphores: SemaphoreMap::default(),
         }
     }
 }
@@ -570,8 +599,8 @@ impl Writes {
     }
 
     fn insert_semaphore(
-        map: &mut HashMap<DAddr, SemaphoreWrite>,
-        other: &HashMap<DAddr, SemaphoreWrite>,
+        map: &mut SemaphoreMap,
+        other: &SemaphoreMap,
         at: DAddr,
         write: SemaphoreWrite,
         ran: u64,
@@ -581,7 +610,7 @@ impl Writes {
         if map.len() >= SEMAPHORES {
             map.retain(|_, w| !Self::in_memory(*w, ran, fenced_landed));
         }
-        let has_pending_fenced = |m: &HashMap<DAddr, SemaphoreWrite>| {
+        let has_pending_fenced = |m: &SemaphoreMap| {
             m.get(&word)
                 .copied()
                 .is_some_and(|prev| prev.fenced && !Self::in_memory(prev, ran, fenced_landed))
