@@ -229,7 +229,7 @@ impl Context<'_> {
                     let base_instance = regs.global_base_instance_index;
                     let base_index = regs.global_base_vertex_index;
                     if method == INLINE_DRAW_INDEX_COUNT {
-                        dirty.flags[usize::from(dirty_flags::IndexBuffer)] = true;
+                        dirty.flags.set(usize::from(dirty_flags::IndexBuffer));
                         self.draw_index(
                             topology,
                             inline_draw.index_first,
@@ -418,7 +418,7 @@ impl Context<'_> {
                 draw_state.index_buffer.count =
                     (draw_state.inline_index_draw_indexes.len() / 4) as u32;
                 draw_state.index_buffer.format = IndexFormat::UnsignedInt;
-                dirty.flags[usize::from(dirty_flags::IndexBuffer)] = true;
+                dirty.flags.set(usize::from(dirty_flags::IndexBuffer));
                 self.process_draw(true, instance_count);
                 self.draw_state().inline_index_draw_indexes.clear();
             }
@@ -435,7 +435,7 @@ impl Context<'_> {
         draw_state.index_buffer.first = index_small_params.first();
         draw_state.index_buffer.count = index_small_params.count();
         draw_state.topology = index_small_params.topology();
-        dirty.flags[usize::from(dirty_flags::IndexBuffer)] = true;
+        dirty.flags.set(usize::from(dirty_flags::IndexBuffer));
         self.process_draw(true, 1);
     }
 

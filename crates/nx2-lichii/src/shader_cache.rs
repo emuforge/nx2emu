@@ -262,7 +262,7 @@ impl ShaderCache {
     /// True when no shader register, mapping, or removal changed since the last valid refresh_stages.
     #[must_use]
     pub fn stages_clean(&self, maxwell3d: &Maxwell3D, gpu_memory: &MemoryManager<'_>) -> bool {
-        !maxwell3d.dirty.flags[usize::from(dirty_flags::Shaders)]
+        !maxwell3d.dirty.flags.get(usize::from(dirty_flags::Shaders))
             && self.last_shaders_valid
             && self.removal_serial == self.seen_removal_serial
             && Some(gpu_memory.get_id()) == self.seen_gpu_memory
@@ -421,7 +421,7 @@ impl ShaderCache {
         let cache_valid = removals == self.seen_removal_serial
             && map_serial == self.seen_map_serial
             && memory_id == self.seen_gpu_memory;
-        if !maxwell3d.dirty.flags[shaders_dirty]
+        if !maxwell3d.dirty.flags.get(shaders_dirty)
             && removals == self.seen_removal_serial
             && (self.last_shaders_valid || map_serial == self.seen_map_serial)
         {
@@ -433,7 +433,7 @@ impl ShaderCache {
         self.seen_removal_serial = removals;
         self.seen_map_serial = map_serial;
         self.seen_gpu_memory = memory_id;
-        maxwell3d.dirty.flags[shaders_dirty] = false;
+        maxwell3d.dirty.flags.clear(shaders_dirty);
 
         let mesh = maxwell3d.regs.is_mesh_enabled();
         for index in 0..maxwell::MAX_SHADER_PROGRAM {

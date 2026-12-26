@@ -2315,11 +2315,11 @@ impl TextureCache {
     fn apply_dirty_render_targets(&mut self, maxwell3d: &mut Maxwell3D) {
         let dirty = std::mem::take(&mut self.channel_state_mut().dirty);
         let flags = &mut maxwell3d.dirty.flags;
-        flags[dirty::RenderTargets as usize] |= dirty.render_targets;
+        flags.or_bit(dirty::RenderTargets as usize, dirty.render_targets);
         for (rt, color_buffer) in dirty.color_buffers.into_iter().enumerate() {
-            flags[dirty::ColorBuffer0 as usize + rt] |= color_buffer;
+            flags.or_bit(dirty::ColorBuffer0 as usize + rt, color_buffer);
         }
-        flags[dirty::ZetaBuffer as usize] |= dirty.zeta_buffer;
+        flags.or_bit(dirty::ZetaBuffer as usize, dirty.zeta_buffer);
     }
 
     /// Return a reference to the given image view id. `GetImageView(ImageViewId)`
@@ -3104,12 +3104,12 @@ impl TextureCache {
         loop {
             self.apply_dirty_render_targets(maxwell3d);
             let flags = &mut maxwell3d.dirty.flags;
-            flags[dirty::RenderTargets as usize] = false;
+            flags.clear(dirty::RenderTargets as usize);
 
             self.has_deleted_images = false;
             // Render target control is used on all render targets, so force look ups when this one is
             // up
-            let force = std::mem::take(&mut flags[dirty::RenderTargetControl as usize]);
+            let force = flags.take(dirty::RenderTargetControl as usize);
 
             let mut check = Check { scale_rating: 0, any_rescaled: false, can_rescale: true };
             let mut pending_color = [PendingRenderTarget::default(); NUM_RT];
@@ -3117,8 +3117,8 @@ impl TextureCache {
             for index in 0..NUM_RT {
                 self.apply_dirty_render_targets(maxwell3d);
                 let flag = dirty::ColorBuffer0 as usize + index;
-                if maxwell3d.dirty.flags[flag] || force || clip_moved {
-                    maxwell3d.dirty.flags[flag] = false;
+                if maxwell3d.dirty.flags.get(flag) || force || clip_moved {
+                    maxwell3d.dirty.flags.clear(flag);
                     let cached_view = self.find_color_buffer_pending(
                         runtime,
                         maxwell3d,
@@ -3138,8 +3138,12 @@ impl TextureCache {
             // The surface clip, which a padded depth target's size depends on, has no flag of its own.
             let flag = dirty::ZetaBuffer as usize;
             tmp_depth_image = 'depth: {
-                if maxwell3d.dirty.flags[flag] || force || clip_moved || self.depth_target_padded {
-                    maxwell3d.dirty.flags[flag] = false;
+                if maxwell3d.dirty.flags.get(flag)
+                    || force
+                    || clip_moved
+                    || self.depth_target_padded
+                {
+                    maxwell3d.dirty.flags.clear(flag);
                     let cached_view =
                         self.find_depth_buffer_pending(runtime, maxwell3d, &mut pending_depth);
                     if pending_depth.image_id.is_valid() {
@@ -3264,8 +3268,8 @@ impl TextureCache {
         };
         if rt_layer_override != self.active_rt_layer_override {
             self.active_rt_layer_override = rt_layer_override;
-            maxwell3d.dirty.flags[dirty::RenderTargets as usize] = true;
-            maxwell3d.dirty.flags[dirty::RenderTargetControl as usize] = true;
+            maxwell3d.dirty.flags.set(dirty::RenderTargets as usize);
+            maxwell3d.dirty.flags.set(dirty::RenderTargetControl as usize);
         }
         // A bound target whose view failed is created again here, whatever else is dirty, so the
         // failure costs at most the draws recorded before this point.
@@ -3273,7 +3277,7 @@ impl TextureCache {
             self.retry_failed_render_targets(runtime, maxwell3d);
             self.apply_dirty_render_targets(maxwell3d);
         }
-        if !maxwell3d.dirty.flags[dirty::RenderTargets as usize] {
+        if !maxwell3d.dirty.flags.get(dirty::RenderTargets as usize) {
             if self.rt_active_mask == 0 && runtime.cuts_attachmentless_render_area() {
                 // What a pass without attachments needs changes with the scissors, without the
                 // targets: its framebuffer grows to it (NextAttachmentlessSize).
@@ -3345,8 +3349,8 @@ impl TextureCache {
         let previous_render_targets = self.render_targets;
         let rescaled = self.rescale_render_targets(runtime, maxwell3d);
         if self.is_rescaling != rescaled {
-            maxwell3d.dirty.flags[dirty::RescaleViewports as usize] = true;
-            maxwell3d.dirty.flags[dirty::RescaleScissors as usize] = true;
+            maxwell3d.dirty.flags.set(dirty::RescaleViewports as usize);
+            maxwell3d.dirty.flags.set(dirty::RescaleScissors as usize);
             self.is_rescaling = rescaled;
         }
 
@@ -3383,7 +3387,7 @@ impl TextureCache {
             self.render_targets_serial += 1;
         }
 
-        maxwell3d.dirty.flags[dirty::DepthBiasGlobal as usize] = true;
+        maxwell3d.dirty.flags.set(dirty::DepthBiasGlobal as usize);
     }
 
     /// The framebuffer size for the bound targets: the surface clip's, or what a pass without
@@ -3465,9 +3469,9 @@ impl TextureCache {
             return false;
         }
         let pending = self.channel_state().dirty;
-        let image_id = if !maxwell3d.dirty.flags[dirty::RenderTargets as usize]
+        let image_id = if !maxwell3d.dirty.flags.get(dirty::RenderTargets as usize)
             && !pending.render_targets
-            && !maxwell3d.dirty.flags[dirty::ColorBuffer0 as usize + index]
+            && !maxwell3d.dirty.flags.get(dirty::ColorBuffer0 as usize + index)
             && !pending.color_buffers[index]
         {
             self.rt_image_id[index]
@@ -4481,7 +4485,7 @@ impl TextureCache {
 
     pub fn render_targets_dirty(&self, maxwell3d: &Maxwell3D) -> bool {
         self.current_channel_id != UNSET_CHANNEL
-            && (maxwell3d.dirty.flags[dirty::RenderTargets as usize]
+            && (maxwell3d.dirty.flags.get(dirty::RenderTargets as usize)
                 || self.channel_state().dirty.render_targets)
     }
 

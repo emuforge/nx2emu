@@ -51,7 +51,7 @@ impl Default for DirtyState {
     fn default() -> Self {
         let mut tables = Box::new([[dirty_flags::NullEntry; NUM_REGS]; 2]);
         dirty_flags::setup_dirty_flags(&mut tables);
-        Self { flags: [true; 256], tables }
+        Self { flags: Flags::ALL, tables }
     }
 }
 
@@ -391,9 +391,8 @@ impl Context<'_> {
             maxwell_3d.groups = maxwell_3d.groups | self.shared.groups[method];
         }
         let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-        for table in tables.iter() {
-            flags[usize::from(table[method])] = true;
-        }
+        flags.set(usize::from(tables[0][method]));
+        flags.set(usize::from(tables[1][method]));
         if let Some(writes) = &mut maxwell_3d.render_view_writes {
             writes.note(method as u32);
         }
@@ -551,16 +550,7 @@ impl Context<'_> {
         }
         // Apply unique non-null dirty flags once for the entire block (bit 0 is `NullEntry`).
         dirty_bits[0] &= !1;
-        let flags = &mut maxwell_3d.dirty.flags;
-        for (word_idx, &word_bits) in dirty_bits.iter().enumerate() {
-            let mut bits = word_bits;
-            let base = word_idx * 64;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                flags[base + bit] = true;
-            }
-        }
+        maxwell_3d.dirty.flags.or_words(dirty_bits);
     }
 
     /// Coalesced back-side constant buffer block write (`WriteConstBufferBlock`,
@@ -635,8 +625,8 @@ impl Context<'_> {
         };
         maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
         let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-        flags[usize::from(tables[0][method])] = true;
-        flags[usize::from(tables[1][method])] = true;
+        flags.set(usize::from(tables[0][method]));
+        flags.set(usize::from(tables[1][method]));
         if let Some(rv) = &mut maxwell_3d.render_view_writes {
             rv.note(method as u32);
         }

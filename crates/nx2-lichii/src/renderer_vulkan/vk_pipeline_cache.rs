@@ -1829,7 +1829,7 @@ impl PipelineCache {
         if self.vertex_input_lent && !mesh_draw {
             // Refresh keeps the key's vertex input until the registers change it.
             self.vertex_input_lent = false;
-            maxwell3d.dirty.flags[Dirty::VertexInput as usize] = true;
+            maxwell3d.dirty.flags.set(Dirty::VertexInput as usize);
         }
         self.graphics_key.state.refresh(maxwell3d, &self.dynamic_features);
         if mesh_draw {
@@ -1941,7 +1941,7 @@ impl PipelineCache {
         }
         if self.vertex_input_lent && !mesh_draw {
             self.vertex_input_lent = false;
-            maxwell3d.dirty.flags[Dirty::VertexInput as usize] = true;
+            maxwell3d.dirty.flags.set(Dirty::VertexInput as usize);
         }
         self.graphics_key.state.refresh(maxwell3d, &self.dynamic_features);
         if mesh_draw {

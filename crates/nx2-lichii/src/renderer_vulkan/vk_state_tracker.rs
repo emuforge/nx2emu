@@ -129,18 +129,18 @@ fn make_invalidation_flags() -> Flags {
         Dirty::LineStippleEnable,
         Dirty::LineStippleParams,
     ];
-    let mut flags: Flags = [false; 256];
+    let mut flags = Flags::ZERO;
     for flag in INVALIDATION_FLAGS {
-        flags[flag as usize] = true;
+        flags.set(flag as usize);
     }
     for index in common_dirty::VertexBuffer0..=common_dirty::VertexBuffer31 {
-        flags[index as usize] = true;
+        flags.set(index as usize);
     }
     for index in Dirty::VertexAttribute0..=Dirty::VertexAttribute31 {
-        flags[index as usize] = true;
+        flags.set(index as usize);
     }
     for index in Dirty::VertexBinding0..=Dirty::VertexBinding31 {
-        flags[index as usize] = true;
+        flags.set(index as usize);
     }
     flags
 }
@@ -350,7 +350,7 @@ impl StateTracker {
     pub fn new() -> Self {
         Self {
             flags: std::ptr::null_mut(),
-            default_flags: [false; 256],
+            default_flags: Flags::ZERO,
             invalidation_flags: make_invalidation_flags(),
             current_topology: INVALID_TOPOLOGY,
             two_sided_stencil: false,
@@ -382,9 +382,7 @@ impl StateTracker {
 
     pub fn invalidate_command_buffer_state(&mut self) {
         let invalidation_flags = self.invalidation_flags;
-        for (flag, invalid) in self.flags().iter_mut().zip(invalidation_flags) {
-            *flag |= invalid;
-        }
+        self.flags().or_assign(invalidation_flags);
         self.current_topology = INVALID_TOPOLOGY;
         self.stencil_reset = true;
     }
@@ -393,33 +391,30 @@ impl StateTracker {
     /// whose `recording_epoch` predates a `GPUBack` submit/state-invalidation (such as `composite`
     /// or a lent blit/clear).
     pub fn apply_command_buffer_invalidation(&mut self, flags: &mut Flags) {
-        for (flag, invalid) in flags.iter_mut().zip(self.invalidation_flags) {
-            *flag |= invalid;
-        }
+        flags.or_assign(self.invalidation_flags);
         self.current_topology = INVALID_TOPOLOGY;
         self.stencil_reset = true;
     }
 
     pub fn invalidate_input_state(&mut self) {
+        const { assert!(common_dirty::VertexBuffer0 == 16 && common_dirty::VertexBuffer31 == 47) };
         let flags = self.flags();
-        flags[Dirty::VertexInput as usize] = true;
-        flags[Dirty::PrimitiveRestartEnable as usize] = true;
-        for index in common_dirty::VertexBuffer0..=common_dirty::VertexBuffer31 {
-            flags[index as usize] = true;
-        }
+        flags.set(Dirty::VertexInput as usize);
+        flags.set(Dirty::PrimitiveRestartEnable as usize);
+        flags.words_mut()[0] |= 0xFFFF_FFFF_u64 << 16;
         self.current_topology = INVALID_TOPOLOGY;
     }
 
     pub fn invalidate_viewports(&mut self) {
-        self.flags()[Dirty::Viewports as usize] = true;
+        self.flags().set(Dirty::Viewports as usize);
     }
 
     pub fn invalidate_scissors(&mut self) {
-        self.flags()[Dirty::Scissors as usize] = true;
+        self.flags().set(Dirty::Scissors as usize);
     }
 
     pub fn invalidate_state_enable_flag(&mut self) {
-        self.flags()[Dirty::StateEnable as usize] = true;
+        self.flags().set(Dirty::StateEnable as usize);
     }
 
     pub fn touch_viewports(&mut self) -> bool {
@@ -648,7 +643,8 @@ impl StateTracker {
         self.stencil_reset = true;
     }
 
+    #[inline(always)]
     fn exchange(&mut self, id: u8, new_value: bool) -> bool {
-        std::mem::replace(&mut self.flags()[id as usize], new_value)
+        self.flags().exchange(id as usize, new_value)
     }
 }

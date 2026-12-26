@@ -2759,22 +2759,17 @@ impl BufferCache {
     }
 }
 
-/// `maxwell3d->dirty.flags[index]`
-fn dirty_flag(maxwell3d: &mut Maxwell3D, index: u32) -> &mut bool {
-    &mut maxwell3d.dirty.flags[index as usize]
-}
-
 const VERTEX_BUFFER0: u32 = dirty_flags::VertexBuffer0 as u32;
 const VERTEX_BUFFERS: u32 = dirty_flags::VertexBuffers as u32;
 const INDEX_BUFFER: u32 = dirty_flags::IndexBuffer as u32;
 
 /// The dirty flags of the vertex buffers, as a mask.
+#[inline(always)]
 fn dirty_vertex_buffers(maxwell3d: &Maxwell3D) -> u32 {
-    let first = VERTEX_BUFFER0 as usize;
-    maxwell3d.dirty.flags[first..first + NUM_VERTEX_BUFFERS as usize]
-        .iter()
-        .enumerate()
-        .fold(0, |mask, (index, dirty)| mask | u32::from(*dirty) << index)
+    const {
+        assert!(dirty_flags::VertexBuffer0 == 16 && dirty_flags::VertexBuffer31 == 47);
+    }
+    (maxwell3d.dirty.flags.words()[0] >> 16) as u32
 }
 
 /// The hash `bind_host_graphics_uniform_buffer` knows an uploaded bank by. It is only compared
@@ -2931,7 +2926,7 @@ impl BufferCache {
             std::mem::take(&mut self.stale_vertex_buffers_mask) & self.enabled_vertex_buffers_mask;
         for index in enabled_bits(mask) {
             if runtime.is_vertex_repacked(index) {
-                *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = true;
+                maxwell3d.dirty.flags.set((VERTEX_BUFFER0 + index) as usize);
             }
         }
     }
@@ -2984,12 +2979,11 @@ impl BufferCache {
             self.touch_buffer_once_in(&mut touch, buffer_id);
             self.vertex_touches[index as usize] = touch;
             self.synchronize_geometry_buffer(runtime, index, buffer_id, device_addr, size);
-            if !*dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) {
+            if !maxwell3d.dirty.flags.take((VERTEX_BUFFER0 + index) as usize) {
                 self.flush_vertex_bindings(runtime, &mut bindings);
                 last_index = u32::MAX;
                 continue;
             }
-            *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = false;
             let stride = maxwell3d.regs.vertex_streams[index as usize].stride();
             let buffer = &mut self.slot_buffers[buffer_id];
             let offset = u64::from(buffer.offset(device_addr));
@@ -4335,10 +4329,9 @@ impl BufferCache {
         self.apply_deleted_flags(maxwell3d);
         // We have to check for the dirty flags and index count
         // The index count is currently changed without updating the dirty flags
-        if !*dirty_flag(maxwell3d, INDEX_BUFFER) {
+        if !maxwell3d.dirty.flags.take(INDEX_BUFFER as usize) {
             return;
         }
-        *dirty_flag(maxwell3d, INDEX_BUFFER) = false;
         let draw_state = &maxwell3d.draw_manager.draw_state;
         let index_buffer_ref = &draw_state.index_buffer;
         if !draw_state.inline_index_draw_indexes.is_empty() {
@@ -4394,10 +4387,9 @@ impl BufferCache {
         gpu_memory: &MemoryManager,
     ) {
         self.apply_deleted_flags(maxwell3d);
-        if !*dirty_flag(maxwell3d, VERTEX_BUFFERS) {
+        if !maxwell3d.dirty.flags.take(VERTEX_BUFFERS as usize) {
             return;
         }
-        *dirty_flag(maxwell3d, VERTEX_BUFFERS) = false;
 
         for index in enabled_bits(dirty_vertex_buffers(maxwell3d)) {
             self.update_vertex_buffer(runtime, maxwell3d, gpu_memory, index);
@@ -4412,14 +4404,14 @@ impl BufferCache {
         index: u32,
     ) {
         let slot = index as usize;
-        if !*dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) {
+        if !maxwell3d.dirty.flags.get((VERTEX_BUFFER0 + index) as usize) {
             return;
         }
         let array = maxwell3d.regs.vertex_streams[slot];
         if array.enable() == 0 {
             // Nothing binds a disabled stream (bind_host_vertex_buffers takes the enabled ones), so
             // its flag stayed set and every later change of another stream resolved it again.
-            *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = false;
+            maxwell3d.dirty.flags.clear((VERTEX_BUFFER0 + index) as usize);
             channel!(self).vertex_buffers[slot] = NULL_BINDING;
             self.update_vertex_buffer_slot(index, NULL_BINDING);
             return;
@@ -5821,14 +5813,15 @@ impl BufferCache {
     pub fn apply_deleted_flags(&mut self, maxwell3d: &mut Maxwell3D) {
         let channel_state = &mut channel!(self);
         if std::mem::take(&mut channel_state.deleted_index_buffer) {
-            *dirty_flag(maxwell3d, INDEX_BUFFER) = true;
+            maxwell3d.dirty.flags.set(INDEX_BUFFER as usize);
         }
         let vertex_buffers = std::mem::take(&mut channel_state.deleted_vertex_buffers);
         if vertex_buffers != 0 {
-            *dirty_flag(maxwell3d, VERTEX_BUFFERS) = true;
-            for index in enabled_bits(vertex_buffers) {
-                *dirty_flag(maxwell3d, VERTEX_BUFFER0 + index) = true;
+            const {
+                assert!(dirty_flags::VertexBuffer0 == 16 && dirty_flags::VertexBuffer31 == 47);
             }
+            maxwell3d.dirty.flags.set(VERTEX_BUFFERS as usize);
+            maxwell3d.dirty.flags.words_mut()[0] |= u64::from(vertex_buffers) << 16;
         }
     }
 }

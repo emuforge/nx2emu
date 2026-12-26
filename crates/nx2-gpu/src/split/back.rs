@@ -374,8 +374,8 @@ impl BackState {
                                     | (1 << 26);
                                 let draw_begin = crate::engines::draw_manager::DRAW_BEGIN;
                                 let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-                                flags[usize::from(tables[0][draw_begin])] = true;
-                                flags[usize::from(tables[1][draw_begin])] = true;
+                                flags.set(usize::from(tables[0][draw_begin]));
+                                flags.set(usize::from(tables[1][draw_begin]));
                                 if let Some(rv) = &mut maxwell_3d.render_view_writes {
                                     rv.note(draw_begin as u32);
                                 }
@@ -575,8 +575,8 @@ impl Context<'_> {
                     (maxwell_3d.regs.draw.begin & !0xffff) | (topology & 0xffff) | (1 << 26);
                 let draw_begin = crate::engines::draw_manager::DRAW_BEGIN;
                 let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-                flags[usize::from(tables[0][draw_begin])] = true;
-                flags[usize::from(tables[1][draw_begin])] = true;
+                flags.set(usize::from(tables[0][draw_begin]));
+                flags.set(usize::from(tables[1][draw_begin]));
                 if let Some(rv) = &mut maxwell_3d.render_view_writes {
                     rv.note(draw_begin as u32);
                 }

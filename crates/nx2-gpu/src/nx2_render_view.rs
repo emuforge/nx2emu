@@ -72,12 +72,12 @@ pub const KEY_MASK: KeyMaskArray = {
 /// Dirty flags forwarded to GPURender: all except `NullEntry`, `IndexBuffer`, and
 /// `VertexBuffer0..=VertexBuffer31`.
 pub const FORWARDED: Flags = {
-    let mut flags = [true; 256];
-    flags[dirty_flags::NullEntry as usize] = false;
-    flags[dirty_flags::IndexBuffer as usize] = false;
+    let mut flags = Flags::ALL;
+    flags.clear(dirty_flags::NullEntry as usize);
+    flags.clear(dirty_flags::IndexBuffer as usize);
     let mut i = 0;
     while i < NUM_VERTEX_ARRAYS {
-        flags[dirty_flags::VertexBuffer0 as usize + i] = false;
+        flags.clear(dirty_flags::VertexBuffer0 as usize + i);
         i += 1;
     }
     flags
@@ -224,7 +224,7 @@ struct DiffFlags {
 
 impl Default for DiffFlags {
     fn default() -> Self {
-        Self { consumed: [false; 256], cleared: [false; 256] }
+        Self { consumed: Flags::ZERO, cleared: Flags::ZERO }
     }
 }
 
@@ -250,7 +250,7 @@ impl Default for Packet {
             seed: Vec::new(),
             words: Vec::with_capacity(32),
             binds: Vec::with_capacity(8),
-            raised: [false; 256],
+            raised: Flags::ZERO,
             draw: DrawValues::default(),
             values: EngineValues::default(),
             has_values: false,
@@ -266,7 +266,7 @@ impl Packet {
         self.seed.clear();
         self.words.clear();
         self.binds.clear();
-        self.raised = [false; 256];
+        self.raised = Flags::ZERO;
         self.draw = DrawValues::default();
         self.values = EngineValues::default();
         self.has_values = false;
@@ -323,10 +323,7 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
         let dst = view.regs.reg_array_mut();
         let len = dst.len().min(packet.seed.len());
         dst[..len].copy_from_slice(&packet.seed[..len]);
-        let flags = &mut view.dirty.flags;
-        for i in 0..256 {
-            flags[i] = (flags[i] & !FORWARDED[i]) | packet.raised[i];
-        }
+        view.dirty.flags = view.dirty.flags.and_not(FORWARDED).or(packet.raised);
     } else {
         let dst = view.regs.reg_array_fixed_mut();
         for pair in &packet.words {
@@ -335,20 +332,13 @@ pub fn apply(view: &mut Maxwell3D, packet: &Packet) {
                 dst[idx] = pair.value;
             }
         }
-        let flags = &mut view.dirty.flags;
-        let raised = &packet.raised;
         if let Some(diff) = packet.diff.as_deref() {
-            let consumed = &diff.consumed;
-            let cleared = &diff.cleared;
-            for i in 0..256 {
-                flags[i] = ((flags[i] & !consumed[i]) | raised[i]) & !cleared[i];
-            }
+            view.dirty.flags =
+                view.dirty.flags.and_not(diff.consumed).or(packet.raised).and_not(diff.cleared);
         } else {
             // Unlend fast path: `consumed` and `cleared` are always empty, so OR `raised`
-            // directly (auto-vectorizes to 8 AVX2 `vpor` instructions).
-            for (dst, &src) in flags.iter_mut().zip(raised.iter()) {
-                *dst |= src;
-            }
+            // directly (four 64-bit OR instructions).
+            view.dirty.flags.or_assign(packet.raised);
         }
     }
     for bind in &packet.binds {
@@ -411,8 +401,8 @@ impl Writes {
             dirty_words_mask: 0,
             key_dirty: 0,
             binds: [0; 2],
-            after: [false; 256],
-            consumed: [false; 256],
+            after: Flags::ZERO,
+            consumed: Flags::ZERO,
             sent: EngineValues::default(),
             hle_sent: [0; HLE_WORDS.len()],
             seeded: false,
@@ -562,10 +552,7 @@ impl Writes {
         let reg_array = engine.regs.reg_array_fixed();
         if !self.seeded {
             self.seeded = true;
-            let mut now = [false; 256];
-            for i in 0..256 {
-                now[i] = src_flags[i] & FORWARDED[i];
-            }
+            let now = src_flags.and(FORWARDED);
             packet.seed.extend_from_slice(reg_array);
             packet.binds.reserve(MAX_SHADER_STAGE * MAX_CONST_BUFFERS);
             for stage in 0..MAX_SHADER_STAGE {
@@ -584,7 +571,7 @@ impl Writes {
             self.dirty = [0; MASK_WORDS];
             self.dirty_words_mask = 0;
             self.binds = [0; 2];
-            self.consumed = [false; 256];
+            self.consumed = Flags::ZERO;
             self.after = now;
             self.sent = values;
             for (dst, &index) in self.hle_sent.iter_mut().zip(&HLE_WORDS) {
@@ -662,46 +649,30 @@ impl Writes {
             self.key_words_written = true;
         }
         if events {
-            // Unlend fast path: copy `src_flags` directly into `packet.raised` (single 256-byte
-            // SIMD memcpy) and clear the 34 non-forwarded entries, without touching `consumed` or
-            // `cleared`.
+            // Unlend fast path: mask `src_flags` directly into `packet.raised` (4 bitwise ANDs),
+            // without touching `consumed` or `cleared`.
             if packet.diff.is_some() {
                 packet.diff = None;
             }
-            packet.raised.copy_from_slice(src_flags);
-            packet.raised[dirty_flags::NullEntry as usize] = false;
-            packet.raised[dirty_flags::IndexBuffer as usize] = false;
-            packet.raised[dirty_flags::VertexBuffer0 as usize
-                ..dirty_flags::VertexBuffer0 as usize + NUM_VERTEX_ARRAYS]
-                .fill(false);
+            packet.raised = src_flags.and(FORWARDED);
             return;
         }
         let diff = packet.diff.get_or_insert_with(|| Box::new(DiffFlags::default()));
         diff.consumed = self.consumed;
-        self.consumed = [false; 256];
-        let after = &mut self.after;
-        let raised = &mut packet.raised;
-        let cleared = &mut diff.cleared;
-        for i in 0..256 {
-            let n = src_flags[i] & FORWARDED[i];
-            let a = after[i];
-            raised[i] = n & !a;
-            cleared[i] = a & !n;
-            after[i] = n;
-        }
+        self.consumed = Flags::ZERO;
+        let now = src_flags.and(FORWARDED);
+        let after = self.after;
+        packet.raised = now.and_not(after);
+        diff.cleared = after.and_not(now);
+        self.after = now;
     }
 
     /// After a draw: the forwarded flags it cleared go into the next packet.
     pub fn draw_done(&mut self, engine: &Maxwell3D) {
-        let src_flags = &engine.dirty.flags;
-        let after = &mut self.after;
-        let consumed = &mut self.consumed;
-        for i in 0..256 {
-            let exit = src_flags[i] & FORWARDED[i];
-            let a = after[i];
-            consumed[i] |= a & !exit;
-            after[i] = a & exit;
-        }
+        let exit = engine.dirty.flags.and(FORWARDED);
+        let a = self.after;
+        self.consumed.or_assign(a.and_not(exit));
+        self.after = a.and(exit);
     }
 
     /// Whether a register other than draw parameters, or the engine hint or macro mode, changed
@@ -764,12 +735,13 @@ pub fn compare(view: &Maxwell3D, engine: &Maxwell3D, unlend_enabled: bool) -> bo
         );
     }
     if !unlend_enabled {
+        let diff = view.dirty.flags.xor(engine.dirty.flags).and(FORWARDED);
         let mut flag_diff = 0_u32;
         let mut first_flag = None;
-        for i in 0..256 {
-            if FORWARDED[i] && view.dirty.flags[i] != engine.dirty.flags[i] {
-                first_flag = first_flag.or(Some(i));
-                flag_diff += 1;
+        for (word_idx, &word) in diff.words().iter().enumerate() {
+            if word != 0 {
+                first_flag = first_flag.or(Some(word_idx * 64 + word.trailing_zeros() as usize));
+                flag_diff += word.count_ones();
             }
         }
         if let Some(flag) = first_flag {
@@ -778,7 +750,8 @@ pub fn compare(view: &Maxwell3D, engine: &Maxwell3D, unlend_enabled: bool) -> bo
                 Check::ViewFlags,
                 &format!(
                     "{flag_diff} flags, first {flag}: view {}, engine {}",
-                    view.dirty.flags[flag], engine.dirty.flags[flag]
+                    view.dirty.flags.get(flag),
+                    engine.dirty.flags.get(flag)
                 ),
             );
         }
@@ -834,7 +807,7 @@ mod tests {
         assert!(!compare(&view, &engine, false));
 
         // Simulate clearing a dirty flag during the draw.
-        engine.dirty.flags[dirty_flags::RenderTargets as usize] = false;
+        engine.dirty.flags.clear(dirty_flags::RenderTargets as usize);
         writes.draw_done(&engine);
 
         // Mutate a watched register and a constant buffer bind.
@@ -872,16 +845,16 @@ mod tests {
         // non-forwarded flag (IndexBuffer).
         view.dirty.flags.fill(false);
         engine.dirty.flags.fill(false);
-        engine.dirty.flags[dirty_flags::RenderTargets as usize] = true;
-        engine.dirty.flags[dirty_flags::IndexBuffer as usize] = true;
-        view.dirty.flags[dirty_flags::Shaders as usize] = true;
+        engine.dirty.flags.set(dirty_flags::RenderTargets as usize);
+        engine.dirty.flags.set(dirty_flags::IndexBuffer as usize);
+        view.dirty.flags.set(dirty_flags::Shaders as usize);
 
         writes.pack_into(&engine, true, &mut packet);
         apply(&mut view, &packet);
 
         // RenderTargets raised, Shaders preserved, non-forwarded IndexBuffer not raised.
-        assert!(view.dirty.flags[dirty_flags::RenderTargets as usize]);
-        assert!(view.dirty.flags[dirty_flags::Shaders as usize]);
-        assert!(!view.dirty.flags[dirty_flags::IndexBuffer as usize]);
+        assert!(view.dirty.flags.get(dirty_flags::RenderTargets as usize));
+        assert!(view.dirty.flags.get(dirty_flags::Shaders as usize));
+        assert!(!view.dirty.flags.get(dirty_flags::IndexBuffer as usize));
     }
 }

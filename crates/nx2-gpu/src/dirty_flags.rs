@@ -16,8 +16,173 @@ pub const NUM_REGS: usize = 0xE00;
 /// `Maxwell3D::DirtyState::Table` and `Tables`.
 pub type Table = [u8; NUM_REGS];
 pub type Tables = [Table; 2];
-/// `Maxwell3D::DirtyState::Flags`: a bit for each number of below and of the state tracker.
-pub type Flags = [bool; 256];
+/// `Maxwell3D::DirtyState::Flags`: 256 dirty bits packed into four `u64` words (32 bytes).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flags(pub [u64; 4]);
+
+impl Default for Flags {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl Flags {
+    pub const ZERO: Self = Self([0; 4]);
+    pub const ALL: Self = Self([u64::MAX; 4]);
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn from_words(words: [u64; 4]) -> Self {
+        Self(words)
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn words(&self) -> &[u64; 4] {
+        &self.0
+    }
+
+    #[inline(always)]
+    pub const fn words_mut(&mut self) -> &mut [u64; 4] {
+        &mut self.0
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn get(&self, index: usize) -> bool {
+        debug_assert!(index < 256);
+        ((self.0[(index >> 6) & 3] >> (index & 63)) & 1) != 0
+    }
+
+    #[inline(always)]
+    pub const fn set(&mut self, index: usize) {
+        debug_assert!(index < 256);
+        self.0[(index >> 6) & 3] |= 1_u64 << (index & 63);
+    }
+
+    #[inline(always)]
+    pub const fn clear(&mut self, index: usize) {
+        debug_assert!(index < 256);
+        self.0[(index >> 6) & 3] &= !(1_u64 << (index & 63));
+    }
+
+    #[inline(always)]
+    pub const fn set_to(&mut self, index: usize, value: bool) {
+        debug_assert!(index < 256);
+        let word = &mut self.0[(index >> 6) & 3];
+        let bit = 1_u64 << (index & 63);
+        if value {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+    }
+
+    #[inline(always)]
+    pub const fn or_bit(&mut self, index: usize, value: bool) {
+        debug_assert!(index < 256);
+        self.0[(index >> 6) & 3] |= (value as u64) << (index & 63);
+    }
+
+    #[inline(always)]
+    pub const fn take(&mut self, index: usize) -> bool {
+        let old = self.get(index);
+        self.clear(index);
+        old
+    }
+
+    #[inline(always)]
+    pub const fn exchange(&mut self, index: usize, new_value: bool) -> bool {
+        let old = self.get(index);
+        self.set_to(index, new_value);
+        old
+    }
+
+    #[inline(always)]
+    pub const fn fill(&mut self, value: bool) {
+        self.0 = if value { [u64::MAX; 4] } else { [0; 4] };
+    }
+
+    #[inline(always)]
+    pub const fn or_assign(&mut self, other: Self) {
+        self.0[0] |= other.0[0];
+        self.0[1] |= other.0[1];
+        self.0[2] |= other.0[2];
+        self.0[3] |= other.0[3];
+    }
+
+    #[inline(always)]
+    pub const fn or_words(&mut self, words: [u64; 4]) {
+        self.0[0] |= words[0];
+        self.0[1] |= words[1];
+        self.0[2] |= words[2];
+        self.0[3] |= words[3];
+    }
+
+    #[inline(always)]
+    pub const fn and_not_assign(&mut self, mask: Self) {
+        self.0[0] &= !mask.0[0];
+        self.0[1] &= !mask.0[1];
+        self.0[2] &= !mask.0[2];
+        self.0[3] &= !mask.0[3];
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn and(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+            self.0[3] & other.0[3],
+        ])
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn or(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn and_not(self, other: Self) -> Self {
+        Self([
+            self.0[0] & !other.0[0],
+            self.0[1] & !other.0[1],
+            self.0[2] & !other.0[2],
+            self.0[3] & !other.0[3],
+        ])
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn xor(self, other: Self) -> Self {
+        Self([
+            self.0[0] ^ other.0[0],
+            self.0[1] ^ other.0[1],
+            self.0[2] ^ other.0[2],
+            self.0[3] ^ other.0[3],
+        ])
+    }
+
+    #[must_use]
+    #[inline(always)]
+    pub const fn any_and(self, other: Self) -> bool {
+        ((self.0[0] & other.0[0])
+            | (self.0[1] & other.0[1])
+            | (self.0[2] & other.0[2])
+            | (self.0[3] & other.0[3]))
+            != 0
+    }
+}
 
 pub const NullEntry: u8 = 0;
 

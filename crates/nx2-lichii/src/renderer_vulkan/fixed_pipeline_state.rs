@@ -683,12 +683,12 @@ impl FixedPipelineState {
             if compares { ((regs.alpha_test_ref * 255.0).round() / 255.0).to_bits() } else { 0 };
         self.point_size = regs.point_size.to_bits();
 
-        if flags[Dirty::VertexInput as usize] {
+        if flags.get(Dirty::VertexInput as usize) {
             if features.has_dynamic_vertex_input {
                 // Dirty flag will be reset by the command buffer update
                 self.attribute_types = Self::dynamic_attribute_types(regs);
             } else {
-                flags[Dirty::VertexInput as usize] = false;
+                flags.clear(Dirty::VertexInput as usize);
                 self.attribute_types = 0;
                 for index in 0..NUM_VERTEX_ARRAYS {
                     let is_enabled = regs.vertex_stream_instances.is_instancing_enabled(index);
@@ -707,8 +707,7 @@ impl FixedPipelineState {
                 }
             }
         }
-        if flags[Dirty::ViewportSwizzles as usize] {
-            flags[Dirty::ViewportSwizzles as usize] = false;
+        if flags.take(Dirty::ViewportSwizzles as usize) {
             for (swizzle, viewport) in
                 self.viewport_swizzles.iter_mut().zip(&regs.viewport_transform)
             {
@@ -730,7 +729,7 @@ impl FixedPipelineState {
             // Always rebuilt: a blend register written without raising Dirty::Blending (native
             // Switch 2 command paths) left a stale state in the key (Ocarina forest fog drawn
             // without blending = black screen on GPUs without dynamic blend state, e.g. AMD).
-            flags[Dirty::Blending as usize] = false;
+            flags.clear(Dirty::Blending as usize);
             let write_enable_dynamic = self.color_write_enable_dynamic() != 0;
             for (index, attachment) in self.attachments.iter_mut().enumerate() {
                 attachment.refresh(regs, index);
