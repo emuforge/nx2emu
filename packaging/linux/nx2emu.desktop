@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=nx2emu
+Comment=Switch 2 emulator
+Exec=nx2emu %f
+Icon=nx2emu
+Categories=Game;Emulator;
+Terminal=false
+StartupWMClass=nx2emu
