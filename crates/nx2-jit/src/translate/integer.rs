@@ -79,12 +79,22 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::AddSubHighNarrow
         | Op::RbitVector
         | Op::ClsClz
-        | Op::Pmull => true,
+        | Op::Pmull
+        | Op::Qadd
+        | Op::Qsub
+        | Op::QabsQneg
+        | Op::Qxtn
+        | Op::Qxtun
+        | Op::Qdmulh
+        | Op::QdmulhElement
+        | Op::Qrdmlah
+        | Op::QrdmlahElement
+        | Op::Qdmull
+        | Op::QdmullElement
+        | Op::Qdmlal
+        | Op::QdmlalElement => true,
         // The host shifts these by a number for each lane, but signed ones of 64 bits.
         Op::Shl => scale == 2 || scale == 3 && bit(word, 29),
-        Op::Qadd | Op::Qsub => !bit(word, 28) && scale < 3,
-        // Of vectors, and not from 64 bits, which the host does not have.
-        Op::Qxtn | Op::Qxtun => scale < 2 && !bit(word, 28),
         // LD1 and ST1, and those of two and four registers. Arm has no lanes of 64 bits in half a register.
         Op::Structures => match bits(word, 12, 4) {
             0b0000 | 0b1000 => bits(word, 10, 2) != 3 || bit(word, 30),
@@ -201,6 +211,151 @@ impl Block {
         self.packed_more(0, to, 2);
     }
 
+    /// Clears what is above the first `size` bytes (1, 2, 4, 8 or 16). Changes RAX for < 8 bytes.
+    fn zero_above(&mut self, size: u32, reg: Reg) {
+        match size {
+            1 => {
+                self.sse(0x66, false, 0x0f7e, reg, RAX);
+                self.opcode_byte(false, 0x0fb6, RAX, RAX);
+                self.sse(0x66, false, 0x0f6e, reg, RAX);
+            }
+            2 => {
+                self.sse(0x66, false, 0x0f7e, reg, RAX);
+                self.rr(false, 0x0fb7, RAX, RAX);
+                self.sse(0x66, false, 0x0f6e, reg, RAX);
+            }
+            _ => self.only(size, reg),
+        }
+    }
+
+    /// Loads the low `bytes` (1, 2, 4, 8 or 16) of `Vn` into `to` with zeros above them.
+    fn get_active(&mut self, to: Reg, n: u32, bytes: u32) {
+        self.get(to, n, 0, bytes.max(4));
+        if bytes < 4 {
+            self.zero_above(bytes, to);
+        }
+    }
+
+    /// Saturating add (`!sub`) or sub (`sub`) of `xmm0` and `xmm1` across `scale` lanes (`0..=3`),
+    /// updating `FPSR.QC`. Inactive upper lanes must be zero in both inputs.
+    /// Clobbers `xmm1..3`, `RAX`, `RCX`, and host flags.
+    fn sat_add_sub_lanes(&mut self, scale: u32, unsigned: bool, sub: bool) {
+        self.copy(2, 0);
+        if sub {
+            self.subtract_lanes(scale, 2, 1);
+        } else {
+            self.add_lanes(scale, 2, 1);
+        }
+        match (scale, unsigned) {
+            (0 | 1, _) => {
+                let opcodes =
+                    if sub { [[0xe8, 0xe9], [0xd8, 0xd9]] } else { [[0xec, 0xed], [0xdc, 0xdd]] };
+                self.packed(opcodes[usize::from(unsigned)][scale as usize], 0, 1);
+            }
+            (2, true) => {
+                if sub {
+                    // max_u(a, b) - b saturates at 0.
+                    self.packed_more(0x3f, 0, 1); // PMAXUD
+                    self.subtract_lanes(2, 0, 1);
+                } else {
+                    // Overflow iff max_u(a + b, a) != a + b.
+                    self.copy(1, 2);
+                    self.packed_more(0x3f, 1, 0); // PMAXUD
+                    self.equal(2, 1, 2);
+                    self.invert(1);
+                    self.copy(0, 2);
+                    self.packed(0xeb, 0, 1);
+                }
+            }
+            (2, false) => {
+                // Signed 32-bit saturating add/sub.
+                self.copy(3, 0);
+                self.packed(0xef, 3, 2);
+                if sub {
+                    self.packed(0xef, 1, 0);
+                } else {
+                    self.packed(0xef, 1, 2);
+                }
+                self.packed(0xdb, 1, 3);
+                self.shift_lanes(2, 4, 1, 31);
+                self.shift_lanes(2, 4, 0, 31);
+                self.packed(0x76, 3, 3);
+                self.shift_lanes(2, RIGHT, 3, 1);
+                self.packed(0xef, 0, 3);
+                self.packed(0xdb, 0, 1);
+                self.copy(3, 1);
+                self.packed(0xdf, 3, 2); // PANDN
+                self.packed(0xeb, 0, 3);
+            }
+            (_, true) => {
+                let sign = 1_u64 << 63;
+                self.constant(3, (sign, sign));
+                self.packed(0xef, 0, 3); // a ^ sign
+                if sub {
+                    self.packed(0xef, 1, 3); // b ^ sign
+                    self.greater(3, 1, 0); // (b^s) > (a^s) iff a <u b
+                    self.packed(0xdf, 1, 2); // ~underflow & diff
+                    self.copy(0, 1);
+                } else {
+                    self.copy(1, 2);
+                    self.packed(0xef, 1, 3); // sum ^ sign
+                    self.greater(3, 0, 1); // (a^s) > (sum^s) iff sum <u a
+                    self.packed(0xeb, 0, 2); // overflow ? u64::MAX : sum
+                }
+            }
+            (_, false) => {
+                // Signed 64-bit saturating add/sub.
+                self.copy(3, 0);
+                self.packed(0xef, 3, 2); // a ^ res
+                if sub {
+                    self.packed(0xef, 1, 0); // a ^ b
+                } else {
+                    self.packed(0xef, 1, 2); // b ^ res
+                }
+                self.packed(0xdb, 1, 3); // overflow iff bit 63 set
+                self.zeros(3);
+                self.greater(3, 3, 1); // xmm3 = overflow mask (all-1s iff < 0)
+                self.zeros(1);
+                self.greater(3, 1, 0); // xmm1 = sign mask of a (all-1s iff a < 0)
+                let max = i64::MAX as u64;
+                // Set xmm0 = max ^ xmm1 without clobbering xmm3 (`constant` clobbers xmm3 only
+                // when low != high; here low == high so xmm3 is preserved).
+                self.constant(0, (max, max));
+                self.packed(0xef, 0, 1); // 0x7fff..f if a >= 0, 0x8000..0 if a < 0
+                self.packed(0xdb, 0, 3);
+                self.packed(0xdf, 3, 2); // ~overflow & res
+                self.packed(0xeb, 0, 3);
+            }
+        }
+        self.saturated(2, 0);
+    }
+
+    /// Saturates two signed `i64` lanes in `xmm0` to `[-2^31, 2^31 - 1]`, updates `FPSR.QC`,
+    /// and packs the two resulting `i32` lanes into the low 64 bits of `xmm0`.
+    /// Clobbers `xmm1..3`, `RAX`, `RCX`, and host flags.
+    fn saturate_i64_to_i32(&mut self) {
+        self.copy(2, 0);
+        // Clamp > i32::MAX.
+        self.constant(1, (0x7fff_ffff, 0x7fff_ffff));
+        self.copy(3, 0);
+        self.greater(3, 3, 1); // xmm3 = (x > i32::MAX)
+        self.packed(0xdb, 1, 3);
+        self.packed(0xdf, 3, 0);
+        self.copy(0, 3);
+        self.packed(0xeb, 0, 1);
+        // Clamp < i32::MIN.
+        self.constant(1, (0xffff_ffff_8000_0000, 0xffff_ffff_8000_0000));
+        self.copy(3, 1);
+        self.greater(3, 3, 0); // xmm3 = (i32::MIN > x)
+        self.packed(0xdb, 1, 3);
+        self.packed(0xdf, 3, 0);
+        self.copy(0, 3);
+        self.packed(0xeb, 0, 1);
+        self.saturated(2, 0);
+        self.shuffle_words(0, 0, 0x08);
+        self.only(8, 0);
+    }
+
     /// Clears what is above the first `size` bytes. Changes RAX for 4 bytes.
     pub(super) fn only(&mut self, size: u32, reg: Reg) {
         match size {
@@ -297,6 +452,10 @@ impl Block {
             | Op::MlalMlsl
             | Op::MullElement
             | Op::MlalMlslElement
+            | Op::Qdmull
+            | Op::QdmullElement
+            | Op::Qdmlal
+            | Op::QdmlalElement
             | Op::Pmull => {
                 return self.long(op, word);
             }
@@ -347,58 +506,218 @@ impl Block {
         match op {
             Op::Qadd | Op::Qsub => {
                 self.clobber();
-                let sub = op == Op::Qsub;
-                self.copy(2, 0);
-                if sub {
-                    self.subtract_lanes(scale, 2, 1);
+                let active = if scalar { 1 << scale } else { size };
+                self.get_active(0, n, active);
+                self.get_active(1, m, active);
+                self.sat_add_sub_lanes(scale, u, op == Op::Qsub);
+                self.zero_above(active, 0);
+                self.set_v(d, 0);
+                return;
+            }
+            Op::QabsQneg => {
+                self.clobber();
+                let active = if scalar { 1 << scale } else { size };
+                self.get_active(0, n, active);
+                let min_val = [
+                    0x8080_8080_8080_8080_u64,
+                    0x8000_8000_8000_8000,
+                    0x8000_0000_8000_0000,
+                    1_u64 << 63,
+                ][scale as usize];
+                self.constant(2, (min_val, min_val));
+                self.equal(scale, 2, 0); // xmm2 = all-1s iff lane == INT_MIN
+                if u {
+                    self.zeros(1);
+                    self.subtract_lanes(scale, 1, 0);
+                    self.copy(0, 1);
+                } else if scale == 3 {
+                    self.zeros(1);
+                    self.greater(3, 1, 0);
+                    self.packed(0xef, 0, 1);
+                    self.subtract_lanes(3, 0, 1);
                 } else {
-                    self.add_lanes(scale, 2, 1);
+                    self.packed_more(0x1c + scale as u8, 0, 0);
                 }
-                if scale == 2 && u {
-                    if sub {
-                        // max_u(a, b) - b saturates at 0.
-                        self.packed_more(0x3f, 0, 1); // PMAXUD
-                        self.subtract_lanes(2, 0, 1);
+                self.add_lanes(scale, 0, 2); // INT_MIN + (-1) == INT_MAX
+                self.zeros(1);
+                self.saturated(2, 1);
+                self.zero_above(active, 0);
+                self.set_v(d, 0);
+                return;
+            }
+            Op::Qdmulh | Op::QdmulhElement => {
+                self.clobber();
+                let active = if scalar { 1 << scale } else { size };
+                let element = op == Op::QdmulhElement;
+                let round = if element { bit(word, 12) } else { u };
+                self.get_active(0, n, active);
+                if element {
+                    let (high, low) = (bits(word, 11, 1), bits(word, 20, 2));
+                    let (m_reg, at) = if scale == 1 {
+                        (m & 15, 2 * (high << 2 | low))
                     } else {
-                        // Overflow iff max_u(a + b, a) != a + b.
-                        self.copy(1, 2);
-                        self.packed_more(0x3f, 1, 0); // PMAXUD
-                        self.equal(2, 1, 2);
-                        self.invert(1);
-                        self.copy(0, 2);
-                        self.packed(0xeb, 0, 1);
-                    }
-                } else if scale == 2 {
-                    // Signed 32-bit saturating add/sub.
-                    // Add overflow: (a ^ sum) & (b ^ sum) < 0.
-                    // Sub overflow: (a ^ b) & (a ^ diff) < 0.
-                    self.copy(3, 0);
-                    self.packed(0xef, 3, 2);
-                    if sub {
-                        self.packed(0xef, 1, 0);
-                    } else {
-                        self.packed(0xef, 1, 2);
-                    }
-                    self.packed(0xdb, 1, 3);
-                    self.shift_lanes(2, 4, 1, 31);
-                    // 0x7fffffff for a >= 0, 0x80000000 for a < 0.
-                    self.shift_lanes(2, 4, 0, 31);
-                    self.packed(0x76, 3, 3);
-                    self.shift_lanes(2, RIGHT, 3, 1);
-                    self.packed(0xef, 0, 3);
-                    self.packed(0xdb, 0, 1);
-                    self.copy(3, 1);
-                    self.packed(0xdf, 3, 2); // PANDN
-                    self.packed(0xeb, 0, 3);
-                } else {
-                    let opcodes = if sub {
-                        [[0xe8, 0xe9], [0xd8, 0xd9]]
-                    } else {
-                        [[0xec, 0xed], [0xdc, 0xdd]]
+                        (m, 4 * (high << 1 | low >> 1))
                     };
-                    self.packed(opcodes[usize::from(u)][scale as usize], 0, 1);
+                    self.get(1, m_reg, at & !3, 4);
+                    if at & 2 != 0 {
+                        self.shift_lanes(2, RIGHT, 1, 16);
+                    }
+                    self.broadcast(scale, 1);
+                    self.zero_above(active, 1);
+                } else {
+                    self.get_active(1, m, active);
                 }
-                self.saturated(2, 0);
+                if scale == 1 {
+                    if round {
+                        self.packed_more(0x0b, 0, 1); // PMULHRSW
+                    } else {
+                        self.copy(2, 0);
+                        self.packed(0xe5, 2, 1); // PMULHW
+                        self.packed(0xd5, 0, 1); // PMULLW
+                        self.shift_lanes(1, LEFT, 2, 1);
+                        self.shift_lanes(1, RIGHT, 0, 15);
+                        self.packed(0xeb, 0, 2);
+                    }
+                    self.constant(2, (0x8000_8000_8000_8000, 0x8000_8000_8000_8000));
+                    self.equal(1, 2, 0);
+                    self.add_lanes(1, 0, 2); // 0x8000 -> 0x7fff
+                    self.zeros(1);
+                    self.saturated(2, 1);
+                } else {
+                    // scale == 2 (2S / 4S / S): even lanes via PMULDQ, then odd lanes if active > 4.
+                    self.copy(2, 0);
+                    self.packed_more(0x28, 2, 1); // PMULDQ even lanes (0, 2)
+                    if round {
+                        self.constant(3, (0x4000_0000, 0x4000_0000));
+                        self.add_lanes(3, 2, 3);
+                    }
+                    self.shift_lanes(3, RIGHT, 2, 31);
+                    if active > 4 {
+                        self.shift_lanes(3, RIGHT, 0, 32);
+                        self.shift_lanes(3, RIGHT, 1, 32);
+                        self.packed_more(0x28, 0, 1); // PMULDQ odd lanes (1, 3)
+                        if round {
+                            self.constant(3, (0x4000_0000, 0x4000_0000));
+                            self.add_lanes(3, 0, 3);
+                        }
+                        self.shift_lanes(3, RIGHT, 0, 31);
+                        self.shift_lanes(3, LEFT, 0, 32);
+                        self.shift_lanes(3, LEFT, 2, 32);
+                        self.shift_lanes(3, RIGHT, 2, 32);
+                        self.packed(0xeb, 0, 2);
+                    } else {
+                        self.copy(0, 2);
+                        self.only(4, 0);
+                    }
+                    self.constant(2, (0x8000_0000_8000_0000, 0x8000_0000_8000_0000));
+                    self.equal(2, 2, 0);
+                    self.add_lanes(2, 0, 2); // 0x8000_0000 -> 0x7fff_ffff
+                    self.zeros(1);
+                    self.saturated(2, 1);
+                }
+                self.zero_above(active, 0);
+                self.set_v(d, 0);
+                return;
+            }
+            Op::Qrdmlah | Op::QrdmlahElement => {
+                self.clobber();
+                let active = if scalar { 1 << scale } else { size };
+                let element = op == Op::QrdmlahElement;
+                let subtract = if element { bit(word, 13) } else { bit(word, 11) };
+                let halves = if active == 16 { 2 } else { 1 };
+                for half in 0..halves {
+                    let at_lane = 8 * half;
+                    let half_bytes = active.min(8);
+                    if scale == 1 {
+                        self.get(0, n, at_lane, 8);
+                        if half == 0 && half_bytes < 8 {
+                            self.zero_above(half_bytes, 0);
+                        }
+                        self.widen(1, false, 0);
+                        if element {
+                            let (high, low) = (bits(word, 11, 1), bits(word, 20, 2));
+                            let (m_reg, at) = (m & 15, 2 * (high << 2 | low));
+                            self.get(1, m_reg, at & !3, 4);
+                            if at & 2 != 0 {
+                                self.shift_lanes(2, RIGHT, 1, 16);
+                            }
+                            self.broadcast(1, 1);
+                        } else {
+                            self.get(1, m, at_lane, 8);
+                        }
+                        if half == 0 && half_bytes < 8 {
+                            self.zero_above(half_bytes, 1);
+                        }
+                        self.widen(1, false, 1);
+                        self.multiply(2, 0, 1); // exact i32 a*b
+                        if subtract {
+                            self.zeros(1);
+                            self.subtract_lanes(2, 1, 0);
+                            self.copy(0, 1);
+                        }
+                        self.constant(1, (0x0000_4000_0000_4000, 0x0000_4000_0000_4000));
+                        self.add_lanes(2, 0, 1);
+                        self.shift_lanes(2, 4, 0, 15); // arithmetic >> 15
+                        self.get(1, d, at_lane, 8);
+                        if half == 0 && half_bytes < 8 {
+                            self.zero_above(half_bytes, 1);
+                        }
+                        self.widen(1, false, 1);
+                        self.add_lanes(2, 0, 1); // exact i32 sum
+                        self.copy(2, 0);
+                        self.packed(0x6b, 0, 0); // PACKSSDW -> low 4 x i16
+                        self.copy(1, 0);
+                        self.widen(1, false, 1);
+                        self.saturated(1, 2);
+                        self.only(8, 0);
+                    } else {
+                        // scale == 2 (2S / 4S / S): 2 lanes per half in i64.
+                        self.get(0, n, at_lane, 8);
+                        if half == 0 && half_bytes < 8 {
+                            self.zero_above(half_bytes, 0);
+                        }
+                        self.widen(2, false, 0);
+                        if element {
+                            let (high, low) = (bits(word, 11, 1), bits(word, 20, 2));
+                            let at = 4 * (high << 1 | low >> 1);
+                            self.get(1, m, at, 4);
+                            self.broadcast(2, 1);
+                        } else {
+                            self.get(1, m, at_lane, 8);
+                        }
+                        if half == 0 && half_bytes < 8 {
+                            self.zero_above(half_bytes, 1);
+                        }
+                        self.widen(2, false, 1);
+                        self.packed_more(0x28, 0, 1); // PMULDQ -> exact i64 a*b
+                        if subtract {
+                            self.zeros(1);
+                            self.subtract_lanes(3, 1, 0);
+                            self.copy(0, 1);
+                        }
+                        self.constant(1, (0x4000_0000, 0x4000_0000));
+                        self.add_lanes(3, 0, 1);
+                        self.shift_signed(3, 0, 31);
+                        self.get(1, d, at_lane, 8);
+                        if half == 0 && half_bytes < 8 {
+                            self.zero_above(half_bytes, 1);
+                        }
+                        self.widen(2, false, 1);
+                        self.add_lanes(3, 0, 1);
+                        self.saturate_i64_to_i32();
+                    }
+                    if halves == 2 && half == 0 {
+                        self.sse(0x66, true, 0x0f7e, 0, RDX);
+                    }
+                }
+                if halves == 2 {
+                    self.sse(0x66, true, 0x0f6e, 1, RDX);
+                    self.packed(0x6c, 1, 0);
+                    self.copy(0, 1);
+                }
+                self.zero_above(active, 0);
+                self.set_v(d, 0);
+                return;
             }
             Op::Hadd | Op::Rhadd => {
                 let round = op == Op::Rhadd;
@@ -605,27 +924,68 @@ impl Block {
             }
             Op::Qxtn | Op::Qxtun => {
                 self.clobber();
-                self.get(0, n, 0, 16);
-                self.copy(2, 0);
+                let in_bytes = if scalar { 2 << scale } else { 16 };
+                self.get_active(0, n, in_bytes);
                 let unsigned = bit(word, 29);
-                if op == Op::Qxtn && unsigned {
-                    // The host takes these for signed numbers. PMINUW or PMINUD.
-                    let most = [0x00ff_00ff_00ff_00ff, 0xffff_0000_ffff][scale as usize];
-                    self.constant(1, (most, most));
-                    self.packed_more([0x3a, 0x3b][scale as usize], 0, 1);
+                if scale == 2 {
+                    if op == Op::Qxtun {
+                        // Signed i64 -> unsigned u32 [0, 0xffff_ffff].
+                        self.copy(2, 0);
+                        self.zeros(1);
+                        self.greater(3, 1, 0); // xmm1 = (0 > x) i.e. x < 0
+                        self.packed(0xdf, 1, 0); // ~neg & x
+                        self.copy(0, 1);
+                        self.constant(1, (0xffff_ffff, 0xffff_ffff));
+                        self.copy(3, 0);
+                        self.greater(3, 3, 1); // xmm3 = (x > u32::MAX)
+                        self.packed(0xdb, 1, 3);
+                        self.packed(0xdf, 3, 0);
+                        self.copy(0, 3);
+                        self.packed(0xeb, 0, 1);
+                        self.saturated(2, 0);
+                        self.shuffle_words(0, 0, 0x08);
+                        self.only(8, 0);
+                    } else if unsigned {
+                        // Unsigned u64 -> unsigned u32 [0, 0xffff_ffff].
+                        self.copy(1, 0);
+                        self.shift_lanes(3, RIGHT, 1, 32); // [hi0, 0, hi1, 0]
+                        self.zeros(3);
+                        self.equal(2, 1, 3); // [hi0==0?-1:0, -1, hi1==0?-1:0, -1]
+                        self.invert(1); // [hi0!=0?-1:0, 0, hi1!=0?-1:0, 0]
+                        self.packed(0xeb, 0, 1);
+                        self.zeros(3);
+                        self.saturated(1, 3);
+                        self.shuffle_words(0, 0, 0x08);
+                        self.only(8, 0);
+                    } else {
+                        // Signed i64 -> signed i32 [-2^31, 2^31 - 1].
+                        self.saturate_i64_to_i32();
+                    }
+                } else {
+                    self.copy(2, 0);
+                    if op == Op::Qxtn && unsigned {
+                        // The host takes these for signed numbers. PMINUW or PMINUD.
+                        let most = [0x00ff_00ff_00ff_00ff, 0xffff_0000_ffff][scale as usize];
+                        self.constant(1, (most, most));
+                        self.packed_more([0x3a, 0x3b][scale as usize], 0, 1);
+                    }
+                    // PACKSSWB, PACKUSWB, PACKSSDW and PACKUSDW
+                    match (scale, unsigned) {
+                        (0, false) => self.packed(0x63, 0, 0),
+                        (0, true) => self.packed(0x67, 0, 0),
+                        (_, false) => self.packed(0x6b, 0, 0),
+                        (_, true) => self.packed_more(0x2b, 0, 0),
+                    }
+                    // QC, when they are not the same any more.
+                    self.copy(1, 0);
+                    self.widen(scale, unsigned, 1);
+                    self.saturated(1, 2);
+                    self.only(8, 0);
                 }
-                // PACKSSWB, PACKUSWB, PACKSSDW and PACKUSDW
-                match (scale, unsigned) {
-                    (0, false) => self.packed(0x63, 0, 0),
-                    (0, true) => self.packed(0x67, 0, 0),
-                    (_, false) => self.packed(0x6b, 0, 0),
-                    (_, true) => self.packed_more(0x2b, 0, 0),
+                if scalar {
+                    self.zero_above(1 << scale, 0);
+                    return self.set_v(d, 0);
                 }
-                // QC, when they are not the same any more.
-                self.copy(1, 0);
-                self.widen(scale, unsigned, 1);
-                self.saturated(1, 2);
-                self.only(8, 0);
                 return self.set_half(d, bit(word, 30));
             }
             Op::AddpScalar => {
@@ -1147,7 +1507,8 @@ impl Block {
     /// Those that make lanes of twice the size.
     fn long(&mut self, op: Op, word: u32) {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
-        let (u, half) = (bit(word, 29), if bit(word, 30) { 8 } else { 0 });
+        let scalar = bit(word, 28);
+        let (u, half) = (bit(word, 29), if bit(word, 30) && !scalar { 8 } else { 0 });
         let mut scale = bits(word, 22, 2);
         if op == Op::Shll2 {
             scale = bits(word, 16, 7).ilog2() - 3;
@@ -1172,7 +1533,10 @@ impl Block {
             }
             return self.set_v(d, 0);
         }
-        let element = matches!(op, Op::MullElement | Op::MlalMlslElement);
+        let element = matches!(
+            op,
+            Op::MullElement | Op::MlalMlslElement | Op::QdmullElement | Op::QdmlalElement
+        );
         if element {
             let (high, low) = (bits(word, 11, 1), bits(word, 20, 2));
             let (m, at) = if scale == 1 {
@@ -1191,6 +1555,33 @@ impl Block {
         self.widen(scale, u || op == Op::Pmull, 1);
         let subtract = if element { bit(word, 14) } else { bit(word, 13) };
         match op {
+            Op::Qdmull | Op::QdmullElement | Op::Qdmlal | Op::QdmlalElement => {
+                self.clobber();
+                let active_out = if scalar { 2 << scale } else { 16 };
+                if scalar {
+                    self.zero_above(active_out, 0);
+                    self.zero_above(active_out, 1);
+                }
+                if scale == 2 {
+                    self.packed_more(0x28, 0, 1); // PMULDQ -> exact i64 a*b
+                } else {
+                    self.multiply(2, 0, 1); // PMULLD -> exact i32 a*b
+                }
+                // Double with saturation: 2*a*b wraps to INT_MIN iff a == MIN && b == MIN.
+                self.shift_lanes(scale + 1, LEFT, 0, 1);
+                let min_val = if scale == 2 { 1_u64 << 63 } else { 0x8000_0000_8000_0000 };
+                self.constant(2, (min_val, min_val));
+                self.equal(scale + 1, 2, 0);
+                self.add_lanes(scale + 1, 0, 2); // INT_MIN -> INT_MAX
+                self.zeros(1);
+                self.saturated(2, 1);
+                if matches!(op, Op::Qdmlal | Op::QdmlalElement) {
+                    self.copy(1, 0);
+                    self.get_active(0, d, active_out);
+                    self.sat_add_sub_lanes(scale + 1, false, subtract);
+                }
+                self.zero_above(active_out, 0);
+            }
             Op::AddSubLong | Op::AddSubWide if subtract => self.subtract_lanes(scale + 1, 0, 1),
             Op::AddSubLong | Op::AddSubWide => self.add_lanes(scale + 1, 0, 1),
             Op::AbalAbdl => {
