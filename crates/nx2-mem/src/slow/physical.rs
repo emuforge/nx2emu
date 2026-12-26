@@ -66,6 +66,12 @@ impl PhysicalMemory {
         &self.0.monitor
     }
 
+    /// Direct host pointer into guest main memory (not supported by the safe page-table backend).
+    #[must_use]
+    pub fn direct_ptr(&self, _address: PAddr, _size: usize) -> Option<*const u8> {
+        None
+    }
+
     /// Copies from guest memory. This is the graphics processor's side: it is not tracked.
     pub fn copy_out(&self, address: PAddr, out: &mut [u8]) {
         self.each_part(address, out.len(), |page, offset, range| match page {

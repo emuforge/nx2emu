@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use forge_app::screen::{Screen, SharedBuffer, SharedPicture};
+use forge_app::screen::Screen;
+#[cfg(unix)]
+use forge_app::screen::{SharedBuffer, SharedPicture};
 use forge_app::standalone::{Axis, Console, Input, PLAYERS, Pace, SoundFeed, Start};
 use nx2_core::{
     Anisotropy, Card, Live, MemoryUse, Resolution, Settings, SoundOut, TextureCompression, Times,
@@ -24,6 +26,7 @@ pub struct Game {
     last_pads: [Option<hid::Pad>; PLAYERS],
     /// Width for height of the last picture.
     shape: f64,
+    #[cfg(unix)]
     sharing: Sharing,
     times: Option<Times>,
     sound: Arc<Sound>,
@@ -54,6 +57,7 @@ impl SoundOut for Sound {
 }
 
 /// Whether the renderer's pictures go to the window without a copy through memory.
+#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sharing {
     /// There was no window to ask yet.
@@ -135,6 +139,7 @@ impl Game {
             plugged,
             last_pads,
             shape: 16.0 / 9.0,
+            #[cfg(unix)]
             sharing: Sharing::Unknown,
             times,
             sound,
@@ -149,6 +154,7 @@ impl Game {
     }
 
     /// Whether the window can take the renderer's buffers. A window is there from its first picture on.
+    #[cfg(unix)]
     fn shares(&mut self, screen: &Screen<'_>) -> bool {
         if self.sharing == Sharing::Unknown
             && let Some(window) = screen.sharing()
@@ -178,6 +184,7 @@ impl Game {
     }
 
     /// Shows the new picture, if there is one, from the renderer's own buffer.
+    #[cfg(unix)]
     fn present_shared(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
         let live = self.live.as_ref().ok_or(OFF)?;
         let (made, making) = live.making();
@@ -255,6 +262,7 @@ impl Console for Game {
         live.ended().map_or(Ok(()), Err)
     }
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(unix)]
         if self.shares(screen) {
             match self.present_shared(screen) {
                 Ok(()) => return Ok(()),

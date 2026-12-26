@@ -745,11 +745,17 @@ impl Gpu {
                         opening.instance.get_physical_device_memory_properties(card.physical),
                     )
                 };
+                #[cfg(unix)]
                 let outside = card.shares.map(|uuids| crate::share::Outside {
                     memory: khr::external_memory_fd::Device::new(&opening.instance, &device),
                     semaphore: khr::external_semaphore_fd::Device::new(&opening.instance, &device),
                     uuids,
                 });
+                #[cfg(not(unix))]
+                let outside: Option<crate::share::Outside> = {
+                    let _ = card.shares;
+                    None
+                };
                 Ok(Self {
                     outside,
                     sparse: card.sparse,

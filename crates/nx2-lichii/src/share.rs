@@ -9,16 +9,22 @@
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg(unix)]
 use std::ffi::CStr;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-use ash::{khr, vk};
+#[cfg(unix)]
+use ash::khr;
+use ash::vk;
 use nx2_gpu::Frame;
 
-use crate::renderer::{Error, Inner, Named};
+#[cfg(unix)]
+use crate::renderer::Named;
+use crate::renderer::{Error, Inner};
 use crate::renderer_vulkan::present::util::download_color_image;
 use crate::renderer_vulkan::vk_scheduler::SubmitWatch;
 use crate::vulkan_common::vulkan_device::Device;
@@ -29,14 +35,17 @@ pub struct SharedBuffer {
     /// Its number. None is used twice.
     pub id: u32,
     /// The memory, an allocation of its own, as an opaque file descriptor.
+    #[cfg(unix)]
     pub memory: OwnedFd,
     /// The size of the allocation.
     pub allocation: u64,
     /// The size of the buffer, which starts at the start of the memory.
     pub size: u64,
     /// Signalled by the card when a picture is in the buffer.
+    #[cfg(unix)]
     pub ready: OwnedFd,
     /// Signalled by the window when it does not read the buffer any more.
+    #[cfg(unix)]
     pub released: OwnedFd,
 }
 
@@ -183,8 +192,10 @@ impl Shares {
 }
 
 /// Runs its functions in reverse order unless it is told that all went well.
+#[cfg(unix)]
 struct Undo<'a>(Vec<Box<dyn FnOnce() + 'a>>);
 
+#[cfg(unix)]
 impl Drop for Undo<'_> {
     fn drop(&mut self) {
         while let Some(f) = self.0.pop() {
@@ -193,6 +204,17 @@ impl Drop for Undo<'_> {
     }
 }
 
+#[cfg(not(unix))]
+fn slot(
+    _device: &Device,
+    _outside: &Outside,
+    _id: u32,
+    _size: u64,
+) -> Result<(Slot, SharedBuffer), Error> {
+    Err(Error::NoMemoryType("other programs"))
+}
+
+#[cfg(unix)]
 fn slot(
     device: &Device,
     outside: &Outside,
@@ -277,7 +299,9 @@ fn slot(
 
 /// What Vulkan needs to share with others.
 pub(crate) struct Outside {
+    #[cfg(unix)]
     memory: khr::external_memory_fd::Device,
+    #[cfg(unix)]
     semaphore: khr::external_semaphore_fd::Device,
     /// The device's and the driver's, for others to find the same.
     uuids: [[u8; 16]; 2],
@@ -285,6 +309,7 @@ pub(crate) struct Outside {
 
 impl Outside {
     /// `None` when the device was not made with the extensions for this.
+    #[cfg(unix)]
     fn new(device: &Device) -> Option<Self> {
         let dld = device.get_dispatch_loader();
         let instance = &dld.instance.instance;
@@ -304,6 +329,11 @@ impl Outside {
             semaphore: khr::external_semaphore_fd::Device::new(instance, &dld.device),
             uuids: [id.device_uuid, id.driver_uuid],
         })
+    }
+
+    #[cfg(not(unix))]
+    fn new(_device: &Device) -> Option<Self> {
+        None
     }
 }
 

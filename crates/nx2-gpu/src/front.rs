@@ -19,6 +19,7 @@ use crate::device_ranges::DeviceRanges;
 use crate::dma_pusher::CommandList;
 use crate::gpu::{Channel, Gpu, Hold, Shared, Work};
 use crate::gpu_timestamp::{AmpereAnchor, GpuClock, read_gpu_timestamp};
+#[cfg(target_os = "linux")]
 use crate::log;
 use crate::memory_manager::{Mapping, MemoryManager};
 use crate::nx2::Semaphores;

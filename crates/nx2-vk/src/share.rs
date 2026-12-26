@@ -6,13 +6,18 @@
 //! The renderer writes only to a buffer that is not the one handed out last, and waits on `released` first when it handed
 //! that buffer out before.
 
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
-use ash::{khr, vk};
+#[cfg(unix)]
+use ash::khr;
+use ash::vk;
 
-use crate::gpu::{Error, Gpu, Named};
+#[cfg(unix)]
+use crate::gpu::Named;
+use crate::gpu::{Error, Gpu};
 use crate::{Inner, SHOWN};
 
 /// One buffer of the card, for whoever shows pictures. Whoever imports a descriptor owns it then.
@@ -21,14 +26,17 @@ pub struct SharedBuffer {
     /// Its number. None is used twice.
     pub id: u32,
     /// The memory, an allocation of its own, as an opaque file descriptor.
+    #[cfg(unix)]
     pub memory: OwnedFd,
     /// The size of the allocation.
     pub allocation: u64,
     /// The size of the buffer, which starts at the start of the memory.
     pub size: u64,
     /// Signalled by the card when a picture is in the buffer.
+    #[cfg(unix)]
     pub ready: OwnedFd,
     /// Signalled by the window when it does not read the buffer any more.
+    #[cfg(unix)]
     pub released: OwnedFd,
 }
 
@@ -63,6 +71,7 @@ pub const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     /// Never handed out.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Fresh,
     /// Handed out last.
     Shown,
@@ -164,8 +173,10 @@ impl Shares {
 }
 
 /// Runs its functions in reverse order unless it is told that all went well.
+#[cfg(unix)]
 struct Undo<'a>(Vec<Box<dyn FnOnce() + 'a>>);
 
+#[cfg(unix)]
 impl Drop for Undo<'_> {
     fn drop(&mut self) {
         while let Some(f) = self.0.pop() {
@@ -174,6 +185,12 @@ impl Drop for Undo<'_> {
     }
 }
 
+#[cfg(not(unix))]
+fn slot(_gpu: &Gpu, _id: u32, _size: u64) -> Result<(Slot, SharedBuffer), Error> {
+    Err(Error::NoMemoryType("other programs"))
+}
+
+#[cfg(unix)]
 fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
     let Some(outside) = &gpu.outside else { return Err(Error::NoMemoryType("other programs")) };
     let device = &gpu.device;
@@ -247,7 +264,9 @@ fn slot(gpu: &Gpu, id: u32, size: u64) -> Result<(Slot, SharedBuffer), Error> {
 
 /// What Vulkan needs to share with others.
 pub struct Outside {
+    #[cfg(unix)]
     pub memory: khr::external_memory_fd::Device,
+    #[cfg(unix)]
     pub semaphore: khr::external_semaphore_fd::Device,
     /// The device's and the driver's, for others to find the same.
     pub uuids: [[u8; 16]; 2],

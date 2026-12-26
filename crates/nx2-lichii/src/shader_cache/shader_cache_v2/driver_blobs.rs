@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -37,6 +37,25 @@ pub struct DeviceIdentity {
     pub driver_id: u32,
     pub driver_version: u32,
     pub pipeline_cache_uuid: [u8; 16],
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, out: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut out: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !out.is_empty() {
+        match std::os::windows::fs::FileExt::seek_read(file, out, offset)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            done => {
+                offset += done as u64;
+                out = &mut out[done..];
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_blob_kind(kind: RecordKind) -> bool {
@@ -389,7 +408,7 @@ impl DriverBlobStore {
         };
 
         let mut bytes = vec![0; (RECORD_HEADER_SIZE + payload_size + RECORD_HASH_SIZE) as usize];
-        let read = reader.read_exact_at(&mut bytes, offset).is_ok();
+        let read = read_exact_at(&reader, &mut bytes, offset).is_ok();
         let record = if read { parse_record(&bytes, offset) } else { None };
         let size = record
             .filter(|record| record.kind == kind && record.key == key)

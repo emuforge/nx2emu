@@ -87,6 +87,7 @@ pub enum Error {
     StepLimit,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Error {
     const ALL: [Self; 12] = [
         Self::FifoUnderflow,
