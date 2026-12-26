@@ -1,6 +1,6 @@
 //! Which instructions go into one block: those that follow each other when the program runs, across jumps.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use nx2_cpu::{Op, decode};
 
@@ -15,9 +15,9 @@ const AHEAD: usize = 8;
 #[derive(Default)]
 pub struct Usual {
     /// Which way conditional jumps mostly go, by their addresses: whether they are taken.
-    pub taken: HashMap<u64, bool>,
+    pub taken: BTreeMap<u64, bool>,
     /// The instructions that had small operands which are to be zero.
-    pub small: HashSet<u64>,
+    pub small: BTreeSet<u64>,
 }
 
 #[derive(Clone, Copy)]

@@ -5,7 +5,7 @@
 //! away by taking away the ways to it: a core that is in it comes to its end, or to that of a loop's body, and finds it no
 //! more.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Relaxed, SeqCst},
@@ -173,10 +173,10 @@ struct State {
     /// Bytes used for [`Tally`].
     tallies: usize,
     /// What the blocks have counted: how often a conditional jump was taken, and how often it was come to.
-    jumps: HashMap<u64, (u64, u64)>,
+    jumps: BTreeMap<u64, (u64, u64)>,
     usual: Usual,
     /// How often the host has stopped at small operands of an instruction.
-    stops: HashMap<u64, u32>,
+    stops: BTreeMap<u64, u32>,
     /// How often a block at this address has been made to count.
     counted: HashMap<u64, u8>,
     /// The memory is full, and somebody waits until all cores have left it.
@@ -531,22 +531,22 @@ impl Cache {
             state.counted.remove(&pc);
             self.take_away(&mut state, pc);
         }
-        // Other code can be there next.
-        let State { usual, jumps, stops, .. } = &mut *state;
-        if size / 4 < (usual.taken.len() + stops.len()) as u64 {
-            for at in (start & !3..end).step_by(4) {
-                usual.taken.remove(&at);
-                usual.small.remove(&at);
-                jumps.remove(&at);
-                stops.remove(&at);
+        // Other code can be there next: O(log N + K) range removal avoids scanning every 4-byte
+        // instruction slot under the global cache lock when invalidating large data/DMA ranges.
+        fn remove_map_range<V>(map: &mut BTreeMap<u64, V>, start: u64, end: u64) {
+            let keys: Vec<u64> = map.range(start..end).map(|(&at, _)| at).collect();
+            for at in keys {
+                map.remove(&at);
             }
-        } else {
-            let inside = |at: &u64| (start..end).contains(at);
-            usual.taken.retain(|at, _| !inside(at));
-            usual.small.retain(|at| !inside(at));
-            jumps.retain(|at, _| !inside(at));
-            stops.retain(|at, _| !inside(at));
         }
+        let State { usual, jumps, stops, .. } = &mut *state;
+        remove_map_range(&mut usual.taken, start, end);
+        let small_keys: Vec<u64> = usual.small.range(start..end).copied().collect();
+        for at in small_keys {
+            usual.small.remove(&at);
+        }
+        remove_map_range(jumps, start, end);
+        remove_map_range(stops, start, end);
     }
 
     /// The block that has the host address `code`, in which the core still is.
