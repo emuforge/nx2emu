@@ -68,22 +68,19 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::DupScalar => true,
         Op::PairSimd => !(bit(word, 22) && bits(word, 0, 5) == bits(word, 10, 5)),
         FmovReg | FabsScalar | FnegScalar | FaddScalar | FsubScalar | FmulScalar | FdivScalar
-        | Fcmp | Fcsel | FmovImm | FmovGen | FmaxScalar | FminScalar | FmaxnmScalar
-        | FminnmScalar | CvtfFixed => true,
-        FnmulScalar | FsqrtScalar | FmaddScalar | FcvtFixed => !half,
+        | FnmulScalar | FsqrtScalar | FmaddScalar | Fcmp | Fcsel | FmovImm | FmovGen
+        | FmaxScalar | FminScalar | FmaxnmScalar | FminnmScalar | CvtfFixed => true,
+        FcvtFixed => !half,
         // Single<->Double and Half<->Single (not Half<->Double).
         Fcvt => {
             let to = bits(word, 15, 2);
             (!half && to < 2) || (half && to == 0) || (bits(word, 22, 2) == 0 && to == 3)
         }
-        CvtfInt => !half,
-        // Not away from zero for the half, which the host does not have.
-        FcvtInt => !half && bits(word, 16, 3) < 2,
-        FrintScalar => !half,
-        // Scalar and 32-bit signed/unsigned vector, plus 64-bit signed vector.
-        Op::Cvtf => !bit(word, 20) && (bit(word, 28) || !bit(word, 29) || !bit(word, 22)),
-        // Single and double vector/scalar fixed-point to float.
-        Op::CvtfFixedVector => bits(word, 16, 7) >= 32,
+        CvtfInt | FcvtInt | FrintScalar => !half,
+        // Single and double (scalar and vector, signed and unsigned).
+        Op::Cvtf => !bit(word, 20),
+        // Single and double vector/scalar fixed-point conversions.
+        Op::CvtfFixedVector | Op::FcvtFixedVector => bits(word, 16, 7) >= 32,
         Op::Fadd
         | Op::Fsub
         | Op::Fmul
@@ -92,12 +89,18 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Fmin
         | Op::Fmaxnm
         | Op::Fminnm
-        | Op::FmulElement => true,
-        Op::Fmla | Op::Fmls => bit(word, 21),
-        Op::FmlaFmlsElement => bit(word, 23),
-        Op::Fccmp => !half,
-        Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt => bit(word, 21),
-        Op::Fabs
+        | Op::FmulElement
+        | Op::Fmla
+        | Op::Fmls
+        | Op::FmlaFmlsElement
+        | Op::Fmulx
+        | Op::FmulxElement
+        | Op::Fcmeq
+        | Op::Fcmge
+        | Op::Fcmgt
+        | Op::Facge
+        | Op::Facgt
+        | Op::Fabs
         | Op::Fneg
         | Op::Fsqrt
         | Op::FcmgtZero
@@ -105,21 +108,32 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::FcmeqZero
         | Op::FcmleZero
         | Op::FcmltZero
-        | Op::Frintn
+        | Op::Fcvtl
+        | Op::Fcvtn
+        | Op::FaddpScalar
+        | Op::FmaxpScalar
+        | Op::FmaxnmpScalar
+        | Op::FmaxAcross
+        | Op::FmaxnmAcross
+        | Op::FaddPair
+        | Op::FmaxPair
+        | Op::FminPair
+        | Op::FmaxnmPair
+        | Op::FminnmPair
+        | Op::Fabd => true,
+        Op::Fccmp => !half,
+        Op::Frintn
         | Op::Frintp
         | Op::Frintm
         | Op::Frintz
+        | Op::Frinta
         | Op::Frintx
-        | Op::Frinti => !bit(word, 20),
-        // To numbers with 32 bits.
-        Op::Fcvtzs | Op::Fcvtns | Op::Fcvtps | Op::Fcvtms => !bit(word, 20) && !bit(word, 22),
-        Op::Fcvtl => true,
-        Op::Fcvtn => bit(word, 22),
-        Op::FaddpScalar | Op::FmaxpScalar | Op::FmaxnmpScalar => bit(word, 29),
-        Op::FmaxAcross | Op::FmaxnmAcross => bit(word, 29),
-        Op::FaddPair | Op::FmaxPair | Op::FminPair | Op::FmaxnmPair | Op::FminnmPair | Op::Fabd => {
-            bit(word, 21)
-        }
+        | Op::Frinti
+        | Op::Fcvtzs
+        | Op::Fcvtns
+        | Op::Fcvtps
+        | Op::Fcvtms
+        | Op::Fcvtas => !bit(word, 20),
         Op::Frsqrte | Op::Frecpe => !bit(word, 20),
         Op::Frsqrts | Op::Frecps => bit(word, 21),
         _ => integer::can(op, word),
@@ -756,7 +770,13 @@ impl Block {
             }
             Op::Fabs | Op::Fneg => {
                 let size = if q { 16 } else { 8 };
-                let one = if f == Double { 1 << 63 } else { 0x8000_0000_8000_0000 };
+                let one = if bit(word, 20) {
+                    0x8000_8000_8000_8000
+                } else if f == Double {
+                    1 << 63
+                } else {
+                    0x8000_0000_8000_0000
+                };
                 self.number(RAX, if op == Op::Fabs { !one } else { one });
                 self.xmm_from(1, RAX);
                 self.sse(0x66, false, 0x0f6c, 1, 1); // PUNPCKLQDQ
@@ -881,6 +901,11 @@ impl Block {
             Op::FaddScalar | Op::FsubScalar | Op::FmulScalar | Op::FnmulScalar | Op::FdivScalar => {
                 if bits(word, 22, 2) == 3 {
                     self.half_binary_scalar(op, n, m);
+                    if op == Op::FnmulScalar {
+                        self.sse(0x66, false, 0x0f7e, 0, RAX);
+                        self.ri(false, 6, RAX, 0x8000);
+                        self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    }
                     self.set_number(d, 0, 4);
                     return;
                 }
@@ -908,6 +933,11 @@ impl Block {
             | Op::FminnmScalar
             | Op::FmaxpScalar
             | Op::FmaxnmpScalar => {
+                if matches!(op, Op::FmaxpScalar | Op::FmaxnmpScalar) && !bit(word, 29) {
+                    self.half_extreme_pair_scalar(word);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 if matches!(
                     op,
                     Op::FmaxScalar | Op::FminScalar | Op::FmaxnmScalar | Op::FminnmScalar
@@ -943,13 +973,36 @@ impl Block {
                 );
             }
             Op::FaddpScalar => {
+                if !bit(word, 29) {
+                    self.hold_vector(n, true);
+                    self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+                    self.take_lane(RAX, n, 0, 1);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.cvt_ph2ps(0, 0);
+                    self.take_lane(RAX, n, 2, 1);
+                    self.sse(0x66, false, 0x0f6e, 1, RAX);
+                    self.cvt_ph2ps(1, 1);
+                    self.sse(0xf3, false, 0x0f58, 0, 1);
+                    self.check_half_1s();
+                    self.cvt_ps2ph(0, 0);
+                    self.sse(0x66, false, 0x0f7e, 0, RAX);
+                    self.rr(false, 0x0fb7, RAX, RAX);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 let size = if wide { 8 } else { 4 };
                 self.number_of(0, n, f);
                 self.get(1, n, size, size);
                 self.sse(scalar, false, 0x0f58, 0, 1);
                 self.check_number(f);
             }
-            Op::Fcvtzs | Op::Fcvtns | Op::Fcvtps | Op::Fcvtms => {
+            Op::Fcvtzs | Op::Fcvtns | Op::Fcvtps | Op::Fcvtms | Op::Fcvtas => {
+                if wide {
+                    self.fcvt_vector_double(op, word);
+                    self.set_number(d, 0, if bit(word, 28) { 8 } else { 16 });
+                    return;
+                }
                 let size = match (bit(word, 28), bit(word, 30)) {
                     (true, _) => 4,
                     (_, true) => 16,
@@ -958,13 +1011,18 @@ impl Block {
                 self.get(0, n, 0, size);
                 if op != Op::Fcvtzs {
                     self.flush_denormals(0, false);
-                    let mode = match op {
-                        Op::Fcvtns => 8,
-                        Op::Fcvtps => 10,
-                        _ => 9,
-                    };
-                    self.sse(0, false, 0x0f28, 1, 0);
-                    self.code.extend([0x66, 0x0f, 0x3a, 0x08, 0xc8, mode]); // ROUNDPS xmm1, xmm0, mode
+                    if op == Op::Fcvtas {
+                        self.check_finite_vector(0, Single);
+                        self.round_away_vector(Single);
+                    } else {
+                        let mode = match op {
+                            Op::Fcvtns => 8,
+                            Op::Fcvtps => 10,
+                            _ => 9,
+                        };
+                        self.sse(0, false, 0x0f28, 1, 0);
+                        self.code.extend([0x66, 0x0f, 0x3a, 0x08, 0xc8, mode]); // ROUNDPS xmm1, xmm0, mode
+                    }
                     if bit(word, 29) {
                         self.four(2, 0x4eff_ffff);
                         self.sse(0, false, 0x0f28, 3, 1);
@@ -974,16 +1032,17 @@ impl Block {
                         self.ri(false, 7, RAX, 15);
                         self.give_up(NOT_EQUAL);
                     }
-                    // For INEXACT flag from original operand, and integer result from rounded operand.
-                    self.sse(0xf3, false, 0x0f5b, 2, 0); // CVTTPS2DQ xmm2, xmm0 (sets PE if fractional)
-                    self.sse(0xf3, false, 0x0f5b, 0, 1); // CVTTPS2DQ xmm0, xmm1
+                    // Convert rounded operand first, check signed overflow before triggering PE from original.
+                    self.sse(0xf3, false, 0x0f5b, 3, 1); // CVTTPS2DQ xmm3, xmm1
                     if !bit(word, 29) {
                         self.four(1, 0x8000_0000);
-                        self.sse(0x66, false, 0x0f76, 1, 0);
+                        self.sse(0x66, false, 0x0f76, 1, 3);
                         self.sse(0, false, 0x0f50, RAX, 1);
                         self.rr(false, 0x85, RAX, RAX);
                         self.give_up(NOT_EQUAL);
                     }
+                    self.sse(0xf3, false, 0x0f5b, 2, 0); // CVTTPS2DQ xmm2, xmm0 (sets PE if fractional)
+                    self.sse(0, false, 0x0f28, 0, 3);
                 } else if bit(word, 29) {
                     // From 0 to the last number below 2^31. The host's flags would be wrong for others.
                     self.four(1, 0x4eff_ffff);
@@ -1003,21 +1062,41 @@ impl Block {
                     self.rr(false, 0x85, RAX, RAX);
                     self.give_up(NOT_EQUAL);
                 }
+                self.only(size, 0);
             }
-            Op::Frintn | Op::Frintp | Op::Frintm | Op::Frintz | Op::Frintx | Op::Frinti => {
+            Op::Frintn
+            | Op::Frintp
+            | Op::Frintm
+            | Op::Frintz
+            | Op::Frinta
+            | Op::Frintx
+            | Op::Frinti => {
                 let size = if bit(word, 30) { 16 } else { 8 };
-                let mode = match op {
-                    Op::Frintn => 8,
-                    Op::Frintp => 10,
-                    Op::Frintm => 9,
-                    Op::Frintz => 11,
-                    Op::Frintx => 4,
-                    _ => 12,
-                };
                 self.get(0, n, 0, size);
                 self.flush_denormals(0, wide);
-                self.code.extend([0x66, 0x0f, 0x3a, if wide { 0x09 } else { 0x08 }, 0xc0, mode]);
-                self.check_vector(f);
+                if op == Op::Frinta {
+                    self.check_finite_vector(0, f);
+                    self.round_away_vector(f);
+                    self.sse(0, false, 0x0f28, 0, 1);
+                } else {
+                    let mode = match op {
+                        Op::Frintn => 8,
+                        Op::Frintp => 10,
+                        Op::Frintm => 9,
+                        Op::Frintz => 11,
+                        Op::Frintx => 4,
+                        _ => 12,
+                    };
+                    self.code.extend([
+                        0x66,
+                        0x0f,
+                        0x3a,
+                        if wide { 0x09 } else { 0x08 },
+                        0xc0,
+                        mode,
+                    ]);
+                    self.check_vector(f);
+                }
                 self.only(size, 0);
             }
             Op::Fcvtl => {
@@ -1040,9 +1119,17 @@ impl Block {
                 if bit(word, 30) {
                     self.hold_vector(d, true);
                 }
-                self.get(0, n, 0, 16);
-                self.sse(0x66, false, 0x0f5a, 0, 0); // CVTPD2PS
-                self.check_vector(Single);
+                if bit(word, 22) {
+                    self.get(0, n, 0, 16);
+                    self.sse(0x66, false, 0x0f5a, 0, 0); // CVTPD2PS
+                    self.check_vector(Single);
+                } else {
+                    self.hold_vector(n, true);
+                    self.give_up_on_fpcr(1 << 26); // AHP
+                    self.get(0, n, 0, 16);
+                    self.check_half_4s();
+                    self.cvt_ps2ph(0, 0);
+                }
                 if bit(word, 30) {
                     self.get(1, d, 0, 8);
                     self.sse(0x66, false, 0x0f6c, 1, 0);
@@ -1054,11 +1141,31 @@ impl Block {
                 return;
             }
             Op::FsqrtScalar => {
+                if bits(word, 22, 2) == 3 {
+                    self.hold_vector(n, true);
+                    self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+                    self.take_lane(RAX, n, 0, 1);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.cvt_ph2ps(0, 0);
+                    self.sse(0xf3, false, 0x0f51, 0, 0);
+                    self.check_half_1s();
+                    self.cvt_ps2ph(0, 0);
+                    self.sse(0x66, false, 0x0f7e, 0, RAX);
+                    self.rr(false, 0x0fb7, RAX, RAX);
+                    self.sse(0x66, false, 0x0f6e, 0, RAX);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 self.number_of(0, n, f);
                 self.sse(scalar, false, 0x0f51, 0, 0);
                 self.check_number(f);
             }
             Op::FmaddScalar => {
+                if bits(word, 22, 2) == 3 {
+                    self.half_madd_scalar(word);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 self.number_of(0, bits(word, 10, 5), f);
                 let a = self.read(1, n, f.size(), false);
                 let b = self.read(2, m, f.size(), false);
@@ -1151,21 +1258,26 @@ impl Block {
             }
             Op::Cvtf if bit(word, 28) || f == Double => {
                 let unsigned = bit(word, 29);
-                self.sse(0, false, 0x0f57, 0, 0);
-                self.take_lane(RAX, n, 0, if wide { 3 } else { 2 });
-                if !wide && !unsigned {
-                    self.rr(true, 0x63, RAX, RAX); // MOVSXD
-                }
-                if wide && unsigned {
-                    self.rr(true, 0x85, RAX, RAX);
-                    self.give_up(NEGATIVE);
-                }
-                self.sse(scalar, true, 0x0f2a, 0, RAX);
-                if !bit(word, 28) {
-                    self.sse(0, false, 0x0f57, 1, 1);
-                    self.take_lane(RAX, n, 8, 3);
-                    self.sse(0xf2, true, 0x0f2a, 1, RAX);
-                    self.sse(0x66, false, 0x0f6c, 0, 1); // PUNPCKLQDQ
+                if wide {
+                    let lanes = if bit(word, 28) { 1 } else { 2 };
+                    self.zeros(2);
+                    for lane in 0..lanes {
+                        self.take_lane(RAX, n, 8 * lane, 3);
+                        self.convert_int_scaled(Double, true, unsigned, 0);
+                        if lane == 0 {
+                            self.sse(0, false, 0x0f28, 2, 0);
+                        } else {
+                            self.sse(0x66, false, 0x0f6c, 2, 0);
+                        }
+                    }
+                    self.sse(0, false, 0x0f28, 0, 2);
+                } else {
+                    self.sse(0, false, 0x0f57, 0, 0);
+                    self.take_lane(RAX, n, 0, 2);
+                    if !unsigned {
+                        self.rr(true, 0x63, RAX, RAX); // MOVSXD
+                    }
+                    self.sse(scalar, true, 0x0f2a, 0, RAX);
                 }
             }
             Op::Cvtf => {
@@ -1189,12 +1301,25 @@ impl Block {
                 }
             }
             Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt => {
+                if !bit(word, 21) {
+                    self.half_compare_lanes(op, word);
+                    return;
+                }
                 self.compare_lanes(op, word, f);
             }
             Op::FcmgtZero | Op::FcmgeZero | Op::FcmeqZero | Op::FcmleZero | Op::FcmltZero => {
+                if bit(word, 20) {
+                    self.half_compare_lanes(op, word);
+                    return;
+                }
                 self.compare_lanes(op, word, f);
             }
             Op::FmaxAcross | Op::FmaxnmAcross => {
+                if !bit(word, 29) {
+                    self.half_extreme_across(word);
+                    self.set_number(d, 0, 4);
+                    return;
+                }
                 self.get(0, n, 0, 16);
                 for _ in 0..2 {
                     self.sse(0, false, 0x0f28, 1, 0);
@@ -1217,11 +1342,36 @@ impl Block {
                 self.fcvt_fixed(word, f);
                 return;
             }
+            Op::FcvtFixedVector => {
+                self.fcvt_fixed_vector(word);
+                return;
+            }
             Op::Frsqrte | Op::Frecpe => self.estimate(op, word, f),
             Op::Frsqrts | Op::Frecps => self.step_op(op, word, f),
-            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv if !bit(word, 21) => {
-                self.half_binary_vector(op, word);
+            Op::Fsqrt if bit(word, 20) => {
+                self.half_sqrt_vector(word);
                 self.set_number(d, 0, 16);
+                return;
+            }
+            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fabd | Op::Fmulx if !bit(word, 21) => {
+                self.half_binary_vector(op, word);
+                self.set_number(d, 0, if bit(word, 28) { 4 } else { 16 });
+                return;
+            }
+            Op::FaddPair | Op::FmaxPair | Op::FminPair | Op::FmaxnmPair | Op::FminnmPair
+                if !bit(word, 21) =>
+            {
+                self.half_pair_vector(op, word);
+                self.set_number(d, 0, 16);
+                return;
+            }
+            Op::Fmla | Op::Fmls if !bit(word, 21) => {
+                self.half_fma_vector(op, word);
+                self.set_number(d, 0, 16);
+                return;
+            }
+            Op::FmlaFmlsElement if !bit(word, 23) => {
+                self.half_fma_element(word);
                 return;
             }
             Op::Fmax | Op::Fmin | Op::Fmaxnm | Op::Fminnm if !bit(word, 21) => {
@@ -1229,8 +1379,8 @@ impl Block {
                 self.set_number(d, 0, 16);
                 return;
             }
-            Op::FmulElement if !bit(word, 23) => {
-                self.half_mul_element(word);
+            Op::FmulElement | Op::FmulxElement if !bit(word, 23) => {
+                self.half_mul_element(op, word);
                 return;
             }
             _ => self.vectors(op, word, f, vector),
@@ -1299,7 +1449,27 @@ impl Block {
             Self::table(WORD_NUMBERS + if wide { 16 } else { 14 }),
             false,
         );
-        self.round(f, 1, 0, [8, 10, 9, 11][bits(word, 19, 2) as usize]);
+        if bit(word, 18) {
+            // Away from zero (FCVTAS / FCVTAU).
+            self.check_number_inner(f, true);
+            self.zeros(1);
+            self.round(f, 1, 0, 11);
+            self.sse(0, false, 0x0f28, 2, 0);
+            self.sse(scalar, false, 0x0f5c, 2, 1);
+            self.sse(scalar, false, 0x0f58, 2, 2);
+            self.round(f, 2, 2, 11);
+            self.sse(scalar, false, 0x0f58, 1, 2);
+            let sign = if wide { 1 << 63 } else { 0x8000_0000 };
+            self.number(RAX, sign);
+            self.xmm_from(2, RAX);
+            self.sse(0, false, 0x0f28, 3, 2);
+            self.sse(0, false, 0x0f54, 3, 0);
+            self.sse(0, false, 0x0f55, 2, 1);
+            self.sse(0, false, 0x0f56, 2, 3);
+            self.sse(0, false, 0x0f28, 1, 2);
+        } else {
+            self.round(f, 1, 0, [8, 10, 9, 11][bits(word, 19, 2) as usize]);
+        }
         if unsigned && long {
             self.sse(0x66, wide, 0x0f7e, 1, RAX);
             // The number 2^63, below which are all that are neither negative nor too large.
@@ -1323,12 +1493,12 @@ impl Block {
         self.mov(true, to, RAX);
     }
 
-    /// FADD, FSUB, FMUL, FMLA and FMLS, also with one element for all lanes.
+    /// FADD, FSUB, FMUL, FMULX, FMLA and FMLS, also with one element for all lanes.
     fn vectors(&mut self, op: Op, word: u32, f: Format, vector: u8) {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let wide = f == Double;
-        let element = matches!(op, Op::FmulElement | Op::FmlaFmlsElement);
-        let one = (element || op == Op::Fabd) && bit(word, 28);
+        let element = matches!(op, Op::FmulElement | Op::FmlaFmlsElement | Op::FmulxElement);
+        let one = (element || matches!(op, Op::Fabd | Op::Fmulx)) && bit(word, 28);
         // Zeros in the lanes above, where every operation here gives zero again.
         let size = match (one, bit(word, 30)) {
             (true, _) if wide => 8,
@@ -1343,7 +1513,17 @@ impl Block {
         let fused = matches!(op, Op::Fmla | Op::Fmls | Op::FmlaFmlsElement);
         // These need both in registers that they can change.
         let copies = pairs
-            || matches!(op, Op::Fdiv | Op::Fsqrt | Op::Fmax | Op::Fmaxnm | Op::Fmin | Op::Fminnm);
+            || matches!(
+                op,
+                Op::Fdiv
+                    | Op::Fsqrt
+                    | Op::Fmax
+                    | Op::Fmaxnm
+                    | Op::Fmin
+                    | Op::Fminnm
+                    | Op::Fmulx
+                    | Op::FmulxElement
+            );
         let (mut a, mut b) = (0, 1);
         if copies {
             self.get(0, n, 0, size);
@@ -1411,6 +1591,12 @@ impl Block {
             }
             Op::Fadd => self.three(vector, 0x58, 0, a, b),
             Op::Fsub | Op::Fabd => self.three(vector, 0x5c, 0, a, b),
+            Op::Fmulx | Op::FmulxElement => {
+                // Reject Inf/NaN before multiplying so 0 * Inf never pollutes MXCSR.IE.
+                self.check_finite_vector(0, f);
+                self.check_finite_vector(1, f);
+                self.three(vector, 0x59, 0, 0, 1);
+            }
             _ => self.three(vector, 0x59, 0, a, b),
         }
         self.check_vector(f);
@@ -1922,18 +2108,40 @@ impl Block {
         self.sse(0x66, false, 0x0f6e, 0, RAX);
     }
 
-    /// Vector half-precision `FADD`, `FSUB`, `FMUL`, `FDIV` (4H and 8H).
+    /// Vector/scalar half-precision `FADD`, `FSUB`, `FMUL`, `FDIV`, `FABD`, `FMULX`.
     fn half_binary_vector(&mut self, op: Op, word: u32) {
-        let (n, m, q) = (bits(word, 5, 5), bits(word, 16, 5), bit(word, 30));
+        let (n, m, q, one) = (bits(word, 5, 5), bits(word, 16, 5), bit(word, 30), bit(word, 28));
         self.hold_vector(n, true);
         self.hold_vector(m, true);
         self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
         let opcode = match op {
             Op::Fadd => 0x0f58,
-            Op::Fsub => 0x0f5c,
+            Op::Fsub | Op::Fabd => 0x0f5c,
             Op::Fdiv => 0x0f5e,
             _ => 0x0f59,
         };
+        if one {
+            self.take_lane(RAX, n, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            self.cvt_ph2ps(0, 0);
+            self.take_lane(RAX, m, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 1, RAX);
+            self.cvt_ph2ps(1, 1);
+            if op == Op::Fmulx {
+                self.check_finite_vector(0, Single);
+                self.check_finite_vector(1, Single);
+            }
+            self.sse(0xf3, false, opcode, 0, 1);
+            self.check_half_1s();
+            self.cvt_ps2ph(0, 0);
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            if op == Op::Fabd {
+                self.ri(false, 4, RAX, 0x7fff);
+            }
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            return;
+        }
         let halves = if q { 2 } else { 1 };
         let mut low_saved = false;
         for half in 0..halves {
@@ -1942,20 +2150,18 @@ impl Block {
             self.get(1, m, at, 8);
             self.cvt_ph2ps(0, 0);
             self.cvt_ph2ps(1, 1);
+            if op == Op::Fmulx {
+                self.check_finite_vector(0, Single);
+                self.check_finite_vector(1, Single);
+            }
             self.sse(0, false, opcode, 0, 1);
-            // Check every lane is 0.0 or 0x3880_0000 < |res| <= 0x7f80_0000 (no NaN, no subnormal f16).
-            self.with_table(1, 0xdb, 2, 0, WORD_NUMBERS); // |res|
-            self.with_table(1, 0x66, 3, 2, WORD_NUMBERS + 2); // |res| > +Inf (NaN)
-            self.four(1, 0x3880_0000);
-            self.sse(0x66, false, 0x0f66, 1, 2); // 0x3880_0000 > |res| (subnormal f16 or 0)
-            self.sse(0x66, false, 0x0fdb, 1, 2); // non-zero where 0 < |res| < 0x3880_0000
-            self.sse(0x66, false, 0x0feb, 3, 1);
-            self.four(1, 0x3880_0000);
-            self.sse(0x66, false, 0x0f76, 1, 2); // |res| == 0x3880_0000 (HALF_MIN)
-            self.sse(0x66, false, 0x0feb, 3, 1);
-            self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xdb]); // PTEST xmm3, xmm3
-            self.give_up(NOT_EQUAL);
+            self.check_half_4s();
             self.cvt_ps2ph(0, 0);
+            if op == Op::Fabd {
+                self.number(RAX, 0x7fff_7fff_7fff_7fff);
+                self.xmm_from(1, RAX);
+                self.sse(0x66, false, 0x0fdb, 0, 1);
+            }
             if halves == 2 && half == 0 {
                 self.sse(0x66, true, 0x0f7e, 0, RDX); // save low 4 half lanes in RDX
                 low_saved = true;
@@ -1965,6 +2171,8 @@ impl Block {
             self.sse(0x66, true, 0x0f6e, 1, RDX);
             self.sse(0x66, false, 0x0f6c, 1, 0); // PUNPCKLQDQ xmm1, xmm0
             self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
         }
     }
 
@@ -2124,8 +2332,8 @@ impl Block {
         self.give_up(NOT_EQUAL);
     }
 
-    /// Half-precision `FMUL` by element (`H`, `4H`, `8H`).
-    fn half_mul_element(&mut self, word: u32) {
+    /// Half-precision `FMUL` / `FMULX` by element (`H`, `4H`, `8H`).
+    fn half_mul_element(&mut self, op: Op, word: u32) {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let (reg_m, index) = (m & 15, bits(word, 11, 1) << 2 | bits(word, 21, 1) << 1 | m >> 4);
         let (one, q) = (bit(word, 28), bit(word, 30));
@@ -2139,6 +2347,10 @@ impl Block {
             self.take_lane(RAX, reg_m, 2 * index, 1);
             self.sse(0x66, false, 0x0f6e, 1, RAX);
             self.cvt_ph2ps(1, 1);
+            if op == Op::FmulxElement {
+                self.check_finite_vector(0, Single);
+                self.check_finite_vector(1, Single);
+            }
             self.sse(0xf3, false, 0x0f59, 0, 1);
             self.check_half_1s();
             self.cvt_ps2ph(0, 0);
@@ -2158,6 +2370,10 @@ impl Block {
             self.cvt_ph2ps(1, 1);
             self.sse(0x66, false, 0x0f70, 1, 1);
             self.byte(0); // broadcast lane 0 to all 4 lanes
+            if op == Op::FmulxElement {
+                self.check_finite_vector(0, Single);
+                self.check_finite_vector(1, Single);
+            }
             self.sse(0, false, 0x0f59, 0, 1);
             self.check_half_4s();
             self.cvt_ps2ph(0, 0);
@@ -2170,6 +2386,8 @@ impl Block {
             self.sse(0x66, true, 0x0f6e, 1, RDX);
             self.sse(0x66, false, 0x0f6c, 1, 0);
             self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
         }
         self.set_number(d, 0, 16);
     }
@@ -2612,5 +2830,588 @@ impl Block {
         self.sse(scalar, long || unsigned, 0x0f2c, RAX, 0);
         let to = self.result(d);
         self.mov(long, to, RAX);
+    }
+
+    /// Gives up if any lane in `reg` is Inf or NaN (`|x| > max_finite`). Clobbers `XMM2`, `XMM3`, `RAX`.
+    fn check_finite_vector(&mut self, reg: Reg, f: Format) {
+        let double = f == Double;
+        let first = WORD_NUMBERS + if double { 6 } else { 0 };
+        self.with_table(1, 0xdb, 2, reg, first); // |x|
+        if double {
+            self.number(RAX, 0x7fef_ffff_ffff_ffff);
+            self.xmm_from(3, RAX);
+            self.sse(0x66, false, 0x0f6c, 3, 3);
+            self.code.extend([0x66, 0x0f, 0x38, 0x37, 0xd3]); // PCMPGTQ xmm2, xmm3
+        } else {
+            self.four(3, 0x7f7f_ffff);
+            self.sse(0x66, false, 0x0f66, 2, 3); // PCMPGTD xmm2, xmm3
+        }
+        self.code.extend([0x66, 0x0f, 0x38, 0x17, 0xd2]); // PTEST xmm2, xmm2
+        self.give_up(NOT_EQUAL);
+    }
+
+    /// Vector round-away-from-zero (`FRINTA`): rounds finite lanes in `XMM0` into `XMM1`,
+    /// preserving `XMM0` and sign of zero. Clobbers `XMM2`, `XMM3`, `RAX`.
+    fn round_away_vector(&mut self, f: Format) {
+        let wide = f == Double;
+        let vector = f.vector();
+        let round_op = if wide { 0x09 } else { 0x08 };
+        self.code.extend([0x66, 0x0f, 0x3a, round_op, 0xc8, 11]); // ROUNDPS/PD xmm1, xmm0, 11
+        self.sse(0, false, 0x0f28, 2, 0);
+        self.sse(vector, false, 0x0f5c, 2, 1); // SUBPS/PD xmm2, xmm1
+        self.sse(vector, false, 0x0f58, 2, 2); // ADDPS/PD xmm2, xmm2
+        self.code.extend([0x66, 0x0f, 0x3a, round_op, 0xd2, 11]); // ROUNDPS/PD xmm2, xmm2, 11
+        self.sse(vector, false, 0x0f58, 1, 2); // ADDPS/PD xmm1, xmm2
+        if wide {
+            self.number(RAX, 1 << 63);
+            self.xmm_from(2, RAX);
+            self.sse(0x66, false, 0x0f6c, 2, 2);
+        } else {
+            self.four(2, 0x8000_0000);
+        }
+        self.sse(0, false, 0x0f28, 3, 2);
+        self.sse(0, false, 0x0f54, 3, 0); // sign of xmm0
+        self.sse(0, false, 0x0f55, 2, 1); // ~sign & xmm1
+        self.sse(0, false, 0x0f56, 2, 3);
+        self.sse(0, false, 0x0f28, 1, 2);
+    }
+
+    /// Converts 2 `f64` lanes in `XMM0` to 2 `f32` lanes in the low 64 bits of `XMM0` using
+    /// round-to-odd on the low 29 bits, eliminating double rounding when followed by `VCVTPS2PH`.
+    /// Clobbers `XMM1..3`, `RAX`. Preserves `RCX`, `RDX`.
+    fn f64_rto_to_f32(&mut self) {
+        self.number(RAX, 0x1fff_ffff);
+        self.xmm_from(1, RAX);
+        self.sse(0x66, false, 0x0f6c, 1, 1);
+        self.sse(0, false, 0x0f28, 2, 0);
+        self.sse(0x66, false, 0x0fdb, 2, 1); // low29
+        self.sse(0x66, false, 0x0fdf, 1, 0); // xmm0 & !0x1fff_ffff
+        self.zeros(3);
+        self.code.extend([0x66, 0x0f, 0x38, 0x29, 0xd3]); // PCMPEQQ xmm2, xmm3 (low29 == 0)
+        self.number(RAX, 1 << 29);
+        self.xmm_from(3, RAX);
+        self.sse(0x66, false, 0x0f6c, 3, 3);
+        self.sse(0x66, false, 0x0fdf, 2, 3); // sticky bit (1 << 29 if low29 != 0)
+        self.sse(0x66, false, 0x0feb, 1, 2); // (xmm0 & !0x1fff_ffff) | sticky
+        self.sse(0x66, false, 0x0f5a, 0, 1); // CVTPD2PS xmm0, xmm1
+    }
+
+    /// Double-precision vector/scalar `FCVTZS`/`FCVTNS`/`FCVTPS`/`FCVTMS`/`FCVTAS` (`1D`/`2D`).
+    fn fcvt_vector_double(&mut self, op: Op, word: u32) {
+        let (n, unsigned, one) = (bits(word, 5, 5), bit(word, 29), bit(word, 28));
+        let lanes = if one { 1 } else { 2 };
+        let size = if one { 8 } else { 16 };
+        self.get(0, n, 0, size);
+        self.flush_denormals(0, true);
+        if op == Op::Fcvtzs {
+            self.sse(0, false, 0x0f28, 1, 0);
+        } else if op == Op::Fcvtas {
+            self.check_finite_vector(0, Double);
+            self.round_away_vector(Double);
+        } else {
+            let mode = match op {
+                Op::Fcvtns => 8,
+                Op::Fcvtps => 10,
+                _ => 9,
+            };
+            self.code.extend([0x66, 0x0f, 0x3a, 0x09, 0xc8, mode]); // ROUNDPD xmm1, xmm0, mode
+        }
+        // Check ALL lanes fit strictly within [0, 2^63) (unsigned) or (-2^63, 2^63) (signed)
+        // before running CVTTSD2SI so no MXCSR flag is polluted on bailout.
+        for lane in 0..lanes {
+            if lane == 0 {
+                self.sse(0x66, true, 0x0f7e, 1, RAX);
+            } else {
+                self.sse_3a(true, 0x16, 1, RAX, 1); // PEXTRQ RAX, xmm1, 1
+            }
+            if unsigned {
+                self.number(RCX, 0x43e0_0000_0000_0000);
+                self.rr(true, 0x3b, RAX, RCX);
+                self.give_up(NOT_BELOW);
+            } else {
+                self.rr(true, 0x03, RAX, RAX); // 2 * |x|
+                self.number(RCX, 0x43e0_0000_0000_0000_u64 << 1);
+                self.rr(true, 0x3b, RAX, RCX);
+                self.give_up(NOT_BELOW);
+            }
+        }
+        // Convert lane 0 (rounded value -> integer, original -> PE flag).
+        self.sse(0xf2, true, 0x0f2c, RAX, 1); // CVTTSD2SI RAX, xmm1
+        self.sse(0xf2, true, 0x0f2c, RDX, 0); // CVTTSD2SI RDX, xmm0 (sets PE if fractional)
+        if lanes == 2 {
+            self.sse(0x66, false, 0x0f6d, 1, 1); // PUNPCKHQDQ xmm1, xmm1
+            self.sse(0x66, false, 0x0f6d, 0, 0); // PUNPCKHQDQ xmm0, xmm0
+            self.sse(0xf2, true, 0x0f2c, RCX, 1);
+            self.sse(0xf2, true, 0x0f2c, RDX, 0);
+            self.sse(0x66, true, 0x0f6e, 0, RAX);
+            self.sse_3a(true, 0x22, 0, RCX, 1); // PINSRQ xmm0, RCX, 1
+        } else {
+            self.sse(0x66, true, 0x0f6e, 0, RAX);
+        }
+    }
+
+    /// Vector/scalar `FCVTZS`/`FCVTZU` to fixed-point vector register (`Single` and `Double`).
+    fn fcvt_fixed_vector(&mut self, word: u32) {
+        let (d, n, number, unsigned) =
+            (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 7), bit(word, 29));
+        let (one, q) = (bit(word, 28), bit(word, 30));
+        if number < 64 {
+            // Single precision (1S / 2S / 4S).
+            let fraction = 64 - number;
+            let size = if one {
+                4
+            } else if q {
+                16
+            } else {
+                8
+            };
+            self.get(0, n, 0, size);
+            self.flush_denormals(0, false);
+            let limit = u64::from(((127 + 31 - fraction as i32) as u32) << 23) - 1;
+            if unsigned {
+                // Canonicalize -0.0 -> +0.0 without touching non-zero negatives, then require u32 <= limit.
+                self.with_table(1, 0xdb, 1, 0, WORD_NUMBERS); // |a|
+                self.zeros(2);
+                self.sse(0x66, false, 0x0f76, 1, 2); // xmm1 = (|a| == 0)
+                self.sse(0x66, false, 0x0fdf, 1, 0); // xmm1 = (|a| == 0) ? 0 : a
+            } else {
+                self.with_table(1, 0xdb, 1, 0, WORD_NUMBERS); // |a|
+            }
+            self.four(2, limit);
+            self.sse(0, false, 0x0f28, 3, 1);
+            self.code.extend([0x66, 0x0f, 0x38, 0x3f, 0xda]); // PMAXUD xmm3, xmm2
+            self.sse(0x66, false, 0x0f76, 2, 3); // PCMPEQD xmm2, xmm3
+            self.sse(0, false, 0x0f50, RAX, 2);
+            self.ri(false, 7, RAX, 15);
+            self.give_up(NOT_EQUAL);
+            self.four(1, u64::from((127 + fraction) << 23));
+            self.sse(0, false, 0x0f59, 0, 1); // MULPS xmm0, 2^fraction
+            self.sse(0xf3, false, 0x0f5b, 0, 0); // CVTTPS2DQ
+            self.only(size, 0);
+            self.set_number(d, 0, if one { 4 } else { 16 });
+        } else {
+            // Double precision (1D / 2D).
+            let fraction = 128 - number;
+            let lanes = if one { 1 } else { 2 };
+            let size = if one { 8 } else { 16 };
+            self.get(0, n, 0, size);
+            self.flush_denormals(0, true);
+            let limit = ((1023 + 63 - fraction as i32) as u64) << 52;
+            for lane in 0..lanes {
+                if lane == 0 {
+                    self.sse(0x66, true, 0x0f7e, 0, RAX);
+                } else {
+                    self.sse_3a(true, 0x16, 0, RAX, 1);
+                }
+                if unsigned {
+                    self.mov(true, RCX, RAX);
+                    self.rr(true, 0x03, RCX, RCX);
+                    self.code.extend([0x0f, 0x84, 0, 0, 0, 0]);
+                    let is_zero = self.code.len();
+                    self.number(RCX, limit);
+                    self.rr(true, 0x3b, RAX, RCX);
+                    self.give_up(ABOVE_OR_EQUAL);
+                    self.arrive_local(is_zero);
+                } else {
+                    self.mov(true, RCX, RAX);
+                    self.rr(true, 0x03, RCX, RCX);
+                    self.number(RDX, limit << 1);
+                    self.rr(true, 0x3b, RCX, RDX);
+                    self.give_up(ABOVE_OR_EQUAL);
+                }
+            }
+            self.number(RAX, ((1023 + fraction) as u64) << 52);
+            self.xmm_from(1, RAX);
+            self.sse(0x66, false, 0x0f6c, 1, 1);
+            self.sse(0x66, false, 0x0f59, 0, 1); // MULPD xmm0, 2^fraction
+            self.sse(0xf2, true, 0x0f2c, RAX, 0);
+            if lanes == 2 {
+                self.sse(0x66, false, 0x0f6d, 0, 0);
+                self.sse(0xf2, true, 0x0f2c, RCX, 0);
+                self.sse(0x66, true, 0x0f6e, 0, RAX);
+                self.sse_3a(true, 0x22, 0, RCX, 1);
+            } else {
+                self.sse(0x66, true, 0x0f6e, 0, RAX);
+            }
+            self.set_number(d, 0, size);
+        }
+    }
+
+    /// Vector half-precision `FSQRT` (`4H` and `8H`).
+    fn half_sqrt_vector(&mut self, word: u32) {
+        let (n, q) = (bits(word, 5, 5), bit(word, 30));
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            self.get(0, n, 8 * half, 8);
+            self.cvt_ph2ps(0, 0);
+            self.sse(0, false, 0x0f51, 0, 0); // SQRTPS
+            self.check_half_4s();
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+    }
+
+    /// Scalar half-precision `FMADD`, `FMSUB`, `FNMADD`, `FNMSUB` via exact `f64` FMA + RTO.
+    fn half_madd_scalar(&mut self, word: u32) {
+        let (n, m, a_reg) = (bits(word, 5, 5), bits(word, 16, 5), bits(word, 10, 5));
+        self.hold_vector(n, true);
+        self.hold_vector(m, true);
+        self.hold_vector(a_reg, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        self.take_lane(RAX, a_reg, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+        self.cvt_ph2ps(0, 0);
+        self.sse(0xf3, false, 0x0f5a, 0, 0); // CVTSS2SD
+        self.take_lane(RAX, n, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 1, RAX);
+        self.cvt_ph2ps(1, 1);
+        self.sse(0xf3, false, 0x0f5a, 1, 1);
+        self.take_lane(RAX, m, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 2, RAX);
+        self.cvt_ph2ps(2, 2);
+        self.sse(0xf3, false, 0x0f5a, 2, 2);
+        let opcode = match (bit(word, 21), bit(word, 15)) {
+            (false, false) => 0xb9,
+            (false, true) => 0xbd,
+            (true, false) => 0xbf,
+            (true, true) => 0xbb,
+        };
+        self.fused(true, opcode, 0, 1, 2);
+        self.f64_rto_to_f32();
+        self.check_half_1s();
+        self.cvt_ps2ph(0, 0);
+        self.sse(0x66, false, 0x0f7e, 0, RAX);
+        self.rr(false, 0x0fb7, RAX, RAX);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+    }
+
+    /// Vector half-precision `FMLA` / `FMLS` (`4H` and `8H`) via exact `f64` FMA + RTO.
+    fn half_fma_vector(&mut self, op: Op, word: u32) {
+        let (d, n, m, q) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5), bit(word, 30));
+        let subtract = op == Op::Fmls;
+        self.hold_vector(d, true);
+        self.hold_vector(n, true);
+        self.hold_vector(m, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            for pair in 0..2 {
+                let at = 8 * half + 4 * pair;
+                self.get(0, d, at, 4);
+                self.cvt_ph2ps(0, 0);
+                self.sse(0, false, 0x0f5a, 0, 0); // CVTPS2PD (low 2 lanes)
+                self.get(1, n, at, 4);
+                self.cvt_ph2ps(1, 1);
+                self.sse(0, false, 0x0f5a, 1, 1);
+                self.get(2, m, at, 4);
+                self.cvt_ph2ps(2, 2);
+                self.sse(0, false, 0x0f5a, 2, 2);
+                self.fused(true, if subtract { 0xbc } else { 0xb8 }, 0, 1, 2);
+                self.f64_rto_to_f32();
+                if pair == 0 {
+                    self.sse(0x66, true, 0x0f7e, 0, RCX);
+                } else {
+                    self.sse(0x66, true, 0x0f6e, 1, RCX);
+                    self.sse(0x66, false, 0x0f6c, 1, 0);
+                    self.sse(0, false, 0x0f28, 0, 1);
+                }
+            }
+            self.check_half_4s();
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+    }
+
+    /// Half-precision `FMLA` / `FMLS` by element (`H`, `4H`, `8H`) via exact `f64` FMA + RTO.
+    fn half_fma_element(&mut self, word: u32) {
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let (reg_m, index) = (m & 15, bits(word, 11, 1) << 2 | bits(word, 21, 1) << 1 | m >> 4);
+        let (one, q, subtract) = (bit(word, 28), bit(word, 30), bit(word, 14));
+        self.hold_vector(d, true);
+        self.hold_vector(n, true);
+        self.hold_vector(reg_m, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        if one {
+            self.take_lane(RAX, d, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            self.cvt_ph2ps(0, 0);
+            self.sse(0xf3, false, 0x0f5a, 0, 0);
+            self.take_lane(RAX, n, 0, 1);
+            self.sse(0x66, false, 0x0f6e, 1, RAX);
+            self.cvt_ph2ps(1, 1);
+            self.sse(0xf3, false, 0x0f5a, 1, 1);
+            self.take_lane(RAX, reg_m, 2 * index, 1);
+            self.sse(0x66, false, 0x0f6e, 2, RAX);
+            self.cvt_ph2ps(2, 2);
+            self.sse(0xf3, false, 0x0f5a, 2, 2);
+            self.fused(true, if subtract { 0xbd } else { 0xb9 }, 0, 1, 2);
+            self.f64_rto_to_f32();
+            self.check_half_1s();
+            self.cvt_ps2ph(0, 0);
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            self.set_number(d, 0, 4);
+            return;
+        }
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            for pair in 0..2 {
+                let at = 8 * half + 4 * pair;
+                self.get(0, d, at, 4);
+                self.cvt_ph2ps(0, 0);
+                self.sse(0, false, 0x0f5a, 0, 0);
+                self.get(1, n, at, 4);
+                self.cvt_ph2ps(1, 1);
+                self.sse(0, false, 0x0f5a, 1, 1);
+                self.take_lane(RAX, reg_m, 2 * index, 1);
+                self.sse(0x66, false, 0x0f6e, 2, RAX);
+                self.cvt_ph2ps(2, 2);
+                self.sse(0xf3, false, 0x0f5a, 2, 2);
+                self.sse(0x66, false, 0x0f6c, 2, 2); // broadcast f64 element to both lanes
+                self.fused(true, if subtract { 0xbc } else { 0xb8 }, 0, 1, 2);
+                self.f64_rto_to_f32();
+                if pair == 0 {
+                    self.sse(0x66, true, 0x0f7e, 0, RCX);
+                } else {
+                    self.sse(0x66, true, 0x0f6e, 1, RCX);
+                    self.sse(0x66, false, 0x0f6c, 1, 0);
+                    self.sse(0, false, 0x0f28, 0, 1);
+                }
+            }
+            self.check_half_4s();
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+        self.set_number(d, 0, 16);
+    }
+
+    /// Half-precision vector/scalar comparisons (`FCMEQ`, `FCMGE`, `FCMGT`, `FACGE`, `FACGT`,
+    /// and zero-compare variants) for `H`, `4H`, `8H`.
+    fn half_compare_lanes(&mut self, op: Op, word: u32) {
+        let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
+        let (scalar, q) = (bit(word, 28), bit(word, 30));
+        let zero = !matches!(op, Op::Fcmeq | Op::Fcmge | Op::Fcmgt | Op::Facge | Op::Facgt);
+        self.hold_vector(n, true);
+        if !zero {
+            self.hold_vector(m, true);
+        }
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let (kind, swapped) = match op {
+            Op::Fcmeq | Op::FcmeqZero => (0, false),
+            Op::Fcmgt | Op::Facgt | Op::FcmgtZero => (1, true),
+            Op::Fcmge | Op::Facge | Op::FcmgeZero => (2, true),
+            Op::FcmltZero => (1, false),
+            _ => (2, false),
+        };
+        let halves = if !scalar && q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            if scalar {
+                self.take_lane(RAX, n, 0, 1);
+                self.sse(0x66, false, 0x0f6e, 0, RAX);
+                self.cvt_ph2ps(0, 0);
+                if zero {
+                    self.zeros(1);
+                } else {
+                    self.take_lane(RAX, m, 0, 1);
+                    self.sse(0x66, false, 0x0f6e, 1, RAX);
+                    self.cvt_ph2ps(1, 1);
+                }
+            } else {
+                self.get(0, n, 8 * half, 8);
+                self.cvt_ph2ps(0, 0);
+                if zero {
+                    self.zeros(1);
+                } else {
+                    self.get(1, m, 8 * half, 8);
+                    self.cvt_ph2ps(1, 1);
+                }
+            }
+            if matches!(op, Op::Facge | Op::Facgt) {
+                self.four(2, 0x7fff_ffff);
+                self.sse(0, false, 0x0f54, 0, 2);
+                self.sse(0, false, 0x0f54, 1, 2);
+            }
+            let (to, from) = if swapped { (1, 0) } else { (0, 1) };
+            self.sse(0, false, 0x0fc2, to, from);
+            self.byte(kind);
+            if swapped {
+                self.sse(0, false, 0x0f28, 0, 1);
+            }
+            self.sse(0x66, false, 0x0f6b, 0, 0); // PACKSSDW xmm0, xmm0 -> 4 x i16 masks
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if scalar {
+            self.sse(0x66, false, 0x0f7e, 0, RAX);
+            self.rr(false, 0x0fb7, RAX, RAX);
+            self.sse(0x66, false, 0x0f6e, 0, RAX);
+            self.set_number(d, 0, 4);
+        } else {
+            if low_saved {
+                self.sse(0x66, true, 0x0f6e, 1, RDX);
+                self.sse(0x66, false, 0x0f6c, 1, 0);
+                self.sse(0, false, 0x0f28, 0, 1);
+            } else {
+                self.only(8, 0);
+            }
+            self.set_number(d, 0, 16);
+        }
+    }
+
+    /// Vector half-precision pairwise ops (`FADDP`, `FMAXP`, `FMINP`, `FMAXNMP`, `FMINNMP`, `4H`/`8H`).
+    fn half_pair_vector(&mut self, op: Op, word: u32) {
+        let (n, m, q) = (bits(word, 5, 5), bits(word, 16, 5), bit(word, 30));
+        self.hold_vector(n, true);
+        self.hold_vector(m, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let halves = if q { 2 } else { 1 };
+        let mut low_saved = false;
+        for half in 0..halves {
+            if !q {
+                self.get(0, n, 0, 8);
+                self.get(1, m, 0, 8);
+            } else {
+                let src = if half == 0 { n } else { m };
+                self.get(0, src, 0, 8);
+                self.get(1, src, 8, 8);
+            }
+            self.cvt_ph2ps(0, 0);
+            self.cvt_ph2ps(1, 1);
+            self.pairs(false);
+            if op == Op::FaddPair {
+                self.sse(0, false, 0x0f58, 0, 1);
+                self.check_half_4s();
+            } else {
+                let max = matches!(op, Op::FmaxPair | Op::FmaxnmPair);
+                self.sse(0, false, 0x0f28, 2, 0);
+                self.sse(0, false, 0x0fc2, 2, 1);
+                self.byte(3);
+                self.sse(0, false, 0x0f50, RAX, 2);
+                self.rr(false, 0x85, RAX, RAX);
+                self.give_up(NOT_EQUAL);
+                let opcode = if max { 0x0f5f } else { 0x0f5d };
+                self.sse(0, false, 0x0f28, 2, 1);
+                self.sse(0, false, opcode, 2, 0);
+                self.sse(0, false, opcode, 0, 1);
+                self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 2);
+            }
+            self.cvt_ps2ph(0, 0);
+            if halves == 2 && half == 0 {
+                self.sse(0x66, true, 0x0f7e, 0, RDX);
+                low_saved = true;
+            }
+        }
+        if low_saved {
+            self.sse(0x66, true, 0x0f6e, 1, RDX);
+            self.sse(0x66, false, 0x0f6c, 1, 0);
+            self.sse(0, false, 0x0f28, 0, 1);
+        } else {
+            self.only(8, 0);
+        }
+    }
+
+    /// Scalar half-precision `FMAXP`/`FMINP`/`FMAXNMP`/`FMINNMP` (pair of lanes 0 and 1 of `Vn`).
+    fn half_extreme_pair_scalar(&mut self, word: u32) {
+        let (n, max) = (bits(word, 5, 5), !bit(word, 23));
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        self.take_lane(RAX, n, 0, 1);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+        self.cvt_ph2ps(0, 0);
+        self.take_lane(RAX, n, 2, 1);
+        self.sse(0x66, false, 0x0f6e, 1, RAX);
+        self.cvt_ph2ps(1, 1);
+        self.sse(0, false, 0x0f2e, 0, 1);
+        self.give_up(PARITY);
+        self.code.extend([0x75, 5]);
+        self.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 1);
+        self.code.extend([0xeb, 4]);
+        self.sse(0xf3, false, if max { 0x0f5f } else { 0x0f5d }, 0, 1);
+        self.cvt_ps2ph(0, 0);
+        self.sse(0x66, false, 0x0f7e, 0, RAX);
+        self.rr(false, 0x0fb7, RAX, RAX);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
+    }
+
+    /// Half-precision `FMAXV`/`FMINV`/`FMAXNMV`/`FMINNMV` (`4H` and `8H`).
+    fn half_extreme_across(&mut self, word: u32) {
+        let (n, q, max) = (bits(word, 5, 5), bit(word, 30), !bit(word, 23));
+        self.hold_vector(n, true);
+        self.give_up_on_fpcr((1 << 19) | (1 << 26)); // FZ16 | AHP
+        let extreme_4s = |this: &mut Self| {
+            let opcode = if max { 0x0f5f } else { 0x0f5d };
+            this.sse(0, false, 0x0f28, 2, 1);
+            this.sse(0, false, opcode, 2, 0);
+            this.sse(0, false, opcode, 0, 1);
+            this.sse(0, false, if max { 0x0f54 } else { 0x0f56 }, 0, 2);
+        };
+        self.get(0, n, 0, 8);
+        self.cvt_ph2ps(0, 0);
+        self.sse(0, false, 0x0f28, 2, 0);
+        self.sse(0, false, 0x0fc2, 2, 0); // CMPUNORDPS (check NaN in low 4 halves)
+        self.byte(3);
+        self.sse(0, false, 0x0f50, RAX, 2);
+        self.rr(false, 0x85, RAX, RAX);
+        self.give_up(NOT_EQUAL);
+        if q {
+            self.get(1, n, 8, 8);
+            self.cvt_ph2ps(1, 1);
+            self.sse(0, false, 0x0f28, 2, 1);
+            self.sse(0, false, 0x0fc2, 2, 1); // check NaN in high 4 halves
+            self.byte(3);
+            self.sse(0, false, 0x0f50, RAX, 2);
+            self.rr(false, 0x85, RAX, RAX);
+            self.give_up(NOT_EQUAL);
+            extreme_4s(self);
+        }
+        // Reduce 4 f32 lanes in xmm0 down to lane 0.
+        for order in [0x4e_u8, 0x01] {
+            self.sse(0x66, false, 0x0f70, 1, 0);
+            self.byte(order);
+            extreme_4s(self);
+        }
+        self.cvt_ps2ph(0, 0);
+        self.sse(0x66, false, 0x0f7e, 0, RAX);
+        self.rr(false, 0x0fb7, RAX, RAX);
+        self.sse(0x66, false, 0x0f6e, 0, RAX);
     }
 }
