@@ -113,13 +113,18 @@ impl BackState {
                     let next = match ring.spin_for_next(wait) {
                         Some(next) => next,
                         None => {
-                            // Lichii `gpu_split.cpp:2513-2518` (`idle_hook`): run deferred flush
-                            // once on the busy -> quiet transition (or explicit flush request),
-                            // not on every repeated timeout while already quiet.
-                            if !is_quiet || ring.take_flush_request() {
-                                let _ = ring.take_flush_request();
+                            // Flush immediately when the front asked for one, is sleeping, or
+                            // GPU-written command lists are waiting. While the front is actively
+                            // producing the next batch, respect the deferred flush window so brief
+                            // ring pauses do not chop active render passes into micro-submits.
+                            if ring.take_flush_request() || ring.front_sleeps() || has_lists {
                                 self.gpu.shared.renderer.flush_deferred();
                                 is_quiet = true;
+                            } else if !is_quiet {
+                                self.gpu.shared.renderer.flush_deferred_if_due();
+                                if !self.gpu.shared.renderer.has_pending_fences() {
+                                    is_quiet = true;
+                                }
                             }
                             ring.park_for_next(wait, start)
                         }

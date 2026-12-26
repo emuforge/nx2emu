@@ -3247,10 +3247,14 @@ impl RasterizerVulkan {
             self.flush_deferred_on_render();
             kick = true;
         } else if before_sleep {
-            // Flush deferred submissions immediately before GPURender parks (Lichii
-            // `gpu_split.cpp:1914`), avoiding "both sleep, and the card has work somebody waits for".
-            self.flush_deferred_on_render();
-            kick = true;
+            // Flush deferred submissions before GPURender parks unless we are inside an active
+            // render pass whose batching window has not elapsed yet (GPUBack will wake GPURender
+            // via FlushDeferred / FlushDeferredIfDue when quiet or due, and GPUFront sets
+            // urgent_flush_requested if it waits).
+            if !self.scheduler.is_render_pass_active() || self.scheduler.is_deferred_flush_due() {
+                self.flush_deferred_on_render();
+                kick = true;
+            }
         } else if !in_render_pass && flush_pending {
             // Ensure deferred list copies / fences never wait past their 500 us window while
             // GPURender is continuously busy playing draws, without chopping an active render pass.
@@ -9344,7 +9348,17 @@ impl RasterizerVulkan {
     }
 
     pub fn flush_query_results(&mut self, addr: DAddr, size: u64) {
-        if addr == 0 || size == 0 || !queries!(self, None, semi_flush_region(addr, size as usize)) {
+        if addr == 0 || size == 0 {
+            return;
+        }
+        // Harvest already-completed GPU fences before flushing the current command buffer: if the
+        // query's fence already landed on the GPU, its result writes out without breaking the
+        // active render pass or stalling on newer draws.
+        FenceManager::wait_pending_fences(self, false);
+        if !self.query_cache.has_pending_reports(addr, size) {
+            return;
+        }
+        if !queries!(self, None, semi_flush_region(addr, size as usize)) {
             return;
         }
         // C++ waits for an operation queued behind the pending report writes, which the fencing thread runs. That thread
