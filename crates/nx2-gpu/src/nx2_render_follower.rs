@@ -266,7 +266,7 @@ fn poll_until(mut ready: impl FnMut() -> bool, duration: Duration) -> bool {
     }
     let deadline = Instant::now() + duration;
     loop {
-        for _ in 0..64 {
+        for _ in 0..256 {
             if ready() {
                 return true;
             }
@@ -490,8 +490,18 @@ impl<P, L> Receiver<P, L> {
                 (kind, number)
             };
             self.read_at += 1;
-            self.shared.played.0.store(number, Ordering::SeqCst);
-            self.shared.wake_engine();
+            // Mid-burst packets only need Release to publish slot progress; use SeqCst + wake_engine
+            // when draining the last cached entry, every 16 packets (for ring-full backpressure),
+            // or for synchronous Lent/Stop entries.
+            if kind != Kind::Packet
+                || self.read_at == self.sent_cache
+                || (self.read_at & 15) == 0
+            {
+                self.shared.played.0.store(number, Ordering::SeqCst);
+                self.shared.wake_engine();
+            } else {
+                self.shared.played.0.store(number, Ordering::Release);
+            }
             return kind;
         }
     }
@@ -589,5 +599,49 @@ mod tests {
         assert_eq!(tx.floor(), u64::MAX);
         tx.stop();
         assert_eq!(worker.join().unwrap(), expected);
+    }
+
+    #[test]
+    fn follower_handles_full_ring_bursts_and_sync_mode_without_lost_wakeups() {
+        for ahead in [true, false] {
+            let (mut tx, mut rx) = follower::<u32, u32>(Config {
+                slots: 8,
+                ahead,
+                engine_spin: Duration::ZERO,
+                render_spin: Duration::ZERO,
+                render_wake: None,
+            });
+            let worker = std::thread::spawn(move || {
+                let mut sum = 0_u64;
+                loop {
+                    let kind = rx.play_next(
+                        None,
+                        || {},
+                        |entry| match entry {
+                            Entry::Packet(val) => sum += u64::from(*val),
+                            Entry::Lent(val) => sum += u64::from(val),
+                        },
+                    );
+                    if kind == Kind::Stop {
+                        break;
+                    }
+                }
+                assert_eq!(rx.out_of_order(), 0);
+                sum
+            });
+
+            let mut expected = 0_u64;
+            for i in 1..=200_u32 {
+                tx.post(u64::from(i), i);
+                expected += u64::from(i);
+                if i % 37 == 0 {
+                    tx.lend(u64::from(i), i * 10);
+                    expected += u64::from(i * 10);
+                }
+            }
+            tx.wait();
+            tx.stop();
+            assert_eq!(worker.join().unwrap(), expected);
+        }
     }
 }
