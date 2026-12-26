@@ -135,17 +135,24 @@ variable is already set by the user.
 - **Android (`arm64-v8a`):** Uses the ARM64-on-ARM64 passthrough JIT, 4 KiB AArch64 fastmem,
   Vulkan 1.3, and `forge-app` touch controls.
 
-## Using the `forge-c` live core (`nx2emu-core`)
+## Using the libretro and `forge-c` core (`nx2emu-libretro`)
 
-`apps/nx2emu-core` exports the emuforge C ABI (`forge-c` v0.2) as a shared library
-(`libnx2emu_core.so` on Linux/Android, `libnx2emu_core.dylib` on macOS, `nx2emu_core.dll` on
-Windows) so external front ends such as `emuforge/frontend` can load nx2emu dynamically. The core
-library embeds:
+`apps/nx2emu-libretro` dual-exports both the libretro API (`retro_*`) and the emuforge C ABI
+(`forge-c` v0.2, `emuforge_*`) from a single shared library (`libnx2emu_libretro.so` on Linux,
+`nx2emu_libretro_android.so` on Android, `libnx2emu_libretro.dylib` on macOS, `nx2emu_libretro.dll`
+on Windows) so both libretro front ends (such as RetroArch) and `emuforge/frontend` can load
+nx2emu dynamically. From a packaged standalone build, install the core and its `.info` into a
+libretro cores directory with:
+
+```text
+nx2emu --install-libretro /path/to/retroarch/cores
+```
+
+The dual-export library embeds:
 
 - the brand-free Switch 2 controller SVG (`assets/controller/nx2emu-controller.svg`),
 - the 16-button, 2-stick normalized layout TOML (`assets/controller/nx2emu-layout.toml`),
 - the application icon PNG, and
 - canonical title identification (`identify`) for `.nx` and `.nup` files.
 
-Because nx2emu is a live core (`Pace::Own`) requiring Vulkan 1.3, there is no libretro adapter and
-no WebAssembly build.
+Because nx2emu is a live multi-threaded Vulkan 1.3 core, there is no WebAssembly build.

@@ -7,7 +7,7 @@ parallel, and where each pair of subsystems meets.
 
 Every crate and app enforces `#![forbid(unsafe_code)]` (`tools/agnostic.sh`) except the four
 audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`) plus the C ABI export in
-`apps/nx2emu-core` and Android's native activity glue in `apps/nx2emu`.
+`apps/nx2emu-libretro` and Android's native activity glue in `apps/nx2emu`.
 
 ### Core crates (`crates/`)
 
@@ -34,7 +34,8 @@ audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`) plus the
 | App | Role |
 |---|---|
 | `apps/nx2emu` | Standalone desktop and Android app on `forge-app` (`Pace::Own`), exposing 16 buttons, 4 axes, 7 flat settings, atomic saves, and Unix zero-copy presentation |
-| `apps/nx2emu-core` | Pure `forge-c` v0.2 live-core shared library (`cdylib`) embedding the Switch 2 controller SVG, layout TOML, icon PNG, and canonical `.nx`/`.nup` `identify` |
+| `apps/nx2emu-libretro` | Dual-export libretro (`retro_*`) and `forge-c` v0.2 (`emuforge_*`) live-core shared library (`cdylib`) embedding the Switch 2 controller SVG, layout TOML, icon PNG, and canonical `.nx`/`.nup` `identify` |
+| `apps/nx2emu-lab` | Unattended batch runner and interactive Unix-socket session lab (`identify`, `sweep`, `summary`, `pack`, `serve`, `ask`) built on `forge-lab` |
 | `apps/nx2emu-dev` | Headless developer CLI (`mount`, `verify`, `boot`, `replay`) for inspection, tracing, JIT lockstep checking, audio/frame capture, and `.lxtrace` benchmarking |
 
 ## Clocks and timing
@@ -84,7 +85,7 @@ parsing, engine state tracking, Vulkan command recording, and Vulkan queue submi
 Additional support threads:
 
 - **`machine` (`nx2-core::live`):** supervises `Machine::run`, pause/resume transitions, and
-  shutdown signaling for `apps/nx2emu` and `apps/nx2emu-core`.
+  shutdown signaling for `apps/nx2emu`, `apps/nx2emu-libretro`, and `apps/nx2emu-lab`.
 - **`ShaderCacheWriter` & shader compile pool (`nx2-lichii::shader_cache`):** compiles SPIR-V
   modules and Vulkan pipelines in parallel and persists cache entries to disk.
 - **`sound` (`nx2-services`):** ticks the 5 ms audio renderer and feeds `SoundOut`.
@@ -125,7 +126,7 @@ last-level cache domains from `/sys/devices/system/cpu/` and applies a determini
 | GPU Back (`draws`) <-> `GPURender` | `nx2_render_follower` lock-free 1024-slot SPSC ring (`Packet` async post vs synchronous `Lent` calls) + `RenderInlineRing` | Unlent draws, clears, and compute dispatches post asynchronously without blocking `draws`; synchronous `Lent` calls (e.g. barriered readbacks or state transitions) drain `GPURender` before returning |
 | `GPURender` <-> `VulkanWorker` <-> Host GPU | `VulkanScheduler` command chunks + `MasterSemaphore` timeline semaphore | `GPURender` records command chunks; `VulkanWorker` submits to the Vulkan queue; `VulkanFences` / `GPUFencingThread` retire timeline values, write semaphore payloads back to guest RAM, and release memory holds |
 | GPU Caches (`nx2-lichii`) <-> Guest CPU | `nx2-mem::Tracker` (`watch` write-tracking, `mark_gpu_written` read-back traps) | A guest read of GPU-written memory triggers `ReadBack`, stalling that guest core until the GPU range is downloaded; a guest write to a watched page marks the range dirty for upload before the next GPU use |
-| Core (`nx2-core::Live`) <-> Front end (`nx2emu` / `nx2emu-core`) | `forge-app::standalone::Console` (`Pace::Own`), `SoundFeed`, `Screen::share` / `Screen::pixels`, `on_picture` waker | Front end polls input into `hid::Pads`, receives wake notifications on new frames, and presents either zero-copy shared Vulkan buffers (Unix) or RGBA readback buffers |
+| Core (`nx2-core::Live`) <-> Front end (`nx2emu` / `nx2emu-libretro`) | `forge-app::standalone::Console` (`Pace::Own`), `SoundFeed`, `Screen::share` / `Screen::pixels`, `on_picture` waker | Front end polls input into `hid::Pads`, receives wake notifications on new frames, and presents either zero-copy shared Vulkan buffers (Unix), DMA-BUF rings, or RGBA readback buffers |
 
 ## What runs late and why nothing can see it
 

@@ -39,8 +39,9 @@ follows nxformat, its SPIR-V shader builder follows Sirit, and its media decodin
   4 KiB hardware fastmem), and macOS Apple Silicon (1:1 ARM64 passthrough with an exact 4 KiB
   inline Soft-TLB over contiguous guest RAM and 16 KiB phase-aligned kernel allocation)
   ([The processor](hw/processor.md), [Performance](performance.md)).
-- **Standalone app and `forge-c` live core:** desktop (Linux, macOS Apple Silicon, Windows) and
-  Android app (`apps/nx2emu`) with Switch 2 controller mapping, flat settings, and atomic
-  per-title saves, alongside a `forge-c` v0.2 shared library (`apps/nx2emu-core`) with embedded
-  controller artwork and layout for front ends ([Using nx2emu](using.md),
-  [Releasing](releasing.md)).
+- **Standalone app, dual-export libretro / `forge-c` core, and batch lab:** desktop (Linux, macOS
+  Apple Silicon, Windows), Android, and iOS app (`apps/nx2emu`) with Switch 2 controller mapping,
+  flat settings, and atomic per-title saves, alongside a dual-export libretro + `forge-c` v0.2
+  shared library (`apps/nx2emu-libretro`) with embedded controller artwork and layout for front
+  ends, plus `apps/nx2emu-lab` for unattended sweeps and interactive sessions
+  ([Using nx2emu](using.md), [Releasing](releasing.md)).

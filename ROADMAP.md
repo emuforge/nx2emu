@@ -16,10 +16,10 @@ Where nx2emu is going. [Status](docs/status.md) says where it is today.
    `VulkanWorker` pipeline with unlent draws/dispatches and L3 CCD pinning; Linux `x86_64` JIT
    (AVX2/FMA/F16C) and ARM64-on-ARM64 passthrough JIT for Linux/Android (4 KiB fastmem) and macOS
    Apple Silicon (4 KiB inline Soft-TLB + MoltenVK).
-5. **Standalone app, `forge-c` live core, controller art, and CI packaging:** `apps/nx2emu`,
-   `apps/nx2emu-core`, Switch 2 controller SVG/layout, mobile touch controls, and cross-platform CI
-   packaging (Linux glibc/musl `x86_64`/`aarch64`, Android `arm64`, macOS `arm64`, Windows
-   `x86_64`).
+5. **Standalone app, dual-export libretro / `forge-c` core, batch lab, controller art, and CI packaging:**
+   `apps/nx2emu`, `apps/nx2emu-libretro`, `apps/nx2emu-lab`, Switch 2 controller SVG/layout, mobile
+   touch controls, and cross-platform CI packaging (Linux glibc/musl `x86_64`/`aarch64`, Android
+   `arm64`, macOS `arm64`, iOS `arm64`, Windows `x86_64`).
 
 ## What comes next
 
@@ -27,8 +27,8 @@ Where nx2emu is going. [Status](docs/status.md) says where it is today.
    icons, and the first tagged alpha release (`docs/releases.md`).
 7. **Windows `x86_64` JIT and fastmem:** native Windows `x86_64` code cache, SEH fault handler,
    and fastmem mapping so Windows runs at JIT speed instead of the interpreter.
-8. **Lab and compatibility sweeps (`apps/nx2emu-lab`):** unattended batch runner and public
-   compatibility database publishing on `emuforge.org`.
+8. **Compatibility database sweeps:** populate and publish initial compatibility results from
+   `apps/nx2emu-lab` to `emuforge.org`.
 9. **Savestates (`forge-state`):** coordinated live-core quiescence, GPU-to-guest coherence, and
    versioned, layout-pinned savestate sections while keeping console saves separate.
 10. **Remaining base and hardware features:** exposing non-native resolution scaling in standalone

@@ -13,9 +13,10 @@ jobs:
   emulator:
     uses: emuforge/forge/.github/workflows/emulator.yml@main
   # Names each build, makes its Linux (x86_64 and arm64, glibc and musl), Android (arm64),
-  # macOS (arm64, with MoltenVK), and Windows (x86_64) packages (plus forge-c core libraries;
-  # Wasm is skipped while apps/nx2emu-wasm is absent), and publishes a pre-release for each
-  # commit to main or a stable release (with clean filenames) for each version tag.
+  # macOS (arm64, with MoltenVK), iOS (arm64, with MoltenVK), and Windows (x86_64) packages
+  # (plus dual-export libretro/forge-c cores and nx2emu-lab on Linux; Wasm is skipped while
+  # apps/nx2emu-wasm is absent), and publishes a pre-release for each commit to main or a stable
+  # release (with clean filenames) for each version tag.
   release:
     needs: emulator
     permissions:
@@ -29,6 +30,8 @@ jobs:
       macos: true
       macos_archs: arm64
       macos_moltenvk: true
+      ios: true
+      ios_moltenvk: true
       windows: true
     # emuforge's key for the Android app, used for pushes to main and version tags.
     secrets: inherit

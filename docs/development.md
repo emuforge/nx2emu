@@ -39,7 +39,7 @@ tools/check.sh clippy   # run one or more parts by name
 | `licenses` | `cargo deny check` | License compatibility (`GPL-3.0-or-later`), allowed sources (`crates.io` and `emuforge/forge`), and RustSec advisories |
 | `markdown` | `forge-docs check .` | Validates `docs/overview.md`, `docs/SUMMARY.md`, all relative links, and pure-Markdown rules |
 
-## Running the standalone app and `forge-c` core
+## Running the standalone app and dual-export libretro / `forge-c` core
 
 ```text
 cargo build --release -p nx2emu
@@ -47,14 +47,14 @@ target/release/nx2emu path/to/game.nx
 ```
 
 See [Using nx2emu](using.md) for all standalone CLI options, controls, and menu settings. To build
-the `forge-c` v0.2 shared library for front ends:
+the dual-export libretro and `forge-c` v0.2 shared library for front ends:
 
 ```text
-cargo build --release -p nx2emu-core
+cargo build --release -p nx2emu-libretro
 ```
 
-This produces `target/release/libnx2emu_core.so` (Linux), `libnx2emu_core.dylib` (macOS), or
-`nx2emu_core.dll` (Windows).
+This produces `target/release/libnx2emu_libretro.so` (Linux), `libnx2emu_libretro.dylib` (macOS),
+or `nx2emu_libretro.dll` (Windows).
 
 ## Headless developer tool (`nx2emu-dev`)
 
@@ -173,8 +173,20 @@ NX2_WRITE_DOCS=1 cargo test -p nx2-services page
 
 ## The lab (`nx2emu-lab`)
 
-`apps/nx2emu-lab` is planned and not implemented yet. Until it lands, automated testing uses
-`cargo test --workspace` and headless `nx2emu-dev` scripts.
+`apps/nx2emu-lab` is built on `forge-lab` and provides unattended sweeps and interactive sessions:
+
+```text
+cargo build --release -p nx2emu-lab
+target/release/nx2emu-lab identify path/to/games/
+target/release/nx2emu-lab sweep path/to/games/ --seconds 60 --out local/lab
+target/release/nx2emu-lab summary --out local/lab
+target/release/nx2emu-lab pack local/batch --database ../nx2emu-compatibility --out local/lab
+```
+
+It opens `.nx` and `.nup` files strictly read-only, runs each title in an isolated subprocess with
+a wall-clock timeout, refuses blocked titles (`forge_lab::data::BLOCKED`), and refuses to `pack`
+builds stamped with `-dirty`. Interactive sessions are driven via `serve GAME --out DIR` and
+`ask DIR/socket COMMAND...`.
 
 ## Documentation and rustdoc
 

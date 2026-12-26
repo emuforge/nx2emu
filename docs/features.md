@@ -10,9 +10,9 @@ progress*, *planned*, or *not for this console* with the reason.
 | Feature | State |
 |---|---|
 | Standalone app (`apps/nx2emu`) with window, menu, sound, gamepads, and hotkeys | done |
-| Shared `forge-c` v0.2 live core (`apps/nx2emu-core`) with embedded controller SVG, layout TOML, icon, and canonical `identify` | done |
+| Dual-export libretro and `forge-c` v0.2 live core (`apps/nx2emu-libretro`) with embedded controller SVG, layout TOML, icon, and canonical `identify` | done |
 | Single multi-mode binary (`--core` alongside standalone) | planned |
-| Libretro core | *not for this console*: live `Pace::Own` Vulkan 1.3 core |
+| Libretro core (`apps/nx2emu-libretro`, `--install-libretro`) | done |
 | WebAssembly build | *not for this console*: live multi-threaded Vulkan 1.3 core |
 | Opening a game directly from the command line or file picker with base CLI options | done |
 | Menu overlay (`forge-menu`): pause, controls, settings, reset, and quit | done |

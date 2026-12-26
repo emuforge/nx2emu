@@ -32,15 +32,17 @@ Every major subsystem lives in its own crate with shared primitives in `nx2-type
   in the menu, 2 hidden while non-native scaling edge cases are finalized), persistent atomic
   per-title saves, persistent shader/pipeline caches, and Unix zero-copy presentation
   ([Using nx2emu](using.md)).
-- `apps/nx2emu-core`: pure `forge-c` v0.2 live-core shared library (`cdylib`) exporting
-  `nx2emu::CORE` and `nx2emu::ASSETS` (embedded Switch 2 controller SVG, normalized layout TOML,
-  icon PNG, and canonical `.nx`/`.nup` title identification).
+- `apps/nx2emu-libretro`: dual-export libretro (`retro_*`) and `forge-c` v0.2 (`emuforge_*`)
+  live-core shared library (`cdylib`) exporting `nx2emu::CORE` and `nx2emu::ASSETS` (embedded
+  Switch 2 controller SVG, normalized layout TOML, icon PNG, and canonical `.nx`/`.nup` title
+  identification), installed alongside standalone packages via `--install-libretro`.
+- `apps/nx2emu-lab`: unattended batch sweep runner and interactive Unix-socket lab (`identify`,
+  `sweep`, `summary`, `pack`, `serve`, `ask`) built on `forge-lab`.
 - `apps/nx2emu-dev`: headless developer CLI implementing `mount`, `verify`, `boot` (with JIT,
   `--check-jit`, SVC trace, frame dumping, input scripts, WAV audio capture, timing logs, thread
   dumps, and per-draw step dumps), and `replay` for `.lxtrace` graphics recordings
   ([Development](development.md)).
-- `apps/nx2emu-lab`: planned; unattended batch sweep runner is not yet implemented.
-- `apps/nx2emu-libretro` and `apps/nx2emu-wasm`: not applicable (live `Pace::Own` Vulkan 1.3 core).
+- `apps/nx2emu-wasm`: not applicable (live `Pace::Own` Vulkan 1.3 core).
 
 ## Commandments not kept yet
 
@@ -49,15 +51,15 @@ what is still missing here. Remove a row once tests verify that it is kept.
 
 | | Missing |
 |---|---|
-| 1 | `forge-c` v0.2 (`apps/nx2emu-core`) is exported; full front-end control coverage for hidden settings and live diagnostics is still maturing |
-| 2 | Standalone (`apps/nx2emu`) and `forge-c` (`apps/nx2emu-core`) are separate artifacts rather than one multi-mode binary; libretro does not apply to a live Vulkan 1.3 core |
+| 1 | Dual-export libretro and `forge-c` v0.2 (`apps/nx2emu-libretro`) is exported; full front-end control coverage for hidden settings and live diagnostics is still maturing |
+| 2 | Standalone (`apps/nx2emu`) and dual-export core (`apps/nx2emu-libretro`) are separate artifacts rather than one multi-mode binary |
 | 3 | Runs without console firmware, keys, or system fonts via HLE; some secondary system services and applets remain unimplemented |
 | 4 | 16 buttons, 4 stick axes, controller SVG/layout, and touch controls are implemented; motion sensors (gyroscope/accelerometer) and HD rumble output are not wired yet |
 | 5 | Flat settings list is implemented, but `render_scale` and `texture_compression` remain hidden in standalone mode until non-native rescaling edge cases are resolved |
 | 6 | Atomic per-title console saves are preserved, but `forge-state` savestates are not yet implemented ([Savestates](savestates.md)) |
 | 7 | Hardware-only and title-agnostic (`tools/agnostic.sh` enforced); remaining hardware gaps include HEVC/VP8 video decoders, some A64 optional crypto/complex FP instructions, and unimplemented HLE services |
 | 8 | Standard build and major CPU/GPU optimizations are in place ([Performance](performance.md)), but an automated cross-commit speed standard and a Windows `x86_64` JIT/fastmem backend are not yet implemented |
-| 9 | Unit, differential, litmus, and Vulkan validation replay tests pass, but `apps/nx2emu-lab` unattended sweeps and public compatibility database publishing are not yet built |
+| 9 | Unit, differential, litmus, Vulkan validation replay, and `apps/nx2emu-lab` tests pass, but public compatibility database sweeps have not been published yet |
 
 Commandment 10 is kept: all code is Rust under `GPL-3.0-or-later`, `#![forbid(unsafe_code)]` is
 enforced on every crate outside the four audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`,
@@ -77,7 +79,7 @@ enforced on every crate outside the four audited low-level crates (`nx2-mem`, `n
   ([The processor](hw/processor.md)).
 - **Video codecs:** HEVC and VP8 sessions currently decode to neutral black NV12 frames; AV1,
   H.264/AVC, and VP9 decode natively.
-- **Savestates and lab:** Neither `forge-state` savestates nor `apps/nx2emu-lab` exist yet.
+- **Savestates:** `forge-state` savestates are not yet implemented ([Savestates](savestates.md)).
 - **Logo finalization:** `assets/logo/` awaits the owner's final logo selection; packaging uses a
   temporary neutral placeholder icon until then.
 - Each page in [The hardware](hw/README.md) documents subsystem-specific guesses and unimplemented

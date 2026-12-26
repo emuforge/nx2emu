@@ -45,7 +45,7 @@ pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 /// (matching Lichii `main.cpp:SetUpNvidiaShaderDiskCache`). Respects user overrides if either
 /// variable is already set. Must be called once at process startup before spawning threads.
 pub fn configure_nvidia_shader_disk_cache() {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     {
         use std::path::PathBuf;
 
