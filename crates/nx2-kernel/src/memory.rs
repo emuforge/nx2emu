@@ -136,7 +136,7 @@ impl Memory {
     fn map_new(&mut self, at: VAddr, size: u64, block: Block) -> Result<()> {
         check(size <= self.left(), LIMIT_REACHED)?;
         let mut to = at;
-        for (from, part) in self.pool.take(size).ok_or(OUT_OF_MEMORY)? {
+        for (from, part) in self.pool.take_aligned(size, at.0).ok_or(OUT_OF_MEMORY)? {
             self.space.map(to, from, part, block.permission).expect("a free place");
             to = to.add(part);
         }

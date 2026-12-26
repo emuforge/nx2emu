@@ -119,11 +119,61 @@ impl Pool {
 
     /// Takes `size` bytes, in as few pieces as there are. Nothing when there is not enough.
     pub fn take(&mut self, size: u64) -> Option<Vec<(PAddr, u64)>> {
+        self.take_with_phase(size, None)
+    }
+
+    /// Like [`Self::take`], but on 16 KiB-page hosts aligns larger fresh allocations to `phase`
+    /// modulo 16 KiB (`VAddr % 16 KiB`) so guest mappings coalesce into 16 KiB fastmem host pages.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn take_aligned(&mut self, size: u64, phase: u64) -> Option<Vec<(PAddr, u64)>> {
+        #[cfg(target_os = "macos")]
+        {
+            self.take_with_phase(size, (size >= 16_384).then_some(phase & (16_384 - 1)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = phase;
+            self.take_with_phase(size, None)
+        }
+    }
+
+    fn take_with_phase(&mut self, size: u64, phase: Option<u64>) -> Option<Vec<(PAddr, u64)>> {
         if size > self.free() {
             return None;
         }
         let mut pieces = Vec::new();
         let mut left = size;
+        if let Some(target_phase) = phase {
+            // Prefer fresh memory aligned to `target_phase` mod 16 KiB so interior 16 KiB host
+            // pages stay contiguous and aligned for macOS fastmem; return any 4..12 KiB alignment
+            // padding to `self.returned` so zero physical memory is wasted.
+            let rem = self.fresh & (16_384 - 1);
+            let pad = (target_phase + 16_384 - rem) & (16_384 - 1);
+            if self.fresh + pad + left <= self.end {
+                if pad > 0 {
+                    let gap = self.fresh;
+                    self.fresh += pad;
+                    self.put(PAddr(gap), pad);
+                }
+                pieces.push((PAddr(self.fresh), left));
+                self.fresh += left;
+                return Some(pieces);
+            }
+            // Also check `returned` for an already-aligned contiguous block of the right phase.
+            if let Some((&start, &all)) = self
+                .returned
+                .iter()
+                .find(|&(&start, &all)| (start & (16_384 - 1)) == target_phase && all >= left)
+            {
+                self.returned.remove(&start);
+                if left < all {
+                    self.returned.insert(start + left, all - left);
+                }
+                self.memory.fill(PAddr(start), left, 0);
+                pieces.push((PAddr(start), left));
+                return Some(pieces);
+            }
+        }
         while left > 0 {
             let Some((start, all)) = self.returned.pop_first() else { break };
             let part = all.min(left);
