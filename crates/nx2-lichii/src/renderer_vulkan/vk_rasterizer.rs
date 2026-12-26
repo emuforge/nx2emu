@@ -3224,6 +3224,13 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Acquire) {
             return;
         }
+        if before_sleep
+            && !self.scheduler.has_flush_pending()
+            && !self.urgent_flush_requested.load(Ordering::Relaxed)
+            && !self.urgent_fence_release.load(Ordering::Relaxed)
+        {
+            return;
+        }
         let wake_lock = Arc::clone(&self.render_wake_lock);
         let _guard = wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.render_flush_active.load(Ordering::Acquire) {
@@ -3247,11 +3254,10 @@ impl RasterizerVulkan {
             self.flush_deferred_on_render();
             kick = true;
         } else if before_sleep {
-            // Flush deferred submissions before GPURender parks unless we are inside an active
-            // render pass whose batching window has not elapsed yet (GPUBack will wake GPURender
-            // via FlushDeferred / FlushDeferredIfDue when quiet or due, and GPUFront sets
-            // urgent_flush_requested if it waits).
-            if !self.scheduler.is_render_pass_active() || self.scheduler.is_deferred_flush_due() {
+            // Flush deferred submissions before GPURender parks only once the deferred batching
+            // window has elapsed; GPUBack posts `FlushDeferred` explicitly when `front_sleeps()`
+            // or GPU-written lists wait, and GPUFront sets `urgent_flush_requested` if it waits.
+            if self.scheduler.is_deferred_flush_due() {
                 self.flush_deferred_on_render();
                 kick = true;
             }

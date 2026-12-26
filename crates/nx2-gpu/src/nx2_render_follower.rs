@@ -17,7 +17,7 @@ pub const DEFAULT_RENDER_SPIN: Duration = Duration::ZERO;
 /// Default ring slot count (power of two).
 pub const DEFAULT_SLOTS: usize = 1024;
 /// Number of batched packets accumulated before waking a sleeping `GPURender` mid-batch.
-const BATCH_WAKE_THRESHOLD: u64 = 8;
+const BATCH_WAKE_THRESHOLD: u64 = 4;
 
 /// Entry passed to [`Receiver::play_next`]'s handler callback.
 pub enum Entry<'a, P, L> {

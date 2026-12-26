@@ -1280,11 +1280,11 @@ impl Renderer for VulkanRenderer {
     }
 
     fn begin_batch(&mut self) {
-        self.inner().renderer.rasterizer.begin_render_batch();
+        lock(&self.inner).renderer.rasterizer.begin_render_batch();
     }
 
     fn end_batch(&mut self) {
-        self.inner().renderer.rasterizer.end_render_batch();
+        lock(&self.inner).renderer.rasterizer.end_render_batch();
     }
 
     fn set_split_active(&mut self, active: bool) {
