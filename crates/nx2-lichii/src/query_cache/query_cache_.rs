@@ -383,31 +383,9 @@ impl QueryCacheBase {
             );
         }
         let Some(cpu_addr) = cpu_addr_opt else { return };
-        if !is_fence
-            && !crate::fence_manager::is_gpu_level_high()
-            && counter_type == QueryType::Payload
-        {
-            // Synced by value (Lichii `query_cache.h:317-324`): a query freed here could be built
-            // again before the sync reads it.
-            let (cache, runtime, mut context) = rasterizer.query_parts(Some(maxwell3d));
-            let timestamp = if has_timestamp { context.gpu.get_ticks() } else { 0 };
-            cache.write_immediate(
-                &mut context,
-                addr,
-                cpu_addr,
-                payload,
-                has_timestamp,
-                mirrored,
-                timestamp,
-            );
-            cache.add_payload_sync(
-                runtime,
-                cpu_addr,
-                u64::from(payload),
-                if has_timestamp { 8 } else { 4 },
-            );
-            return;
-        }
+        // Match Lichii's default High GPU accuracy (settings.h:621): non-fence Payload reports
+        // queue behind `sync_operation` so guest CPU threads never see frame-completion semaphores
+        // land before the host GPU finishes reading dynamic per-frame actor buffers.
         let sync_timestamp;
         let report_timestamp;
         let query_location;
@@ -499,32 +477,6 @@ impl QueryCacheBase {
         let has_timestamp = flags.has(QueryPropertiesFlags::HasTimeout);
         let is_fence = flags.has(QueryPropertiesFlags::IsAFence);
         let mirrored = flags.has(QueryPropertiesFlags::Nx2Mirror);
-        if !is_fence
-            && !crate::fence_manager::is_gpu_level_high()
-            && counter_type == QueryType::Payload
-        {
-            let (cache, runtime, mut context) = rasterizer.query_parts_render(None);
-            let timestamp = if has_timestamp { context.gpu.get_ticks() } else { 0 };
-            cache.write_immediate(
-                &mut context,
-                addr,
-                cpu_addr,
-                payload,
-                has_timestamp,
-                mirrored,
-                timestamp,
-            );
-            if !skip_buffer_sync {
-                cache.add_payload_sync(
-                    runtime,
-                    cpu_addr,
-                    u64::from(payload),
-                    if has_timestamp { 8 } else { 4 },
-                );
-            }
-            cache.note_report_landed(cpu_addr);
-            return;
-        }
         let streamer_id = counter_type.0 as usize;
         let sync_timestamp;
         let report_timestamp;
