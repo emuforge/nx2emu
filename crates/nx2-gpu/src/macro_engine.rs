@@ -824,7 +824,7 @@ impl mme::Host for FrontThreedHost<'_, '_> {
             return false;
         }
         self.context.shared.counts.macro_methods += 1;
-        self.context.front_threed(method, value, true);
+        self.context.front_threed_from_macro(method, value, true);
         if MOVES_DATA.contains(&method) {
             self.context.macro_dma(Class::Threed, method, value, fifo, data_ram);
         }
@@ -1158,7 +1158,7 @@ impl mme::Host for Host<'_, '_> {
                 self.context.kepler_compute_call_method(method, value, true, data_ram);
             }
             _ if self.context.is_front() => {
-                self.context.front_threed(method, value, true);
+                self.context.front_threed_from_macro(method, value, true);
             }
             _ => {
                 self.context.maxwell_3d_call_method(method, value, true, data_ram);

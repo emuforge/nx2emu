@@ -9,8 +9,7 @@
 // Different from the C++:
 // - a list that the back has still to look at holds its own channel, and the others go on. The C++ waits for the back;
 // - memory that the caches may hold is read by the back between two batches, behind what can write it, and not behind all of
-//   its work;
-// - `draw.begin` of the next instances is sent each time (`FrontSkipsLoopWrite`, `AddInstances`).
+//   its work.
 
 use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, PoisonError};
@@ -24,8 +23,9 @@ use super::{BackState, Landing, ListSlot, Split, Wrote};
 use crate::classes::Class;
 use crate::engines::const_buffer_info::ConstBufferInfo;
 use crate::engines::draw_manager::{
-    DRAW_BEGIN, DRAW_END, INDEX_BUFFER_COUNT, INDEX_BUFFER_FIRST, INLINE_INDEX_2X16_EVEN,
-    INLINE_INDEX_4X8_INDEX0, VERTEX_BUFFER_COUNT, VERTEX_BUFFER_FIRST,
+    DRAW_BEGIN, DRAW_END, INDEX_BUFFER_COUNT, INDEX_BUFFER_FIRST, INLINE_DRAW_INDEX_COUNT,
+    INLINE_DRAW_VERTEX_COUNT, INLINE_INDEX_2X16_EVEN, INLINE_INDEX_4X8_INDEX0, VERTEX_BUFFER_COUNT,
+    VERTEX_BUFFER_FIRST,
 };
 use crate::engines::engine_upload;
 use crate::engines::fermi_2d;
@@ -67,6 +67,7 @@ const FLAG_FAST_DRAW_PARAM: u8 = 1 << 1;
 const FLAG_KNOWN: u8 = 1 << 2;
 const FLAG_BIND_GROUP: u8 = 1 << 3;
 const FLAG_CB_DATA: u8 = 1 << 4;
+const FLAG_LOOP_METHOD: u8 = 1 << 5;
 
 static FRONT_THREED_FLAGS: LazyLock<[u8; MACRO_REGISTERS_START]> = LazyLock::new(|| {
     let mut table = [0u8; MACRO_REGISTERS_START];
@@ -86,6 +87,22 @@ static FRONT_THREED_FLAGS: LazyLock<[u8; MACRO_REGISTERS_START]> = LazyLock::new
         }
         if (CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END).contains(&m) {
             f |= FLAG_CB_DATA;
+        }
+        if matches!(
+            m,
+            DRAW_BEGIN
+                | DRAW_END
+                | VERTEX_BUFFER_FIRST
+                | VERTEX_BUFFER_COUNT
+                | reg_index::DRAW_INLINE_INDEX
+                | INLINE_INDEX_2X16_EVEN
+                | INLINE_INDEX_4X8_INDEX0
+                | reg_index::VERTEX_ARRAY_INSTANCE_FIRST
+                | reg_index::VERTEX_ARRAY_INSTANCE_SUBSEQUENT
+                | INLINE_DRAW_INDEX_COUNT
+                | INLINE_DRAW_VERTEX_COUNT
+        ) {
+            f |= FLAG_LOOP_METHOD;
         }
         *slot = f;
     }
@@ -121,6 +138,14 @@ pub(crate) struct ChannelFront {
     draw_pending: bool,
     /// Whether the 3D engine is currently inside an active `draw.begin(Subsequent)` instance loop.
     in_instance_loop: bool,
+    /// Whether repeated macro `draw.begin(Subsequent)` writes with the same register value can be
+    /// coalesced locally into `pending_instances` (`FrontState::instance_coalesce_ready`).
+    instance_coalesce_ready: bool,
+    /// Deferred same-value `draw.begin(Subsequent)` repetitions not yet pushed to the split ring
+    /// (`FrontState::pending_instances`).
+    pending_instances: u32,
+    /// Primitive topology of the active coalesced `pending_instances` run.
+    pending_instances_topology: u32,
     /// Ring position of the latest back-executed macro that may have written each register
     /// (`FrontState::back_regs`), 0 when owned by the front.
     back_regs: Box<[u64; NUM_REGS]>,
@@ -227,6 +252,9 @@ impl Default for ChannelFront {
         Self {
             draw_pending: true,
             in_instance_loop: false,
+            instance_coalesce_ready: false,
+            pending_instances: 0,
+            pending_instances_topology: 0,
             back_regs: Box::new([0; NUM_REGS]),
             back_shadow: Box::new([0; NUM_REGS]),
             fast_read_mask: Box::new([1; NUM_REGS]),
@@ -263,6 +291,63 @@ enum FrontReadList {
     Words(Vec<u32>),
     Pending(u64),
     Unknown,
+}
+
+/// `Maxwell3D::FrontTrackInstanceLoop` (`maxwell_3d.cpp:3192-3217`).
+#[inline]
+fn front_track_instance_loop(front: &mut ChannelFront, method: usize, value: u32) {
+    match method {
+        DRAW_BEGIN => match (value >> 26) & 3 {
+            0 => front.in_instance_loop = false,
+            1 => front.in_instance_loop = true,
+            _ => {}
+        },
+        reg_index::DRAW_INLINE_INDEX
+        | INLINE_INDEX_2X16_EVEN
+        | INLINE_INDEX_4X8_INDEX0
+        | reg_index::VERTEX_ARRAY_INSTANCE_FIRST
+        | reg_index::VERTEX_ARRAY_INSTANCE_SUBSEQUENT
+        | INLINE_DRAW_INDEX_COUNT
+        | INLINE_DRAW_VERTEX_COUNT => {
+            front.in_instance_loop = false;
+        }
+        _ => {}
+    }
+}
+
+/// `Maxwell3D::FrontSkipsLoopWrite` (`maxwell_3d.cpp:3219-3244`): skips redundant same-value
+/// instance-loop writes (`draw.end`, `vertex_buffer.first`, `vertex_buffer.count`) and coalesces
+/// repeated macro `draw.begin(Subsequent)` writes into `pending_instances`.
+#[inline]
+fn front_skips_loop_write(
+    front: &mut ChannelFront,
+    dirty: &maxwell_3d::DirtyState,
+    method: usize,
+    value: u32,
+    prev_reg: u32,
+    shadow_kept: bool,
+    from_macro: bool,
+) -> bool {
+    front_track_instance_loop(front, method, value);
+    if !shadow_kept || prev_reg != value {
+        return false;
+    }
+    match method {
+        DRAW_BEGIN => {
+            if from_macro && front.instance_coalesce_ready && ((value >> 26) & 3) == 1 {
+                front.pending_instances += 1;
+                return true;
+            }
+            false
+        }
+        DRAW_END => {
+            front.in_instance_loop && dirty.tables[0][method] == 0 && dirty.tables[1][method] == 0
+        }
+        VERTEX_BUFFER_FIRST | VERTEX_BUFFER_COUNT => {
+            dirty.tables[0][method] == 0 && dirty.tables[1][method] == 0
+        }
+        _ => false,
+    }
 }
 
 /// The place that data of a list goes to, by the upload registers of a class (`UploadedRange`).
@@ -395,7 +480,9 @@ impl Context<'_> {
                 });
             }
         }
+        self.front_flush_instances();
         self.channel.front.in_instance_loop = false;
+        self.channel.front.instance_coalesce_ready = false;
         let params = parameters.to_vec();
         let guard_methods = written_methods.clone();
         let pos = {
@@ -462,9 +549,54 @@ impl Context<'_> {
         self.channel.engines.maxwell_3d.regs.reg_array()[method]
     }
 
+    /// `Maxwell3D::FrontFlushInstances` (`maxwell_3d.cpp:3176-3181`): pushes any locally coalesced
+    /// macro `draw.begin(Subsequent)` instances as a single `AddInstances` ring entry.
+    #[inline]
+    pub(crate) fn front_flush_instances(&mut self) {
+        if self.channel.front.pending_instances != 0 {
+            self.front_flush_instances_slow();
+        }
+    }
+
+    #[cold]
+    fn front_flush_instances_slow(&mut self) {
+        let count = std::mem::take(&mut self.channel.front.pending_instances);
+        if count == 0 {
+            return;
+        }
+        let topology = self.channel.front.pending_instances_topology;
+        if let Some(split) = self.shared.split() {
+            split.ring.add_instances_count(topology, count);
+            let pos = split.ring.position();
+            split.writes.note_caches(pos);
+        }
+    }
+
     /// `FrontWrite` for a method of the 3D class that is not a macro.
     #[inline]
     pub(crate) fn front_threed(&mut self, method: usize, argument: u32, is_last_call: bool) {
+        self.front_threed_inner(method, argument, is_last_call, false);
+    }
+
+    /// `FrontWrite` emitted by a front-executed 3D macro (`from_macro = true`).
+    #[inline]
+    pub(crate) fn front_threed_from_macro(
+        &mut self,
+        method: usize,
+        argument: u32,
+        is_last_call: bool,
+    ) {
+        self.front_threed_inner(method, argument, is_last_call, true);
+    }
+
+    #[inline]
+    fn front_threed_inner(
+        &mut self,
+        method: usize,
+        argument: u32,
+        is_last_call: bool,
+        from_macro: bool,
+    ) {
         if method >= NUM_REGS {
             return;
         }
@@ -486,7 +618,9 @@ impl Context<'_> {
                     }
                     *reg_slot = argument;
                     *sh_slot = argument;
+                    self.front_flush_instances();
                     self.channel.front.in_instance_loop = false;
+                    self.channel.front.instance_coalesce_ready = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
@@ -501,7 +635,9 @@ impl Context<'_> {
                         return;
                     }
                     *slot = argument;
+                    self.front_flush_instances();
                     self.channel.front.in_instance_loop = false;
+                    self.channel.front.instance_coalesce_ready = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
@@ -513,6 +649,31 @@ impl Context<'_> {
                 _ => {}
             }
         }
+        // Fast path for instance-loop methods (`FrontSkipsLoopWrite`, `maxwell_3d.cpp:2409-2416`):
+        // skips identical `draw.end`, `vertex_buffer.first`, and `vertex_buffer.count` writes and
+        // coalesces repeated macro `draw.begin(Subsequent)` writes before touching the split ring.
+        if (flags & FLAG_LOOP_METHOD) != 0 && !method_back_owned {
+            let maxwell_3d = &self.channel.engines.maxwell_3d;
+            let control = maxwell_3d.shadow_state.shadow_ram_control;
+            if control != ShadowRamControl::Replay {
+                let tracked =
+                    matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+                let prev_reg = maxwell_3d.regs.reg_array_fixed()[method];
+                let shadow_kept =
+                    !tracked || maxwell_3d.shadow_state.reg_array_fixed()[method] == argument;
+                if front_skips_loop_write(
+                    &mut self.channel.front,
+                    &maxwell_3d.dirty,
+                    method,
+                    argument,
+                    prev_reg,
+                    shadow_kept,
+                    from_macro,
+                ) {
+                    return;
+                }
+            }
+        }
         // Ultra-fast path for `CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END` writes emitted by macros
         // or single-word DMA (`maxwell_3d.cpp:2772-2790`).
         if (flags & FLAG_CB_DATA) != 0 && !method_back_owned {
@@ -521,6 +682,7 @@ impl Context<'_> {
                     .any(|r| self.channel.front.is_back_owned(r));
             let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
             if !cb_regs_back && control != ShadowRamControl::Replay {
+                self.front_flush_instances();
                 let tracked =
                     matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
@@ -534,6 +696,7 @@ impl Context<'_> {
                 const_buffer.offset = base_offset.wrapping_add(4);
                 let front = &mut self.channel.front;
                 front.in_instance_loop = false;
+                front.instance_coalesce_ready = false;
                 let draw_pending = front.draw_pending;
                 let space_id = self.channel.space;
                 let page = addr & !0xfff;
@@ -607,15 +770,18 @@ impl Context<'_> {
                 if slot < MAX_CONST_BUFFERS {
                     let _ = maxwell_3d.is_new_bind(stage, slot, buffer, map_serial);
                 }
+                self.front_flush_instances();
+                let front = &mut self.channel.front;
                 let draw_pending = front.draw_pending;
                 front.in_instance_loop = false;
+                front.instance_coalesce_ready = false;
                 if let Some(split) = self.shared.split() {
                     split.ring.cb_bind(stage, argument, draw_pending);
                 }
                 return;
             }
         }
-        self.front_threed_slow(method, argument, is_last_call, flags, has_back_owned);
+        self.front_threed_slow(method, argument, is_last_call, flags, has_back_owned, from_macro);
     }
 
     #[inline(never)]
@@ -626,6 +792,7 @@ impl Context<'_> {
         is_last_call: bool,
         flags: u8,
         has_back_owned: bool,
+        from_macro: bool,
     ) {
         let class = Class::Threed;
         // Plain non-executable unknown 3D state write in Track / TrackWithFilter / Passthrough.
@@ -644,7 +811,9 @@ impl Context<'_> {
                     }
                     *reg_slot = argument;
                     *sh_slot = argument;
+                    self.front_flush_instances();
                     self.channel.front.in_instance_loop = false;
+                    self.channel.front.instance_coalesce_ready = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
@@ -661,7 +830,9 @@ impl Context<'_> {
                         return;
                     }
                     *slot = argument;
+                    self.front_flush_instances();
                     self.channel.front.in_instance_loop = false;
+                    self.channel.front.instance_coalesce_ready = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
@@ -698,17 +869,31 @@ impl Context<'_> {
             }
             self.channel.front.update_back_owned(method, Some(0), clear_shadow.then_some(0));
         }
-        let front = &mut self.channel.front;
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         let prev_reg = maxwell_3d.regs.reg_array()[method];
         let prev_shadow = maxwell_3d.shadow_state.reg_array()[method];
         let value = maxwell_3d.process_shadow_ram(method, argument);
         let is_same_shadow = maxwell_3d.shadow_state.reg_array()[method] == prev_shadow;
-        let is_same = !was_back_owned && prev_reg == value && is_same_shadow;
+        let shadow_kept = !was_back_owned && is_same_shadow;
+        let is_same = shadow_kept && prev_reg == value;
+        if (flags & FLAG_LOOP_METHOD) != 0
+            && front_skips_loop_write(
+                &mut self.channel.front,
+                &maxwell_3d.dirty,
+                method,
+                value,
+                prev_reg,
+                shadow_kept,
+                from_macro,
+            )
+        {
+            return;
+        }
         if let Some(stage) = bind_stage {
             // `FrontCbBind` (maxwell_3d.cpp:2318-2356): only early-skip a repeated bind when
             // no deferred draw is pending, dirty table entries for this register are both zero,
             // const_buffer regs are not back-owned, and both `regs` and `shadow_state` match.
+            let front = &mut self.channel.front;
             let cb_back_owned = front.is_back_owned(reg_index::CONST_BUFFER)
                 || front.is_back_owned(reg_index::CONST_BUFFER + 1)
                 || front.is_back_owned(reg_index::CONST_BUFFER + 2);
@@ -736,8 +921,11 @@ impl Context<'_> {
             if slot < MAX_CONST_BUFFERS {
                 let _ = maxwell_3d.is_new_bind(stage, slot, buffer, map_serial);
             }
+            self.front_flush_instances();
+            let front = &mut self.channel.front;
             let draw_pending = front.draw_pending;
             front.in_instance_loop = false;
+            front.instance_coalesce_ready = false;
             if let Some(split) = self.shared.split() {
                 split.ring.cb_bind(stage, argument, draw_pending);
             }
@@ -751,7 +939,9 @@ impl Context<'_> {
                 }
                 return;
             }
-            front.in_instance_loop = false;
+            self.front_flush_instances();
+            self.channel.front.in_instance_loop = false;
+            self.channel.front.instance_coalesce_ready = false;
             let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
             let groups = self.shared.groups[method];
             let meta = self.shared.state_pack_meta[method];
@@ -763,16 +953,25 @@ impl Context<'_> {
             }
             return;
         }
-        if !matches!(
+        self.front_flush_instances();
+        let front = &mut self.channel.front;
+        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+        if method == DRAW_BEGIN {
+            let is_subsequent = ((value >> 26) & 3) == 1;
+            front.instance_coalesce_ready = is_subsequent;
+            if is_subsequent {
+                front.pending_instances_topology = value & 0xffff;
+            }
+        } else if !matches!(
             method,
-            DRAW_BEGIN
-                | DRAW_END
+            DRAW_END
                 | VERTEX_BUFFER_FIRST
                 | VERTEX_BUFFER_COUNT
                 | INDEX_BUFFER_FIRST
                 | INDEX_BUFFER_COUNT
         ) {
             front.in_instance_loop = false;
+            front.instance_coalesce_ready = false;
         }
         let regs = &mut maxwell_3d.regs;
         let mut wrote = None;
@@ -842,10 +1041,6 @@ impl Context<'_> {
                 }
                 front.in_instance_loop = false;
                 wrote = Some(Wrote::Caches);
-            }
-            DRAW_END if front.in_instance_loop => {
-                // `DrawManager::draw_end(1, false)` is a no-op while in `DrawMode::Instance`.
-                return;
             }
             REPORT_SEMAPHORE_QUERY => {
                 // `FrontNoteReport` (maxwell_3d.cpp:2527-2554): a short release is fence-flagged,
@@ -954,6 +1149,7 @@ impl Context<'_> {
                     .any(|r| self.channel.front.is_back_owned(r))
                     || (start_method..end_method).any(|r| self.channel.front.is_back_owned(r)));
             if !cb_back_owned {
+                self.front_flush_instances();
                 let tracked =
                     matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
@@ -971,6 +1167,7 @@ impl Context<'_> {
                 let front = &mut self.channel.front;
                 let draw_pending = front.draw_pending;
                 front.in_instance_loop = false;
+                front.instance_coalesce_ready = false;
                 let first_slot = (start_method - CONST_BUFFER_DATA) as u8;
                 let space_id = self.channel.space;
                 let page = addr & !0xfff;
@@ -1034,7 +1231,9 @@ impl Context<'_> {
                         }
                         *reg_slot = arg;
                     }
+                    self.front_flush_instances();
                     self.channel.front.in_instance_loop = false;
+                    self.channel.front.instance_coalesce_ready = false;
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[m];
                     let meta = self.shared.state_pack_meta[m];
@@ -1061,12 +1260,13 @@ impl Context<'_> {
         words: &[u32],
         pending: usize,
     ) -> bool {
-        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-        let control = maxwell_3d.shadow_state.shadow_ram_control;
+        let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
         let tracked =
             matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
         let wrote = match method {
             CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END => {
+                self.front_flush_instances();
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                 if let Some(&last) = words.last() {
                     if tracked {
                         maxwell_3d.shadow_state.reg_array_mut()[method] = last;
@@ -1078,9 +1278,12 @@ impl Context<'_> {
                 const_buffer.offset = offset.wrapping_add(size);
                 let size = size.min(const_buffer.size.saturating_sub(offset));
                 self.channel.front.in_instance_loop = false;
+                self.channel.front.instance_coalesce_ready = false;
                 Wrote::At(const_buffer.address() + u64::from(offset), size.into())
             }
             reg_index::INLINE_DATA => {
+                self.front_flush_instances();
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                 if let Some(&last) = words.last() {
                     if tracked {
                         maxwell_3d.shadow_state.reg_array_mut()[method] = last;
@@ -1088,11 +1291,14 @@ impl Context<'_> {
                     maxwell_3d.regs.reg_array_mut()[method] = last;
                 }
                 self.channel.front.in_instance_loop = false;
+                self.channel.front.instance_coalesce_ready = false;
                 uploaded(maxwell_3d.regs.reg_array())
             }
             reg_index::DRAW_INLINE_INDEX | INLINE_INDEX_2X16_EVEN | INLINE_INDEX_4X8_INDEX0
                 if control != ShadowRamControl::Replay =>
             {
+                self.front_flush_instances();
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                 // Lichii `FrontCallMultiMethod` (`maxwell_3d.cpp:2652-2690`): batch inline index
                 // words into a single MultiMethod entry.
                 if let Some(&last) = words.last() {
@@ -1103,6 +1309,7 @@ impl Context<'_> {
                 }
                 self.channel.front.draw_pending = true;
                 self.channel.front.in_instance_loop = false;
+                self.channel.front.instance_coalesce_ready = false;
                 Wrote::Caches
             }
             _ => return false,
@@ -1126,7 +1333,9 @@ impl Context<'_> {
 
     /// `FinishFrontMacro`.
     pub(crate) fn end_of_macro(&mut self) {
+        self.front_flush_instances();
         self.channel.front.in_instance_loop = false;
+        self.channel.front.instance_coalesce_ready = false;
         match self.shared.split() {
             Some(split) if std::mem::take(&mut self.channel.front.draw_pending) => {
                 split.ring.end_of_macro();
@@ -2258,4 +2467,118 @@ enum SettledUnsettled {
     Unnoted,
     Writes { cache_only: Option<u32>, unsettled_target: u64 },
     Fenced { ran: bool, position: u64, payload: Option<u32> },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn front_skips_loop_write_skips_same_value_loop_writes_and_coalesces_macro_instances() {
+        let mut front = ChannelFront::default();
+        let dirty = maxwell_3d::DirtyState::default();
+        let first_draw = 4u32; // topology = Triangles, instance_id = First (0)
+        let subsequent_draw = 4u32 | (1 << 26); // topology = Triangles, instance_id = Subsequent (1)
+
+        // First draw leaves instance loop and is never skipped.
+        assert!(!front_skips_loop_write(&mut front, &dirty, DRAW_BEGIN, first_draw, 0, true, true));
+        assert!(!front.in_instance_loop);
+
+        // DRAW_END outside an instance loop is never skipped even with identical value.
+        assert!(!front_skips_loop_write(&mut front, &dirty, DRAW_END, 0, 0, true, true));
+
+        // First DRAW_BEGIN(Subsequent) enters the instance loop and is sent (prev_reg differs).
+        assert!(!front_skips_loop_write(
+            &mut front,
+            &dirty,
+            DRAW_BEGIN,
+            subsequent_draw,
+            first_draw,
+            true,
+            true,
+        ));
+        assert!(front.in_instance_loop);
+        front.instance_coalesce_ready = true;
+        front.pending_instances_topology = subsequent_draw & 0xffff;
+
+        // Same-value DRAW_END, VERTEX_BUFFER_FIRST, and VERTEX_BUFFER_COUNT are skipped.
+        assert!(front_skips_loop_write(&mut front, &dirty, DRAW_END, 0, 0, true, true));
+        assert!(front_skips_loop_write(
+            &mut front,
+            &dirty,
+            VERTEX_BUFFER_FIRST,
+            12,
+            12,
+            true,
+            true
+        ));
+        assert!(front_skips_loop_write(
+            &mut front,
+            &dirty,
+            VERTEX_BUFFER_COUNT,
+            36,
+            36,
+            true,
+            true
+        ));
+        // Changed values are not skipped.
+        assert!(!front_skips_loop_write(&mut front, &dirty, DRAW_END, 1, 0, true, true));
+        assert!(!front_skips_loop_write(
+            &mut front,
+            &dirty,
+            VERTEX_BUFFER_COUNT,
+            48,
+            36,
+            true,
+            true
+        ));
+        // Unkept shadow RAM is never skipped.
+        assert!(!front_skips_loop_write(&mut front, &dirty, DRAW_END, 0, 0, false, true));
+
+        // Repeated macro DRAW_BEGIN(Subsequent) with identical value coalesces into pending_instances.
+        assert!(front_skips_loop_write(
+            &mut front,
+            &dirty,
+            DRAW_BEGIN,
+            subsequent_draw,
+            subsequent_draw,
+            true,
+            true,
+        ));
+        assert!(front_skips_loop_write(
+            &mut front,
+            &dirty,
+            DRAW_BEGIN,
+            subsequent_draw,
+            subsequent_draw,
+            true,
+            true,
+        ));
+        assert_eq!(front.pending_instances, 2);
+
+        // Non-macro DRAW_BEGIN(Subsequent) does not coalesce into pending_instances.
+        assert!(!front_skips_loop_write(
+            &mut front,
+            &dirty,
+            DRAW_BEGIN,
+            subsequent_draw,
+            subsequent_draw,
+            true,
+            false,
+        ));
+        assert_eq!(front.pending_instances, 2);
+
+        // Inline index / vertex-array draw methods clear `in_instance_loop`.
+        assert!(!front_skips_loop_write(
+            &mut front,
+            &dirty,
+            reg_index::DRAW_INLINE_INDEX,
+            7,
+            7,
+            true,
+            true,
+        ));
+        assert!(!front.in_instance_loop);
+        assert!(!front_skips_loop_write(&mut front, &dirty, DRAW_END, 0, 0, true, true));
+    }
 }

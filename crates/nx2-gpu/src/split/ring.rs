@@ -566,15 +566,27 @@ impl<T> Front<T> {
     /// Coalesced `draw.begin(Subsequent)` instances (`GpuSplit::AddInstances`).
     #[inline]
     pub fn add_instances(&mut self, topology: u32) {
+        self.add_instances_count(topology, 1);
+    }
+
+    /// Coalesced `draw.begin(Subsequent)` instances with explicit `add_count` (`FrontFlushInstances`).
+    #[inline]
+    pub fn add_instances_count(&mut self, topology: u32, add_count: u32) {
+        if add_count == 0 {
+            return;
+        }
         if let Some(Entry::AddInstances { count, topology: prev_topo }) =
             self.batch.entries.last_mut()
             && *prev_topo == topology
         {
-            *count += 1;
-            self.position += 1;
+            *count += add_count;
+            self.position += u64::from(add_count);
             return;
         }
-        self.push(Entry::AddInstances { count: 1, topology });
+        self.batch.entries.push(Entry::AddInstances { count: add_count, topology });
+        self.position += u64::from(add_count);
+        self.batch_words += 2;
+        self.maybe_publish();
     }
 
     /// What is sent after this is for a channel. Returns `true` if a channel switch entry was sent.
@@ -1114,11 +1126,13 @@ mod tests {
         front.cb_data_write(1, 4, 400, false);
         front.cb_bind(0, 500, false);
         front.add_instances(4);
-        front.add_instances(4);
-        front.add_instances(4);
+        front.add_instances_count(4, 5);
+        front.add_instances_count(5, 3);
+        let end_pos = front.position();
         front.publish();
+        assert!(front.wait_until(end_pos));
         drop(front);
-        assert_eq!(thread.join().unwrap(), vec![100, 200, 300, 400, 500, 3]);
+        assert_eq!(thread.join().unwrap(), vec![100, 200, 300, 400, 500, 6, 3]);
     }
 
     #[test]
