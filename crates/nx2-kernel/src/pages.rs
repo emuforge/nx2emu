@@ -1,17 +1,94 @@
 //! Which pages of main memory are free.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nx2_mem::PhysicalMemory;
 use nx2_types::{PAGE_SIZE, PAddr};
 
+#[derive(Default)]
+struct HoldsState {
+    by_id: HashMap<u64, Vec<(u64, u64)>>,
+    /// Piecewise-constant active hold count: `counts[x]` is the count on `[x, next_key)`.
+    /// Adjacent entries always differ, and outside `[first_key, last_key)` the count is 0.
+    counts: BTreeMap<u64, u32>,
+}
+
+impl HoldsState {
+    fn split_at(&mut self, x: u64) {
+        if !self.counts.contains_key(&x) {
+            let current = self.counts.range(..x).next_back().map_or(0, |(_, &c)| c);
+            self.counts.insert(x, current);
+        }
+    }
+
+    fn cleanup(&mut self, x: u64) {
+        if let Some(&count) = self.counts.get(&x) {
+            let prev = self.counts.range(..x).next_back().map_or(0, |(_, &c)| c);
+            if prev == count {
+                self.counts.remove(&x);
+            }
+        }
+    }
+
+    fn add_range(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        self.split_at(from);
+        self.split_at(to);
+        for (_, count) in self.counts.range_mut(from..to) {
+            *count += 1;
+        }
+        self.cleanup(from);
+        self.cleanup(to);
+    }
+
+    fn sub_range(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        self.split_at(from);
+        self.split_at(to);
+        for (_, count) in self.counts.range_mut(from..to) {
+            *count = count.checked_sub(1).expect("hold refcount underflow");
+        }
+        self.cleanup(from);
+        self.cleanup(to);
+    }
+
+    /// Cuts `[start, end)` into maximally coalesced held and unheld sub-ranges in O(log N + K).
+    fn cut_with(&self, start: u64, end: u64, mut f: impl FnMut(bool, u64, u64)) {
+        if start >= end {
+            return;
+        }
+        if self.counts.is_empty() {
+            f(false, start, end);
+            return;
+        }
+        let mut cur_held = self.counts.range(..=start).next_back().is_some_and(|(_, &c)| c > 0);
+        let mut at = start;
+        for (&x, &c) in self.counts.range((Bound::Excluded(start), Bound::Excluded(end))) {
+            let next_held = c > 0;
+            if next_held != cur_held {
+                f(cur_held, at, x);
+                at = x;
+                cur_held = next_held;
+            }
+        }
+        if at < end {
+            f(cur_held, at, end);
+        }
+    }
+}
+
 /// Pages that something still uses after the program gave them back, as the graphics processor does until its work is done.
 /// It has a lock of its own, so that a hold can end on any thread without the kernel's.
 #[derive(Default)]
 pub struct Holds {
-    all: Mutex<HashMap<u64, Vec<(PAddr, u64)>>>,
+    state: Mutex<HoldsState>,
     next: AtomicU64,
     /// How many have ended.
     ended: AtomicU64,
@@ -25,50 +102,44 @@ struct Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.holds.all().remove(&self.number);
+        let mut state = self.holds.state();
+        if let Some(ranges) = state.by_id.remove(&self.number) {
+            for (from, to) in ranges {
+                state.sub_range(from, to);
+            }
+        }
+        drop(state);
         self.holds.ended.fetch_add(1, Ordering::Release);
     }
 }
 
 impl Holds {
-    fn all(&self) -> MutexGuard<'_, HashMap<u64, Vec<(PAddr, u64)>>> {
-        self.all.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, HoldsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Holds pages, also those that others hold.
     pub fn hold(self: &Arc<Self>, pieces: &[(PAddr, u64)]) -> Box<dyn Send + Sync> {
-        let number = self.next.fetch_add(1, Ordering::Relaxed);
         // Whole pages, as that is what pools give out.
-        let whole = |&(start, size): &(PAddr, u64)| {
-            let first = start.0 - start.page_offset();
-            (PAddr(first), (start.0 + size).next_multiple_of(PAGE_SIZE) - first)
-        };
-        self.all().insert(number, pieces.iter().map(whole).collect());
-        Box::new(Hold { number, holds: self.clone() })
-    }
-
-    /// Cuts a stretch into those parts that are held and those that are not.
-    fn cut(&self, start: u64, end: u64) -> Vec<(bool, u64, u64)> {
-        let mut held: Vec<_> = (self.all().values().flatten())
-            .map(|&(at, size)| (at.0.max(start), (at.0 + size).min(end)))
-            .filter(|(from, to)| from < to)
+        let ranges: Vec<(u64, u64)> = pieces
+            .iter()
+            .filter_map(|&(start, size)| {
+                let first = start.0 - start.page_offset();
+                let end = (start.0 + size).next_multiple_of(PAGE_SIZE);
+                (end > first).then_some((first, end))
+            })
             .collect();
-        held.sort_unstable();
-        let (mut parts, mut at) = (Vec::new(), start);
-        for (from, to) in held {
-            if from > at {
-                parts.push((false, at, from));
-            }
-            let from = from.max(at);
-            if to > from {
-                parts.push((true, from, to));
-                at = to;
-            }
+        if ranges.is_empty() {
+            return Box::new(());
         }
-        if at < end {
-            parts.push((false, at, end));
+        let number = self.next.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state();
+        for &(from, to) in &ranges {
+            state.add_range(from, to);
         }
-        parts
+        state.by_id.insert(number, ranges);
+        drop(state);
+        Box::new(Hold { number, holds: self.clone() })
     }
 }
 
@@ -105,8 +176,18 @@ impl Pool {
         let ended = self.holds.ended.load(Ordering::Acquire);
         if ended != self.seen {
             self.seen = ended;
-            for (start, end) in std::mem::take(&mut self.waiting) {
-                self.give_back(PAddr(start), end - start);
+            if !self.waiting.is_empty() {
+                let waiting = std::mem::take(&mut self.waiting);
+                let state = self.holds.state();
+                for (start, end) in waiting {
+                    state.cut_with(start, end, |held, from, to| {
+                        if held {
+                            self.waiting.push((from, to));
+                        } else {
+                            Self::put_returned(&mut self.returned, PAddr(from), to - from);
+                        }
+                    });
+                }
             }
         }
     }
@@ -193,26 +274,31 @@ impl Pool {
 
     /// Gives pages back. Those that are held are free when the last hold ends.
     pub fn give_back(&mut self, start: PAddr, size: u64) {
-        for (held, start, end) in self.holds.cut(start.0, start.0 + size) {
+        let state = self.holds.state();
+        state.cut_with(start.0, start.0 + size, |held, from, to| {
             if held {
-                self.waiting.push((start, end));
+                self.waiting.push((from, to));
             } else {
-                self.put(PAddr(start), end - start);
+                Self::put_returned(&mut self.returned, PAddr(from), to - from);
             }
-        }
+        });
     }
 
     fn put(&mut self, start: PAddr, size: u64) {
+        Self::put_returned(&mut self.returned, start, size);
+    }
+
+    fn put_returned(returned: &mut BTreeMap<u64, u64>, start: PAddr, size: u64) {
         let (mut start, mut size) = (start.0, size);
-        if let Some(next) = self.returned.remove(&(start + size)) {
+        if let Some(next) = returned.remove(&(start + size)) {
             size += next;
         }
-        if let Some((&before, &its)) = self.returned.range(..start).next_back()
+        if let Some((&before, &its)) = returned.range(..start).next_back()
             && before + its == start
         {
             (start, size) = (before, its + size);
         }
-        self.returned.insert(start, size);
+        returned.insert(start, size);
     }
 }
 
@@ -297,5 +383,34 @@ mod tests {
         assert_eq!(pool.free(), PAGES * PAGE_SIZE);
         let all: u64 = pool.take(PAGES * PAGE_SIZE).unwrap().iter().map(|(_, size)| size).sum();
         assert_eq!(all, PAGES * PAGE_SIZE);
+    }
+
+    #[test]
+    fn indexed_holds_coalesce_overlapping_ranges_and_clear_on_drop() {
+        let holds = Arc::new(Holds::default());
+        let cut = |start: u64, end: u64| {
+            let mut out = Vec::new();
+            holds.state().cut_with(start, end, |held, from, to| out.push((held, from, to)));
+            out
+        };
+
+        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x8000)]);
+
+        let a = holds.hold(&[(PAddr(0x1000), 0x3000)]); // [0x1000, 0x4000)
+        let b = holds.hold(&[(PAddr(0x2000), 0x3000), (PAddr(0x5000), 0x1000)]); // [0x2000, 0x6000)
+        let c = holds.hold(&[(PAddr(0x2000), 0x1000)]); // nested [0x2000, 0x3000)
+        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x1000), (true, 0x1000, 0x6000), (false, 0x6000, 0x8000)]);
+        assert_eq!(cut(0x2000, 0x5000), vec![(true, 0x2000, 0x5000)]);
+
+        drop(c);
+        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x1000), (true, 0x1000, 0x6000), (false, 0x6000, 0x8000)]);
+
+        drop(a);
+        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x2000), (true, 0x2000, 0x6000), (false, 0x6000, 0x8000)]);
+
+        drop(b);
+        assert_eq!(cut(0, 0x8000), vec![(false, 0, 0x8000)]);
+        assert!(holds.state().counts.is_empty());
+        assert!(holds.state().by_id.is_empty());
     }
 }
