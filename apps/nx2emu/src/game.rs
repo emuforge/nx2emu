@@ -446,6 +446,7 @@ impl Console for Game {
         match setting {
             setting::DOCKED => live.set_docked(value != 0),
             setting::FPS_LIMIT => live.set_fps_limit(choice(&FPS_LIMITS, value)),
+            setting::GPU_ACCURACY => live.set_gpu_accuracy(choice(&GpuAccuracy::ALL, value)),
             _ => {}
         }
     }

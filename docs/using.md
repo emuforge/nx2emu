@@ -78,7 +78,7 @@ list:
 | `texture_compression` | Texture compression | `Off`, **BC3** | After reset | All games | Hidden (`BC3` used under 20 GiB VRAM) |
 | `memory_use` | Graphics memory | **Normal**, `High` | After reset | All games | Shown |
 | `async_shaders` | Don't wait for shaders | Off, **On** | After reset | All games | Shown |
-| `gpu_accuracy` | GPU accuracy | `Normal`, **High** | After reset | All games | Shown |
+| `gpu_accuracy` | GPU accuracy | `Normal`, **High** | Live | Per game | Shown |
 
 Notes on individual settings:
 

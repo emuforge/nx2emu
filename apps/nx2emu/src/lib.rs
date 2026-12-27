@@ -102,7 +102,7 @@ static SETTINGS: [Setting; 8] = [
     card("texture_compression", "Texture compression", Values::Choice(&["Off", "BC3"]), 1),
     card("memory_use", "Graphics memory", Values::Choice(&["Normal", "High"]), 0),
     card("async_shaders", "Don't wait for shaders", Values::Toggle, 1),
-    card("gpu_accuracy", "GPU accuracy", Values::Choice(&["Normal", "High"]), 1),
+    game("gpu_accuracy", "GPU accuracy", Values::Choice(&["Normal", "High"]), 1),
 ];
 
 const HELP: &str = "\

@@ -159,6 +159,11 @@ impl Live {
         self.display.set(DisplaySettings { fps_limit, ..self.display.settings() });
     }
 
+    /// Changes how strictly GPU sync fences and non-fence payload queries wait for the host GPU.
+    pub fn set_gpu_accuracy(&self, gpu_accuracy: nx2_types::GpuAccuracy) {
+        nx2_render::common::settings::set_gpu_accuracy(gpu_accuracy);
+    }
+
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws
     /// with the same.
     #[must_use]

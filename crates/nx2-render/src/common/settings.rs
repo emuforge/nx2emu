@@ -176,11 +176,22 @@ impl Deref for Current {
 #[allow(non_upper_case_globals)]
 pub static values: Current = Current;
 
+/// Live-modifiable `gpu_accuracy` setting (`0` = Normal, `1` = High).
+static LIVE_GPU_ACCURACY: AtomicU8 = AtomicU8::new(1);
+
+const fn encode_gpu_accuracy(accuracy: GpuAccuracy) -> u8 {
+    match accuracy {
+        GpuAccuracy::Normal => 0,
+        GpuAccuracy::High => 1,
+    }
+}
+
 /// Takes the player's settings, before a start's device is made: `UpdateRescalingInfo` (settings.cpp:462-467), and what
 /// core.cpp:530 does to the last game's override. They hold for all renderers of the process, as in C++. A few bytes stay for
 /// each start whose settings are others than the last one's.
 pub fn set_values(settings: &Settings) {
     set_astc_recompression_override(None);
+    set_gpu_accuracy(settings.gpu_accuracy);
     let new = Values {
         resolution_info: translate_resolution_info(settings.resolution),
         max_anisotropy: match settings.anisotropy {
@@ -213,7 +224,12 @@ pub fn reactive_flushing() -> bool {
     values.use_reactive_flushing
 }
 
-/// `Settings::IsGPULevelHigh()`: defaults to `GpuAccuracy::High` (from `Settings::gpu_accuracy`),
+/// Updates `gpu_accuracy` live while a game is running.
+pub fn set_gpu_accuracy(accuracy: GpuAccuracy) {
+    LIVE_GPU_ACCURACY.store(encode_gpu_accuracy(accuracy), Ordering::Release);
+}
+
+/// `Settings::IsGPULevelHigh()`: follows live `gpu_accuracy` (default `High`),
 /// with `NX2EMU_GPU_LEVEL_HIGH=0|1` acting as an optional environment override.
 #[inline]
 pub fn is_gpu_level_high() -> bool {
@@ -223,7 +239,7 @@ pub fn is_gpu_level_high() -> bool {
             .filter(|value| !value.is_empty())
             .map(|value| !value.starts_with('0'))
     });
-    ENV_OVERRIDE.unwrap_or(values.gpu_accuracy == GpuAccuracy::High)
+    ENV_OVERRIDE.unwrap_or_else(|| LIVE_GPU_ACCURACY.load(Ordering::Relaxed) != 0)
 }
 
 /// 0 without an override, else the value plus one.
