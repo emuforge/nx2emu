@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -446,7 +446,6 @@ pub struct VulkanRenderer {
     pending_fences: Arc<AtomicUsize>,
     pending_buffer_flushes: Arc<AtomicUsize>,
     uncommitted_ops: Arc<AtomicUsize>,
-    posted_fences_in_flight: Arc<AtomicUsize>,
     query_sync_owed: Arc<AtomicBool>,
     flush_pending: Arc<AtomicBool>,
     urgent_flush: Arc<AtomicBool>,
@@ -506,7 +505,6 @@ impl VulkanRenderer {
         let pending_buffer_flushes =
             renderer.rasterizer.fence_manager.pending_buffer_flushes_flag();
         let uncommitted_ops = renderer.rasterizer.fence_manager.uncommitted_count_flag();
-        let posted_fences_in_flight = renderer.rasterizer.posted_fences_in_flight_flag();
         let query_sync_owed = renderer.rasterizer.query_sync_owed_flag();
         let flush_pending = renderer.rasterizer.scheduler.flush_pending_flag();
         let urgent_flush = renderer.rasterizer.urgent_flush_flag();
@@ -580,7 +578,6 @@ impl VulkanRenderer {
             pending_fences,
             pending_buffer_flushes,
             uncommitted_ops,
-            posted_fences_in_flight,
             query_sync_owed,
             flush_pending,
             urgent_flush,
@@ -825,10 +822,6 @@ struct CacheView {
     render_flush_active: Arc<AtomicBool>,
     pending_fences: Arc<AtomicUsize>,
     pending_buffer_flushes: Arc<AtomicUsize>,
-    uncommitted_ops: Arc<AtomicUsize>,
-    posted_fences_in_flight: Arc<AtomicUsize>,
-    back_entry_pos: Arc<AtomicU64>,
-    oldest_unlanded_fence: Arc<AtomicU64>,
     query_sync_owed: Arc<AtomicBool>,
     render_wake: Option<Arc<WakeSignal>>,
 }
@@ -882,19 +875,7 @@ impl View for CacheView {
     }
 
     fn has_unlanded_fences(&self) -> Option<bool> {
-        Some(
-            self.pending_fences.load(Ordering::Acquire) != 0
-                || self.uncommitted_ops.load(Ordering::Acquire) != 0
-                || self.posted_fences_in_flight.load(Ordering::Acquire) != 0,
-        )
-    }
-
-    fn set_back_entry_pos(&self, pos: u64) {
-        self.back_entry_pos.store(pos, Ordering::Relaxed);
-    }
-
-    fn oldest_unlanded_fence_pos(&self) -> Option<u64> {
-        Some(self.oldest_unlanded_fence.load(Ordering::Acquire))
+        Some(self.pending_fences.load(Ordering::Acquire) != 0)
     }
 
     fn acquire_list_slot(&self) -> Option<u32> {
@@ -978,10 +959,6 @@ impl Renderer for VulkanRenderer {
             render_flush_active: rasterizer.render_flush_active_flag(),
             pending_fences: Arc::clone(&self.pending_fences),
             pending_buffer_flushes: Arc::clone(&self.pending_buffer_flushes),
-            uncommitted_ops: Arc::clone(&self.uncommitted_ops),
-            posted_fences_in_flight: Arc::clone(&self.posted_fences_in_flight),
-            back_entry_pos: rasterizer.fence_manager.fenced_track().back_entry_pos_flag(),
-            oldest_unlanded_fence: rasterizer.fence_manager.fenced_track().oldest_flag(),
             query_sync_owed: Arc::clone(&self.query_sync_owed),
             render_wake: rasterizer.render_wake_signal(),
         }))
@@ -1278,14 +1255,12 @@ impl Renderer for VulkanRenderer {
     fn has_pending_fences(&self) -> bool {
         self.pending_fences.load(Ordering::Acquire) != 0
             || self.flush_pending.load(Ordering::Acquire)
-            || self.posted_fences_in_flight.load(Ordering::Acquire) != 0
     }
 
     fn kick_pending_fences(&mut self) {
         if self.pending_fences.load(Ordering::Acquire) == 0
             && !self.flush_pending.load(Ordering::Acquire)
             && self.uncommitted_ops.load(Ordering::Acquire) == 0
-            && self.posted_fences_in_flight.load(Ordering::Acquire) == 0
             && !self.query_sync_owed.load(Ordering::Acquire)
         {
             return;

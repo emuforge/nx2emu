@@ -12,7 +12,7 @@
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::device_ranges::DeviceMemory;
@@ -85,7 +85,6 @@ pub struct Semaphores {
     shadow: Mutex<MirrorShadow>,
     has_direct_gpu_words: AtomicBool,
     waiters: Mutex<Vec<Slot>>,
-    waiter_count: AtomicUsize,
     /// Releases that the back of the split gave to the card and that are not in memory yet, by the word's address: the last
     /// value, and how many there are.
     promises: Mutex<HashMap<DAddr, (u32, u32)>>,
@@ -105,7 +104,6 @@ impl Default for Semaphores {
             shadow: Mutex::default(),
             has_direct_gpu_words: AtomicBool::new(false),
             waiters: Mutex::default(),
-            waiter_count: AtomicUsize::new(0),
             promises: Mutex::default(),
             waker: Mutex::default(),
             is_woken: AtomicBool::new(false),
@@ -246,19 +244,15 @@ impl Semaphores {
         let mut waiters = lock(&self.waiters);
         waiters.retain(|slot| slot.owner != owner);
         if waiters.len() >= MAX_WAITERS {
-            self.waiter_count.store(waiters.len(), Ordering::Release);
             return false;
         }
         waiters.push(Slot { owner, address, value, operation, seen, latched: false });
-        self.waiter_count.store(waiters.len(), Ordering::Release);
         true
     }
 
     /// `Nx2SemaphoreWaiters::Remove`.
     pub fn remove(&self, owner: i32) {
-        let mut waiters = lock(&self.waiters);
-        waiters.retain(|slot| slot.owner != owner);
-        self.waiter_count.store(waiters.len(), Ordering::Release);
+        lock(&self.waiters).retain(|slot| slot.owner != owner);
     }
 
     /// `Nx2SemaphoreWaiters::Latched`.
@@ -269,17 +263,8 @@ impl Semaphores {
 
     /// `Nx2SemaphoreWaiters::HasWaiters`: whether any channel is suspended on a semaphore word.
     #[must_use]
-    #[inline]
     pub fn has_waiters(&self) -> bool {
-        self.waiter_count.load(Ordering::Acquire) != 0
-    }
-
-    /// Wakes the graphics front thread if any channel is currently suspended on a semaphore wait.
-    #[inline]
-    pub fn wake_if_waiting(&self) {
-        if self.has_waiters() {
-            self.wake();
-        }
+        !lock(&self.waiters).is_empty()
     }
 
     /// `Nx2SemaphoreWaiters::WordStored` (`nx2.h:655-672`): checks whether guest memory at any

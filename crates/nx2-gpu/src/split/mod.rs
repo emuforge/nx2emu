@@ -275,15 +275,6 @@ impl Split {
         result
     }
 
-    /// Position up to which all back fence operations have landed in guest memory.
-    #[inline]
-    pub fn fenced_landed(&self) -> u64 {
-        match self.view.oldest_unlanded_fence_pos() {
-            Some(oldest) => self.ring.last_run().min(oldest),
-            None => self.ring.fenced_landed(),
-        }
-    }
-
     /// Notes what it does, which was sent.
     fn note_signalled(
         &mut self,
@@ -293,7 +284,7 @@ impl Split {
     ) {
         self.note(memory, Wrote::Caches);
         let (position, ran, fenced_landed) =
-            (self.ring.position(), self.ring.last_run(), self.fenced_landed());
+            (self.ring.position(), self.ring.last_run(), self.ring.fenced_landed());
         match signalled {
             SignalResult::Valued(Signalled { releases, places }) => {
                 let mut ctx = launches::ReleaseContext {
@@ -358,7 +349,7 @@ impl Split {
             }
             Wrote::Semaphore { at, size, payload, landing, at_least, mirror } => {
                 let ran = self.ring.last_run();
-                let fenced_landed = self.fenced_landed();
+                let fenced_landed = self.ring.fenced_landed();
                 let single_page = at.is_multiple_of(4) && (at & 0xfff) + size <= 0x1000;
                 if single_page && let Some(device) = memory.gpu_to_cpu_address(at) {
                     let write = SemaphoreWrite {

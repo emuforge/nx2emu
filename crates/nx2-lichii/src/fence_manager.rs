@@ -246,151 +246,6 @@ impl FenceWatcher {
     }
 }
 
-#[derive(Default)]
-struct FencedTrackState {
-    /// Split-ring entry start positions for posted fence/query/sync packets in `render_follower`
-    /// not yet played by `"GPURender"`.
-    posted: VecDeque<u64>,
-    /// Earliest split-ring position among operations currently sitting in `uncommitted_operations`.
-    uncommitted_min: Option<u64>,
-    /// Earliest split-ring position for each queued fence in `fences` (strict FIFO order).
-    pending: VecDeque<Option<u64>>,
-}
-
-/// Per-fence split-ring landing tracker (`FencedHold` in Lichii `gpu_split.cpp:888-960`):
-/// advances `oldest` as each individual fence retires instead of waiting for the entire pipeline
-/// to drain to zero fences in flight.
-pub(crate) struct FencedTrack {
-    state: Mutex<FencedTrackState>,
-    back_entry_pos: Arc<AtomicU64>,
-    oldest: Arc<AtomicU64>,
-}
-
-impl FencedTrack {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(FencedTrackState::default()),
-            back_entry_pos: Arc::new(AtomicU64::new(0)),
-            oldest: Arc::new(AtomicU64::new(u64::MAX)),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn back_entry_pos_flag(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.back_entry_pos)
-    }
-
-    #[must_use]
-    pub(crate) fn oldest_flag(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.oldest)
-    }
-
-    fn update_oldest(&self, state: &FencedTrackState) -> bool {
-        let next = [
-            state.posted.front().copied(),
-            state.uncommitted_min,
-            state.pending.iter().flatten().copied().min(),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(u64::MAX);
-        let prev = self.oldest.swap(next, Ordering::Release);
-        next > prev
-    }
-
-    /// `GPUBack`: records the current split entry start position before posting a fence, sync op,
-    /// or query report onto `"GPURender"`.
-    pub(crate) fn push_posted(&self) {
-        let tag = self.back_entry_pos.load(Ordering::Relaxed);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.posted.push_back(tag);
-        let _ = self.update_oldest(&state);
-    }
-
-    /// `"GPURender"`: atomically transfers a played posted `SyncOperation` or non-fence
-    /// `QueryReport` from `posted` into `uncommitted_min`.
-    pub(crate) fn pop_posted_to_uncommitted(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(tag) = state.posted.pop_front() {
-            state.uncommitted_min = Some(state.uncommitted_min.map_or(tag, |cur| cur.min(tag)));
-            let _ = self.update_oldest(&state);
-        }
-    }
-
-    /// `GPUBack`: tags a lent `sync_operation` with the current split entry start position.
-    pub(crate) fn note_uncommitted(&self) {
-        let tag = self.back_entry_pos.load(Ordering::Relaxed);
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.uncommitted_min = Some(state.uncommitted_min.map_or(tag, |cur| cur.min(tag)));
-        let _ = self.update_oldest(&state);
-    }
-
-    /// Pops one posted fence tag that ran immediately (e.g. skipped empty fence).
-    pub(crate) fn pop_posted(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = state.posted.pop_front();
-        self.update_oldest(&state)
-    }
-
-    /// Marks an inline fence (and all previously uncommitted operations) as landed.
-    pub(crate) fn complete_inline(&self, from_posted: bool) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if from_posted {
-            let _ = state.posted.pop_front();
-        }
-        state.uncommitted_min = None;
-        self.update_oldest(&state)
-    }
-
-    /// Marks all uncommitted operations run inline by `run_inline` as landed.
-    pub(crate) fn clear_uncommitted(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.uncommitted_min = None;
-        self.update_oldest(&state)
-    }
-
-    /// Commits a queued fence into `pending`, folding in `uncommitted_min` and either the posted
-    /// tag (`from_posted`) or the current `GPUBack` entry position (`tag_from_back`).
-    pub(crate) fn push_pending(&self, from_posted: bool, tag_from_back: bool) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let own = if from_posted {
-            state.posted.pop_front()
-        } else if tag_from_back {
-            Some(self.back_entry_pos.load(Ordering::Relaxed))
-        } else {
-            None
-        };
-        let combined = match (state.uncommitted_min.take(), own) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        state.pending.push_back(combined);
-        let _ = self.update_oldest(&state);
-    }
-
-    /// Retires `count` completed fences from the front of `pending` after their callbacks have run.
-    pub(crate) fn pop_pending(&self, count: usize) -> bool {
-        if count == 0 {
-            return false;
-        }
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..count {
-            if state.pending.pop_front().is_none() {
-                break;
-            }
-        }
-        self.update_oldest(&state)
-    }
-
-    /// Drops any stranded posted tags during follower teardown.
-    pub(crate) fn clear_posted(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.posted.clear();
-        let _ = self.update_oldest(&state);
-    }
-}
-
 pub struct FenceManager {
     fences: VecDeque<Fence>,
     pub uncommitted_operations: OperationList,
@@ -417,8 +272,6 @@ pub struct FenceManager {
     pending_buffer_flushes: Arc<AtomicUsize>,
     /// Lock-free count of operations queued in `uncommitted_operations`.
     uncommitted_count: Arc<AtomicUsize>,
-    /// Per-fence split-ring landing tracker (`FencedHold`).
-    fenced_track: FencedTrack,
 }
 
 impl FenceManager {
@@ -439,14 +292,7 @@ impl FenceManager {
             pending_count: Arc::new(AtomicUsize::new(0)),
             pending_buffer_flushes: Arc::new(AtomicUsize::new(0)),
             uncommitted_count: Arc::new(AtomicUsize::new(0)),
-            fenced_track: FencedTrack::new(),
         }
-    }
-
-    /// Shared per-fence split-ring tracker.
-    #[must_use]
-    pub(crate) const fn fenced_track(&self) -> &FencedTrack {
-        &self.fenced_track
     }
 
     /// Shared handle to `FenceWatcher` so front-thread tick waits wake immediately on GPU completion.
@@ -678,15 +524,6 @@ impl FenceManager {
     pub fn sync_operation(&mut self, func: Operation) {
         self.uncommitted_operations.push(func);
         self.uncommitted_count.store(self.uncommitted_operations.len(), Ordering::Release);
-        if !self.skip_buffer_half {
-            self.fenced_track.note_uncommitted();
-        }
-    }
-
-    pub fn sync_operation_posted(&mut self, func: Operation) {
-        self.uncommitted_operations.push(func);
-        self.uncommitted_count.store(self.uncommitted_operations.len(), Ordering::Release);
-        self.fenced_track.pop_posted_to_uncommitted();
     }
 
     pub fn signal_fence(rasterizer: &mut RasterizerVulkan, func: Operation) {
@@ -705,7 +542,6 @@ impl FenceManager {
         mut func: Operation,
         forced_wait: bool,
     ) {
-        let from_posted = std::mem::take(&mut rasterizer.playing_posted_fence_packet);
         let delay_by_setting = delay_by_setting();
         let delay_fence = delay_by_setting || forced_wait;
         Self::release_signaled(rasterizer);
@@ -716,9 +552,6 @@ impl FenceManager {
         }
         if !delay_fence && committed_flushes == 0 && Self::skip_empty_fence(rasterizer) {
             func(rasterizer);
-            if from_posted && rasterizer.fence_manager.fenced_track.pop_posted() {
-                rasterizer.gpu.semaphores().wake_if_waiting();
-            }
             rasterizer.invalidate_gpu_cache();
             return;
         }
@@ -736,9 +569,6 @@ impl FenceManager {
                 operation(rasterizer);
             }
             func(rasterizer);
-            if rasterizer.fence_manager.fenced_track.complete_inline(from_posted) {
-                rasterizer.gpu.semaphores().wake_if_waiting();
-            }
             nx2_fast_draw::break_(Reason::Fence, 0);
             rasterizer.fence_manager.keep_spare(inline_ops);
             rasterizer.invalidate_gpu_cache();
@@ -753,8 +583,6 @@ impl FenceManager {
         let operations = manager.take_uncommitted();
         manager.pending_operations.push_back(operations);
         manager.pending_flushes.push_back(committed_flushes);
-        let tag_from_back = !manager.skip_buffer_half;
-        manager.fenced_track.push_pending(from_posted, tag_from_back);
         new_fence.queue(&mut rasterizer.scheduler, &mut rasterizer.state_tracker);
         let wait_tick = if new_fence.is_stubbed() { 0 } else { new_fence.wait_tick() };
         // Run after the fence is in the queue where C++ runs it before, under the lock: it gets the whole rasterizer here,
@@ -853,9 +681,6 @@ impl FenceManager {
         for operation in &mut inline_ops {
             operation(rasterizer);
         }
-        if rasterizer.fence_manager.fenced_track.clear_uncommitted() {
-            rasterizer.gpu.semaphores().wake_if_waiting();
-        }
         nx2_fast_draw::break_(Reason::Fence, 0);
         rasterizer.fence_manager.keep_spare(inline_ops);
         Self::submit_deferred_work(rasterizer);
@@ -925,16 +750,12 @@ impl FenceManager {
         }
         T_FINISHED_READS_ONLY.set(false);
         // Queries and operations keep their per-fence order.
-        let batch_len = batch.len();
         for released in &mut batch {
             queries!(rasterizer, pop_async_flushes());
             for operation in &mut released.operations {
                 operation(rasterizer);
             }
             released.operations.clear();
-        }
-        if rasterizer.fence_manager.fenced_track.pop_pending(batch_len) {
-            rasterizer.gpu.semaphores().wake_if_waiting();
         }
         nx2_fast_draw::break_(Reason::Fence, 0);
         let manager = &mut rasterizer.fence_manager;
@@ -1048,50 +869,5 @@ impl FenceManager {
         }
         rasterizer.fence_manager.skipped_fences += 1;
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fenced_track_advances_per_fence_while_newer_fences_remain_in_flight() {
-        let track = FencedTrack::new();
-        let back_pos = track.back_entry_pos_flag();
-        let oldest = track.oldest_flag();
-        assert_eq!(oldest.load(Ordering::Acquire), u64::MAX);
-
-        // Entry [100, 101) posts a non-fence report; entry [120, 121) posts a fence.
-        back_pos.store(100, Ordering::Relaxed);
-        track.push_posted();
-        assert_eq!(oldest.load(Ordering::Acquire), 100);
-
-        back_pos.store(120, Ordering::Relaxed);
-        track.push_posted();
-        assert_eq!(oldest.load(Ordering::Acquire), 100);
-
-        // Entry [200, 201) posts a second fence before GPURender has played the first.
-        back_pos.store(200, Ordering::Relaxed);
-        track.push_posted();
-        assert_eq!(oldest.load(Ordering::Acquire), 100);
-
-        // GPURender plays [100, 101) into uncommitted, then [120, 121) into pending fence #1.
-        track.pop_posted_to_uncommitted();
-        assert_eq!(oldest.load(Ordering::Acquire), 100);
-        track.push_pending(true, false);
-        assert_eq!(oldest.load(Ordering::Acquire), 100);
-
-        // GPURender plays [200, 201) into pending fence #2.
-        track.push_pending(true, false);
-        assert_eq!(oldest.load(Ordering::Acquire), 100);
-
-        // Fence #1 retires while fence #2 is still in flight: oldest immediately advances to 200.
-        assert!(track.pop_pending(1));
-        assert_eq!(oldest.load(Ordering::Acquire), 200);
-
-        // Fence #2 retires: oldest advances to u64::MAX.
-        assert!(track.pop_pending(1));
-        assert_eq!(oldest.load(Ordering::Acquire), u64::MAX);
     }
 }
