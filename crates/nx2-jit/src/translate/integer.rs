@@ -2181,8 +2181,9 @@ impl Block {
         let (load, q) = (bit(word, 22), bit(word, 30));
         // What is in memory for one register, in each 16 bytes.
         let (size, part) = (1 << scale, 16 / count);
-        let at = |s: u32| Self::guest(base, 16 * s as i32);
         let parts = if q { count } else { count / 2 };
+        let mem = self.resolve_guest(base, 0, parts * 16, !load);
+        let at = |s: u32| Address { offset: 16 * s as i32, ..mem };
         if !load {
             let from: Vec<Reg> =
                 (0..count).map(|s| self.hold_vector((first + s) % 32, true)).collect();
@@ -2285,7 +2286,8 @@ impl Block {
         } else if op == Op::Structures {
             let size = if q { 16 } else { 8 };
             let count = total / size;
-            let at = |s: u32| Self::guest(base, (s * size) as i32);
+            let mem = self.resolve_guest(base, 0, total, !load);
+            let at = |s: u32| Address { offset: (s * size) as i32, ..mem };
             if load {
                 // All loads come before a register changes.
                 self.place();
@@ -2308,7 +2310,8 @@ impl Block {
             let (wide, opcode) =
                 [(false, 0x0fb6), (false, 0x0fb7), (false, 0x8b), (true, 0x8b)][scale as usize];
             let (prefix, store) = [(0, 0x88), (0x66, 0x89), (0, 0x89), (0, 0x89)][scale as usize];
-            let at = |s: u32| Self::guest(base, (s * size) as i32);
+            let mem = self.resolve_guest(base, 0, total, !load);
+            let at = |s: u32| Address { offset: (s * size) as i32, ..mem };
             for s in 0..count {
                 if load {
                     self.place();

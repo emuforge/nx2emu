@@ -9,8 +9,8 @@ use nx2_cpu::{Exclusive, Op, ThreadContext};
 
 use super::vector::NOT_EQUAL;
 use super::{
-    ATOMIC, Address, Block, EXIT_ATOMIC, Flags, POOL, RAX, RCX, RDX, Reg, Registers, WORD_VERSIONS,
-    bits,
+    ATOMIC, Address, Block, EXIT_ATOMIC, Flags, POOL, RAX, RCX, RDX, Reg, Registers, WORD_SCRATCH,
+    WORD_VERSIONS, bits,
 };
 
 /// Above (unsigned >).
@@ -64,14 +64,17 @@ impl Block {
         let scale = bits(word, 30, 2);
         self.clobber();
         let base = self.base(n);
-        if matches!(op, Op::Ldxr | Op::Stxr) {
-            self.aligned(base, scale);
-        }
         // All that is used has its register before the first jump, and results have their old value until the end.
         let mut hold = |n: u32| (n != 31).then(|| self.hold(n, true, false));
         let (t_reg, s_reg) = (hold(t), if op == Op::Ldxr { None } else { hold(s) });
         let before = self.held;
         let mut from = Vec::new();
+        if matches!(op, Op::Ldxr | Op::Stxr) && scale != 0 {
+            self.opcode(0, false, 0xf6, 0, 0, base, base >= 4); // TEST base_lo, (1 << scale) - 1
+            self.byte(0xc0 | base & 7);
+            self.byte((1 << scale) - 1);
+            self.leave_when(NOT_EQUAL, &mut from);
+        }
         // ARMv8.4-A FEAT_LSE2: intra-granule unaligned LSE atomics stay in one 16-byte granule and
         // one 4 KiB page; only cross-granule accesses need the slow path.
         if matches!(op, Op::Cas | Op::AtomicOp) && scale != 0 {
@@ -80,18 +83,28 @@ impl Block {
             self.ri(false, 7, RAX, 16 - (1 << scale));
             self.leave_when(ABOVE, &mut from);
         }
-        let memory = Self::guest(base, 0);
+        let memory = self.resolve_guest_into(base, 0, 1 << scale, op != Op::Ldxr, Some(&mut from));
+        // Stash the resolved 40-bit guest physical offset while `version` / `take_version` uses RCX.
+        self.rm(0, true, 0x89, RCX, Self::table(WORD_SCRATCH), false);
         let (result, value) = match op {
             Op::Cas => {
                 self.take_version(base, &mut from);
+                self.rm(0, true, 0x8b, RAX, Self::table(WORD_SCRATCH), false);
+                self.rm(0, true, 0x89, RCX, Self::table(WORD_SCRATCH), false);
+                self.mov(true, RCX, RAX);
                 self.low(RAX, s_reg, scale);
                 let new = self.or_zero(t_reg);
                 self.exchanges(scale, 0x0fb0, new, memory);
+                self.rm(0, true, 0x8b, RCX, Self::table(WORD_SCRATCH), false);
                 (s, RAX)
             }
             Op::AtomicOp => {
                 self.take_version(base, &mut from);
+                self.rm(0, true, 0x8b, RAX, Self::table(WORD_SCRATCH), false);
+                self.rm(0, true, 0x89, RCX, Self::table(WORD_SCRATCH), false);
+                self.mov(true, RCX, RAX);
                 self.exchange(bits(word, 12, 4), scale, t_reg.is_some(), s_reg, memory);
+                self.rm(0, true, 0x8b, RCX, Self::table(WORD_SCRATCH), false);
                 (t, RAX)
             }
             Op::Ldxr => {
@@ -99,6 +112,7 @@ impl Block {
                 self.rm(0, true, 0x8b, RDX, VERSION, false);
                 self.code.extend([0xf6, 0xc2, 1]); // TEST DL, 1
                 self.leave_when(NOT_EQUAL, &mut from);
+                self.rm(0, true, 0x8b, RCX, Self::table(WORD_SCRATCH), false);
                 self.place();
                 self.load(RAX, scale, memory);
                 self.rm(0, true, 0x89, base, marked(offset_of!(Exclusive, address)), false);
@@ -121,11 +135,15 @@ impl Block {
                 self.byte(LOCK);
                 self.rm(0, true, 0x0fb1, RDX, VERSION, false); // CMPXCHG
                 self.leave_when(NOT_EQUAL, &mut from);
+                self.rm(0, true, 0x8b, RAX, Self::table(WORD_SCRATCH), false);
+                self.rm(0, true, 0x89, RCX, Self::table(WORD_SCRATCH), false);
+                self.mov(true, RCX, RAX);
                 self.rm(0, true, 0x8b, RAX, marked(offset_of!(Exclusive, value)), false);
                 let new = self.or_zero(t_reg);
                 self.exchanges(scale, 0x0fb0, new, memory);
                 self.code.extend([0x0f, 0x95, 0xc0]); // SETNE AL, which changes no flags
                 self.size(0);
+                self.rm(0, true, 0x8b, RCX, Self::table(WORD_SCRATCH), false);
                 (s, RAX)
             }
         };

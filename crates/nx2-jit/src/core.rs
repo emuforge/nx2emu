@@ -15,8 +15,8 @@ use crate::cache::{Cache, Table};
 use crate::fault::{self, Running};
 use crate::trace::{Trace, Usual};
 use crate::translate::{
-    ADDRESS_BITS, ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK,
-    EXIT_OFTEN, EXIT_SVC, LONGEST, can,
+    ATOMIC, EXIT_ATOMIC, EXIT_BRK, EXIT_FAULT, EXIT_GO_ON, EXIT_LATE, EXIT_LINK, EXIT_OFTEN,
+    EXIT_SOFT_FAULT, EXIT_SVC, LONGEST, can,
 };
 use crate::{Counts, check, translate};
 
@@ -180,8 +180,8 @@ impl Core {
         let code = found.unwrap_or_else(|| {
             self.cache.block(&self.table, pc, link, |usual| self.trace(pc, usual))
         });
-        // The view is that of `self.space`, which lives as long as `self`.
-        let view = self.space.host_view().wrapping_add(ADDRESS_BITS as usize);
+        // The physical memory base is that of `self.space`, which lives as long as `self`.
+        let view = self.space.phys_base();
         running.stopped.set(None);
         // SAFETY: the code was just found or made, the core has been inside since, `fault::with`
         // registered `running` for this thread, and `new` installed the signal handler.
@@ -226,7 +226,7 @@ impl Core {
                 self.cache.often(t.pc);
                 Back::GoOn(None)
             }
-            EXIT_FAULT | EXIT_ATOMIC => {
+            EXIT_FAULT | EXIT_ATOMIC | EXIT_SOFT_FAULT => {
                 self.counts.faults.fetch_add(1, Relaxed);
                 Back::Fault
             }

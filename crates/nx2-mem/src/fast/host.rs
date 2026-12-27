@@ -484,6 +484,44 @@ unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn copy_aligned32_from_guest_avx2(mut from: *const u8, mut to: *mut u8, mut len: usize) {
+    while len >= 256 {
+        // SAFETY: `from` is 32-byte aligned and `len >= 256`. Aligned 32-byte AVX2 loads preserve
+        // 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{from}]",
+                "vmovdqa {b}, [{from} + 32]",
+                "vmovdqa {c}, [{from} + 64]",
+                "vmovdqa {d}, [{from} + 96]",
+                "vmovdqa {e}, [{from} + 128]",
+                "vmovdqa {f}, [{from} + 160]",
+                "vmovdqa {g}, [{from} + 192]",
+                "vmovdqa {h}, [{from} + 224]",
+                "vmovdqu [{to}], {a}",
+                "vmovdqu [{to} + 32], {b}",
+                "vmovdqu [{to} + 64], {c}",
+                "vmovdqu [{to} + 96], {d}",
+                "vmovdqu [{to} + 128], {e}",
+                "vmovdqu [{to} + 160], {f}",
+                "vmovdqu [{to} + 192], {g}",
+                "vmovdqu [{to} + 224], {h}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                e = out(ymm_reg) _,
+                f = out(ymm_reg) _,
+                g = out(ymm_reg) _,
+                h = out(ymm_reg) _,
+                from = in(reg) from,
+                to = in(reg) to,
+                options(nostack, preserves_flags)
+            );
+            from = from.add(256);
+            to = to.add(256);
+        }
+        len -= 256;
+    }
     while len >= 128 {
         // SAFETY: `from` is 32-byte aligned and `len >= 128`. Aligned 32-byte AVX2 loads preserve
         // 8-byte atomicity on every aligned 64-bit word on x86-64 WB memory.

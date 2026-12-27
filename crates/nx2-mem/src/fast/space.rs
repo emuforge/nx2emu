@@ -859,15 +859,20 @@ impl Inner {
             if update_table {
                 let base_page = part.physical.page_index();
                 let mut phys = part.physical;
+                let mut changed = false;
                 for (i, slot) in
                     self.table[first as usize..(first + part.pages) as usize].iter().enumerate()
                 {
                     let effective = tracker.access(base_page + i as u64, part.permission);
                     let next_entry = entry(phys, part.permission, effective);
                     if slot.load(Ordering::Relaxed) != next_entry {
-                        slot.store(next_entry, Ordering::SeqCst);
+                        slot.store(next_entry, Ordering::Release);
+                        changed = true;
                     }
                     phys = phys.add(PAGE_SIZE);
+                }
+                if changed {
+                    std::sync::atomic::fence(Ordering::SeqCst);
                 }
             }
             if let Some(view) = view {

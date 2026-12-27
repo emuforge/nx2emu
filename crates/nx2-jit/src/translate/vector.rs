@@ -878,7 +878,8 @@ impl Block {
                 let second = bits(word, 10, 5);
                 let base = self.base(n);
                 let offset = if mode == 1 { 0 } else { change };
-                let [low, high] = [0, size as i32].map(|more| Self::guest(base, offset + more));
+                let low = self.resolve_guest(base, offset, 2 * size, !load);
+                let high = Address { offset: size as i32, ..low };
                 self.place();
                 if load {
                     // Both, before a register changes.
@@ -902,19 +903,21 @@ impl Block {
                 let index = self.extended(bits(word, 16, 5), bits(word, 13, 3), before, RCX);
                 let index = Some((index, (by - before) as u8));
                 self.lea(true, RDX, Address { base, index, offset: 0 });
-                self.check(RDX);
-                self.transfer_vector(register, size, load, Self::guest(RDX, 0));
+                let mem = self.resolve_guest(RDX, 0, size, !load);
+                self.transfer_vector(register, size, load, mem);
             }
             Op::LdStSimdUnsigned => {
                 let base = self.base(n);
                 let offset = (bits(word, 10, 12) << scale) as i32;
-                self.transfer_vector(register, size, load, Self::guest(base, offset));
+                let mem = self.resolve_guest(base, offset, size, !load);
+                self.transfer_vector(register, size, load, mem);
             }
             _ => {
                 let base = self.base(n);
                 let indexed = op == Op::LdStSimdIndexed;
                 let offset = if !indexed || bit(word, 11) { imm9 } else { 0 };
-                self.transfer_vector(register, size, load, Self::guest(base, offset));
+                let mem = self.resolve_guest(base, offset, size, !load);
+                self.transfer_vector(register, size, load, mem);
                 if indexed {
                     self.move_base(n, base, imm9);
                 }

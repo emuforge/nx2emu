@@ -77,8 +77,17 @@ pub const NUMBERS: [u64; 18] = {
 /// others are anything. The context gets them when it leaves, and for the interpreter's arithmetic.
 pub const WORD_FLAGS: usize = 28;
 const FLAG_BITS: u32 = 0xc101;
+/// Pointer to `AddressSpace::fast_table()` (`*const AtomicU64`) for inline 4 KiB software-TLB lookups.
+pub const WORD_FAST_TABLE: usize = 29;
+/// Mask `0x0000_00ff_ffff_f000` for extracting the 4 KiB-aligned guest physical page from `fast_table`.
+pub const WORD_PADDR_MASK: usize = 30;
+/// Intra-block software-TLB cached virtual page base (`ea & !0xfff`) and physical page base.
+pub const WORD_TLB_VBASE: usize = 31;
+pub const WORD_TLB_PADDR: usize = 32;
+/// Scratch slot used by inline atomic exchanges to preserve `VERSION` / resolved physical offset.
+pub const WORD_SCRATCH: usize = 33;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = 29;
+pub const WORD_ENTRIES: usize = 34;
 pub const ENTRIES: usize = 0x4_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -103,6 +112,10 @@ pub const EXIT_ATOMIC: u64 = 6;
 
 /// The block at PC has counted down its runs, and nothing of this one was done.
 pub const EXIT_OFTEN: u64 = 7;
+
+/// Inline 4 KiB software-TLB miss (unmapped, cross-page, watched/GPU-written page, or TBI tag):
+/// registers, flags, PC, and remaining budget are already flushed into `ThreadContext` and `Table`.
+pub const EXIT_SOFT_FAULT: u64 = 8;
 
 /// Does an instruction, whose operation has a number in [`ATOMIC`]. It gives 0 when it was done.
 pub type Atomic = unsafe extern "C" fn(t: *mut ThreadContext, *const Core, u32, usize) -> u32;
@@ -472,9 +485,43 @@ struct Block {
     cold: Vec<Cold>,
     slow: Vec<atomic::Slow>,
     sides: Vec<Side>,
+    soft_misses: Vec<SoftMiss>,
+    tlb_refills: Vec<TlbRefill>,
+    cached_tlb: Option<CachedTlb>,
+    save_tlb: Vec<bool>,
     /// See [`Side`].
     returns: Option<u64>,
     again: Option<Again>,
+}
+
+/// Intra-block cached 4 KiB software-TLB page for a still-unmodified guest base register.
+#[derive(Clone, Copy)]
+struct CachedTlb {
+    guest: u32,
+    writable: bool,
+}
+
+/// Cold `far` refill stub when an intra-block cached-base access crosses onto an adjacent 4 KiB page.
+struct TlbRefill {
+    from: i64,
+    rejoin: i64,
+    ea_base: Reg,
+    offset: i32,
+    span: u32,
+    is_write: bool,
+    held: Registers,
+    flags: Flags,
+    pc: u64,
+    left: usize,
+}
+
+/// A software-TLB miss stub placed in the cold `far` section of a block.
+struct SoftMiss {
+    from: Vec<i64>,
+    held: Registers,
+    flags: Flags,
+    pc: u64,
+    left: usize,
 }
 
 /// How a loop goes to its start: the number of the link, and where it goes, now and when the block is taken away.
@@ -677,10 +724,13 @@ pub fn shared() -> Shared {
     let look_up = code.len();
     code.extend([0x8b, 0xc2, 0xc1, 0xe0, 2, 0x25]);
     code.extend((16 * ENTRIES as u32 - 16).to_le_bytes());
-    let entry = Block::table(WORD_ENTRIES).offset as u8;
-    code.extend([0x49, 0x3b, 0x54, 0x07, entry, 0x0f, 0x85]);
+    let entry = Block::table(WORD_ENTRIES).offset;
+    code.extend([0x49, 0x3b, 0x94, 0x07]);
+    code.extend(entry.to_le_bytes());
+    code.extend([0x0f, 0x85]);
     code.extend((miss as i32 - (code.len() as i32 + 4)).to_le_bytes());
-    code.extend([0x41, 0xff, 0x64, 0x07, entry + 8]);
+    code.extend([0x41, 0xff, 0xa4, 0x07]);
+    code.extend((entry + 8).to_le_bytes());
     while !code.len().is_multiple_of(16) {
         code.push(0);
     }
@@ -748,6 +798,10 @@ impl Block {
             cold: Vec::new(),
             slow: Vec::new(),
             sides: Vec::new(),
+            soft_misses: Vec::new(),
+            tlb_refills: Vec::new(),
+            cached_tlb: None,
+            save_tlb: Vec::new(),
             returns: None,
             again: None,
         }
@@ -791,6 +845,52 @@ impl Block {
 
     /// All but the links' stubs. A loop has all registers of `used` loaded before it starts, and written back when it ends.
     fn body(&mut self, trace: &Trace, used: Option<Used>) {
+        // Precompute which memory ops share an unmodified base register with a later memory op
+        // in the same block so single-access ops pay zero TLB-cache save overhead.
+        let mem_base = |step: &Step| -> Option<u32> {
+            let has_base = matches!(
+                step.op,
+                Op::LdStUnsigned
+                    | Op::LdStUnscaled
+                    | Op::LdStIndexed
+                    | Op::Pair
+                    | Op::PairSimd
+                    | Op::LdStSimdUnsigned
+                    | Op::LdStSimdUnscaled
+                    | Op::LdStSimdIndexed
+                    | Op::Structures
+                    | Op::StructureElement
+            );
+            if !has_base {
+                return None;
+            }
+            let n = bits(step.word, 5, 5);
+            Some(if n == 31 { REG_SP as u32 } else { n })
+        };
+        let updates_base = |step: &Step| -> bool {
+            matches!(step.op, Op::LdStIndexed | Op::LdStSimdIndexed)
+                || (matches!(step.op, Op::Pair | Op::PairSimd) && (bits(step.word, 23, 2) & 1) == 1)
+                || (matches!(step.op, Op::Structures | Op::StructureElement) && bit(step.word, 23))
+        };
+        self.save_tlb.clear();
+        self.save_tlb.resize(trace.steps.len(), false);
+        for (i, step) in trace.steps.iter().enumerate() {
+            if updates_base(step) {
+                continue;
+            }
+            let Some(base) = mem_base(step) else { continue };
+            for later in &trace.steps[i + 1..] {
+                if matches!(later.op, Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk)
+                    || ATOMIC.contains(&later.op)
+                {
+                    break;
+                }
+                if mem_base(later) == Some(base) {
+                    self.save_tlb[i] = true;
+                    break;
+                }
+            }
+        }
         // Which flags are wanted, from the end.
         let mut wanted = vec![trace.flags; trace.steps.len() + 1];
         for (n, step) in trace.steps.iter().enumerate().rev() {
@@ -843,6 +943,7 @@ impl Block {
             self.load_all();
         }
         let head = self.here();
+        self.cached_tlb = None;
         let (mut end, mut over) = (Some(start), None);
         for (n, step) in trace.steps.iter().enumerate() {
             (self.pinned, self.pinned_vectors) = (0, 0);
@@ -950,6 +1051,78 @@ impl Block {
         }
         self.cold_code();
         self.slow_code();
+        for refill in std::mem::take(&mut self.tlb_refills) {
+            self.arrive(refill.from);
+            if refill.offset == 0 {
+                self.mov(true, RCX, refill.ea_base);
+            } else {
+                self.lea(
+                    true,
+                    RCX,
+                    Address { base: refill.ea_base, index: None, offset: refill.offset },
+                );
+            }
+            let mut far_from = Vec::with_capacity(3);
+            self.mov(true, RDX, RCX);
+            self.shift(true, 5, RDX, 12);
+            self.ri(true, 7, RDX, 1 << (ADDRESS_BITS - 12));
+            self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE miss
+            far_from.push(self.code.len());
+            if refill.span > 1 {
+                self.lea(
+                    false,
+                    RAX,
+                    Address { base: RCX, index: None, offset: (refill.span - 1) as i32 },
+                );
+                self.rr(false, 0x33, RAX, RCX);
+                self.code.extend([0xa9, 0x00, 0x10, 0x00, 0x00]); // TEST EAX, 0x1000
+                self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNZ miss
+                far_from.push(self.code.len());
+            }
+            self.rm(0, true, 0x8b, RAX, Self::table(WORD_FAST_TABLE), false);
+            self.rm(
+                0,
+                true,
+                0x8b,
+                RAX,
+                Address { base: RAX, index: Some((RDX, 3)), offset: 0 },
+                false,
+            );
+            if refill.is_write {
+                self.opcode(0, true, 0x0fba, 0, 0, RAX, false);
+                self.byte(0xe0 | RAX);
+                self.byte(nx2_mem::TABLE_FAST_WRITE_BIT as u8);
+                self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JNC miss
+                far_from.push(self.code.len());
+            } else {
+                self.rr(true, 0x85, RAX, RAX);
+                self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS miss
+                far_from.push(self.code.len());
+            }
+            self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false);
+            self.ri(false, 4, RCX, 0xfff);
+            self.rr(true, 0x0b, RCX, RAX);
+            self.byte(0xe9); // JMP rejoin
+            self.distance(refill.rejoin);
+            let miss_here = self.code.len();
+            for f in far_from {
+                let d = (miss_here - f) as i32;
+                self.asm.code[f - 4..f].copy_from_slice(&d.to_le_bytes());
+            }
+            (self.held, self.flags) = (refill.held, refill.flags);
+            self.flush();
+            self.give_back(refill.left);
+            self.leave(refill.pc, EXIT_SOFT_FAULT);
+        }
+        for miss in std::mem::take(&mut self.soft_misses) {
+            for from in miss.from {
+                self.arrive(from);
+            }
+            (self.held, self.flags) = (miss.held, miss.flags);
+            self.flush();
+            self.give_back(miss.left);
+            self.leave(miss.pc, EXIT_SOFT_FAULT);
+        }
         self.arrive(late);
         self.give_back(self.length);
         self.leave(start, EXIT_LATE);
@@ -1043,6 +1216,9 @@ impl Block {
             self.used.general.1 |= 1 << guest;
             self.known[guest as usize] = None;
             self.checked &= !(1 << guest);
+            if self.cached_tlb.is_some_and(|c| c.guest == guest) {
+                self.cached_tlb = None;
+            }
         }
         let held = self.held.general[reg as usize].as_mut().expect("it was just set");
         held.used = now;
@@ -1078,37 +1254,136 @@ impl Block {
         });
     }
 
-    /// Faults when the address is not in the address space. Changes RCX, and no flags.
-    fn check(&mut self, address: Reg) {
-        self.place();
-        self.shift_by(true, 3, RCX, address, RSI);
-        self.code.extend([0xe3, 1, 0xf4]); // JRCXZ, and HLT, which no program may do
-    }
-
-    /// Xn or SP as an address, to which an instruction's own offset can be added.
+    /// Xn or SP as a base address register (bounds and permissions are checked per access by
+    /// [`Self::resolve_guest`] via `AddressSpace::fast_table`).
     fn base(&mut self, n: u32) -> Reg {
-        let reg = self.x_or_sp(n);
-        if self.checked >> n & 1 == 0 {
-            self.check(reg);
-            self.checked |= 1 << n;
-        }
-        reg
+        self.x_or_sp(n)
     }
 
-    /// Guest memory at a checked address.
-    fn guest(address: Reg, offset: i32) -> Address {
-        Address { base: RSI, index: Some((address, 0)), offset: offset - ADDRESS_BITS as i32 }
+    /// Translates guest address `ea_base + offset` (spanning `span` bytes) via the exact 4 KiB
+    /// `AddressSpace::fast_table()` software-TLB into a 40-bit guest physical offset in `RCX`,
+    /// returning `[RSI + RCX]` where `RSI = phys_base()`.
+    ///
+    /// On any out-of-range, TBI-tagged, cross-4K-page, unmapped, wrong-permission, write-watched,
+    /// or GPU-written page, branches to a cold `EXIT_SOFT_FAULT` stub (or appends to `atomic_from`
+    /// for atomic slow paths) with zero host signals or `mprotect` syscalls.
+    ///
+    /// Clobbers `RAX`, `RCX`, `RDX`, and host flags (flushes live guest flags first).
+    /// `ea_base` may be any `POOL` register or `RDX` (never `RAX` or `RCX`).
+    fn resolve_guest_into(
+        &mut self,
+        ea_base: Reg,
+        offset: i32,
+        span: u32,
+        is_write: bool,
+        atomic_from: Option<&mut Vec<i64>>,
+    ) -> Address {
+        debug_assert!(ea_base != RAX && ea_base != RCX);
+        debug_assert!(span >= 1 && span <= 4096);
+        self.save_flags();
+        let held = self.held;
+        let flags = self.flags;
+        let base_guest = self.held.general[ea_base as usize].map(|h| h.guest);
+        // Intra-block same-base fast path: when an earlier instruction in this block already
+        // verified a 4 KiB page for the same unmodified base register with >= permission, a single
+        // unsigned range check `(ea - vbase) <= 4096 - span` proves bounds, no TBI tag, no page
+        // crossing, and exact page permissions in 5 instructions with zero `fast_table` load.
+        if atomic_from.is_none()
+            && let Some(guest) = base_guest
+            && let Some(cached) = self.cached_tlb
+            && cached.guest == guest
+            && (!is_write || cached.writable)
+        {
+            if offset == 0 {
+                self.mov(true, RCX, ea_base);
+            } else {
+                self.lea(true, RCX, Address { base: ea_base, index: None, offset });
+            }
+            self.rm(0, true, 0x2b, RCX, Self::table(WORD_TLB_VBASE), false); // SUB RCX, [VBASE]
+            self.ri(true, 7, RCX, (4096 - span) as i32); // CMP RCX, 4096 - span
+            self.code.extend([0x0f, 0x87, 0, 0, 0, 0]); // JA far_refill
+            let from = self.here();
+            self.rm(0, true, 0x03, RCX, Self::table(WORD_TLB_PADDR), false); // ADD RCX, [PADDR]
+            let rejoin = self.here();
+            self.tlb_refills.push(TlbRefill {
+                from,
+                rejoin,
+                ea_base,
+                offset,
+                span,
+                is_write,
+                held,
+                flags,
+                pc: self.pc,
+                left: self.length - self.now,
+            });
+            return Address { base: RSI, index: Some((RCX, 0)), offset: 0 };
+        }
+        let mut local_from = Vec::with_capacity(3);
+        // 1. Compute 64-bit guest EA into RCX without modifying flags or ea_base.
+        if offset == 0 {
+            self.mov(true, RCX, ea_base);
+        } else {
+            self.lea(true, RCX, Address { base: ea_base, index: None, offset });
+        }
+        // 2. Page index = EA >> 12; verify EA < 2^ADDRESS_BITS (catches TBI tags & out-of-range).
+        self.mov(true, RDX, RCX);
+        self.shift(true, 5, RDX, 12); // SHR RDX, 12
+        self.ri(true, 7, RDX, 1 << (ADDRESS_BITS - 12)); // CMP RDX, 1 << 27
+        self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE miss
+        local_from.push(self.here());
+        // 3. Reject accesses crossing a 4 KiB page boundary.
+        if span > 1 {
+            self.lea(false, RAX, Address { base: RCX, index: None, offset: (span - 1) as i32 });
+            self.rr(false, 0x33, RAX, RCX); // XOR EAX, ECX
+            self.code.extend([0xa9, 0x00, 0x10, 0x00, 0x00]); // TEST EAX, 0x1000
+            self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNZ miss
+            local_from.push(self.here());
+        }
+        // 4. Load entry = fast_table[page_index].
+        self.rm(0, true, 0x8b, RAX, Self::table(WORD_FAST_TABLE), false);
+        self.rm(0, true, 0x8b, RAX, Address { base: RAX, index: Some((RDX, 3)), offset: 0 }, false);
+        // 5. Verify exact 4 KiB fast permission bit (bit 63 = read, bit 62 = write).
+        if is_write {
+            self.opcode(0, true, 0x0fba, 0, 0, RAX, false); // BT RAX, 62
+            self.byte(0xe0 | RAX);
+            self.byte(nx2_mem::TABLE_FAST_WRITE_BIT as u8);
+            self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JNC miss
+            local_from.push(self.here());
+        } else {
+            self.rr(true, 0x85, RAX, RAX); // TEST RAX, RAX (SF = bit 63)
+            self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS miss
+            local_from.push(self.here());
+        }
+        // 6. Merge paddr[39:12] from RAX with ea[11:0] from RCX -> 40-bit guest physical offset in RCX.
+        self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false); // AND RAX, PADDR_MASK
+        if atomic_from.is_none()
+            && self.save_tlb.get(self.now).copied().unwrap_or(false)
+            && let Some(guest) = base_guest
+        {
+            self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
+            self.rm(0, true, 0x89, RDX, Self::table(WORD_TLB_VBASE), false);
+            self.rm(0, true, 0x89, RAX, Self::table(WORD_TLB_PADDR), false);
+            self.cached_tlb = Some(CachedTlb { guest, writable: is_write });
+        }
+        self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff (zero-extends to 64-bit)
+        self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
+        if let Some(atomic_from) = atomic_from {
+            atomic_from.extend(local_from);
+        } else {
+            self.soft_misses.push(SoftMiss {
+                from: local_from,
+                held,
+                flags,
+                pc: self.pc,
+                left: self.length - self.now,
+            });
+        }
+        Address { base: RSI, index: Some((RCX, 0)), offset: 0 }
     }
 
-    /// Faults when the address is not a multiple of the access's size.
-    fn aligned(&mut self, base: Reg, size: u32) {
-        if size != 0 {
-            self.clobber();
-            self.place();
-            self.opcode(0, false, 0xf6, 0, 0, base, base >= 4); // TEST
-            self.byte(0xc0 | base & 7);
-            self.code.extend([(1 << size) - 1, 0x74, 1, 0xf4]); // JE, and HLT
-        }
+    fn resolve_guest(&mut self, ea_base: Reg, offset: i32, span: u32, is_write: bool) -> Address {
+        self.resolve_guest_into(ea_base, offset, span, is_write, None)
     }
 
     /// Changes a base by an instruction's own offset. The space around the view is enough for a whole block of these.
@@ -1360,30 +1635,35 @@ impl Block {
             }
             Op::LdrLit => {
                 let target = pc.wrapping_add_signed(sign_extend(bits(word, 5, 19), 19) << 2);
+                let kind = bits(word, 30, 2);
+                let span = if kind == 1 { 8 } else { 4 };
                 self.number(RDX, target);
-                self.check(RDX);
-                self.place();
+                let mem = self.resolve_guest(RDX, 0, span, false);
                 let to = self.result(d);
-                let (wide_load, opcode) = match bits(word, 30, 2) {
+                let (wide_load, opcode) = match kind {
                     0 => (false, 0x8b),
                     1 => (true, 0x8b),
                     _ => (true, 0x63),
                 };
-                self.rm(0, wide_load, opcode, to, Self::guest(RDX, 0), false);
+                self.rm(0, wide_load, opcode, to, mem, false);
             }
             Op::LdrLitSimd => {
                 let target = pc.wrapping_add_signed(sign_extend(bits(word, 5, 19), 19) << 2);
+                let size = 4 << bits(word, 30, 2);
                 self.number(RDX, target);
-                self.check(RDX);
-                self.transfer_vector(d, 4 << bits(word, 30, 2), true, Self::guest(RDX, 0));
+                let mem = self.resolve_guest(RDX, 0, size, false);
+                self.transfer_vector(d, size, true, mem);
             }
             // It only has to be there.
             Op::DcClean => {
                 let address = self.x(d, RDX);
-                self.check(address);
-                self.rm(0, false, 0x0fb6, RAX, Self::guest(address, 0), false);
+                let mem = self.resolve_guest(address, 0, 1, false);
+                self.rm(0, false, 0x0fb6, RAX, mem, false);
             }
-            Op::Barrier => self.code.extend([0x0f, 0xae, 0xf0]), // MFENCE
+            Op::Barrier => {
+                self.cached_tlb = None;
+                self.code.extend([0x0f, 0xae, 0xf0]); // MFENCE
+            }
             Op::Rev => {
                 let from = self.x(n, RAX);
                 let to = self.result(d);
@@ -1597,7 +1877,11 @@ impl Block {
                 self.mov(true, to, RAX);
             }
             Op::Crc32 => self.checksum(word),
-            _ if ATOMIC.contains(&op) => self.atomic(op, word),
+            _ if ATOMIC.contains(&op) => {
+                self.cached_tlb = None;
+                self.atomic(op, word);
+                self.cached_tlb = None;
+            }
             Op::Madd | Op::MaddLong => {
                 self.clobber();
                 let long = op == Op::MaddLong;
@@ -1645,26 +1929,36 @@ impl Block {
                 self.mov(true, to, RDX);
             }
             Op::LdStUnsigned => {
-                let offset = (bits(word, 10, 12) << bits(word, 30, 2)) as i32;
+                let scale = bits(word, 30, 2);
+                let offset = (bits(word, 10, 12) << scale) as i32;
                 let base = self.base(n);
-                self.transfer(word, Self::guest(base, offset));
+                let mem = self.resolve_guest(base, offset, 1 << scale, bits(word, 22, 2) == 0);
+                self.transfer(word, mem);
             }
             Op::LdStUnscaled | Op::LdStIndexed => {
+                let scale = bits(word, 30, 2);
                 let change = sign_extend(bits(word, 12, 9), 9) as i32;
                 let base = self.base(n);
                 let before = op == Op::LdStUnscaled || bit(word, 11);
-                self.transfer(word, Self::guest(base, if before { change } else { 0 }));
+                let mem = self.resolve_guest(
+                    base,
+                    if before { change } else { 0 },
+                    1 << scale,
+                    bits(word, 22, 2) == 0,
+                );
+                self.transfer(word, mem);
                 if op == Op::LdStIndexed {
                     self.move_base(n, base, change);
                 }
             }
             Op::LdStReg => {
-                let by = if bit(word, 12) { bits(word, 30, 2) } else { 0 };
+                let scale = bits(word, 30, 2);
+                let by = if bit(word, 12) { scale } else { 0 };
                 let base = self.x_or_sp(n);
                 let index = self.extended(m, bits(word, 13, 3), 0, RCX);
                 self.lea(true, RDX, Address { base, index: Some((index, by as u8)), offset: 0 });
-                self.check(RDX);
-                self.transfer(word, Self::guest(RDX, 0));
+                let mem = self.resolve_guest(RDX, 0, 1 << scale, bits(word, 22, 2) == 0);
+                self.transfer(word, mem);
             }
             Op::Pair => {
                 let kind = bits(word, 30, 2);
@@ -1674,7 +1968,8 @@ impl Block {
                 let change = (sign_extend(bits(word, 15, 7), 7) << size) as i32;
                 let base = self.base(n);
                 let offset = if mode == 1 { 0 } else { change };
-                let [low, high] = [0, 1 << size].map(|more| Self::guest(base, offset + more));
+                let low = self.resolve_guest(base, offset, 2 << size, !load);
+                let high = Address { offset: 1 << size, ..low };
                 if load {
                     let (wide, opcode) = [(false, 0x8b), (true, 0x63), (true, 0x8b)][kind as usize];
                     // The first register changes only when both loads are done.
@@ -1695,16 +1990,24 @@ impl Block {
             Op::Ldar => {
                 // The host never does a load before an earlier one, nor a store.
                 // ARMv8.4-A FEAT_LSE2: LDAR/LDAPR do not alignment-fault.
+                self.cached_tlb = None;
+                let scale = bits(word, 30, 2);
                 let base = self.base(n);
-                self.transfer(word & !(3 << 22) | 1 << 22, Self::guest(base, 0));
+                let mem = self.resolve_guest(base, 0, 1 << scale, false);
+                self.transfer(word & !(3 << 22) | 1 << 22, mem);
+                self.cached_tlb = None;
             }
             Op::Stlr => {
                 // ARMv8.4-A FEAT_LSE2: STLR does not alignment-fault.
+                self.cached_tlb = None;
+                let scale = bits(word, 30, 2);
                 let base = self.base(n);
-                self.store(bits(word, 30, 2), d, Self::guest(base, 0));
+                let mem = self.resolve_guest(base, 0, 1 << scale, true);
+                self.store(scale, d, mem);
                 self.clobber();
                 // Full StoreLoad barrier without MFENCE serializing penalty on x86-64.
                 self.code.extend([0xf0, 0x83, 0x04, 0x24, 0x00]); // LOCK ADD DWORD PTR [RSP], 0
+                self.cached_tlb = None;
             }
             Op::Mrs => {
                 let register = system_register(word).expect("it is supported");

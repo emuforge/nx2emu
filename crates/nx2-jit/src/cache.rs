@@ -21,8 +21,8 @@ use crate::core::Core;
 use crate::trace::{Step, Trace, Usual, jump};
 use crate::translate::{
     self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, Ticks, WORD_ARITHMETIC,
-    WORD_ATOMIC, WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_MXCSR, WORD_NUMBERS,
-    WORD_STACK, WORD_TICKS, WORD_VERSIONS, WORDS,
+    WORD_ATOMIC, WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_FAST_TABLE, WORD_MXCSR,
+    WORD_NUMBERS, WORD_PADDR_MASK, WORD_STACK, WORD_TICKS, WORD_VERSIONS, WORDS,
 };
 use crate::{Counts, Options};
 
@@ -60,6 +60,7 @@ impl Table {
         for (word, number) in table.entries[WORD_NUMBERS..].iter().zip(NUMBERS) {
             word.store(number, Relaxed);
         }
+        table.entries[WORD_PADDR_MASK].store(0x0000_00ff_ffff_f000, Relaxed);
         table
     }
 
@@ -100,6 +101,7 @@ impl Table {
         self.entries[WORD_ATOMIC].store(function as usize as u64, Relaxed);
         self.entries[WORD_CORE].store(&raw const *core as u64, Relaxed);
         self.entries[WORD_VERSIONS].store(core.space.versions().as_ptr() as u64, Relaxed);
+        self.entries[WORD_FAST_TABLE].store(core.space.fast_table() as u64, Relaxed);
     }
 
     /// What the interpreter's arithmetic is done with. The counts have to be there while the core is inside.
@@ -605,7 +607,7 @@ impl Caches {
         options: Options,
         blocks: &Arc<AtomicU64>,
     ) -> Arc<Cache> {
-        let view = space.host_view() as usize;
+        let view = space.fast_table() as usize;
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, cache)| cache.strong_count() != 0);
         let known = all.iter().find(|(of, _)| *of == view);
