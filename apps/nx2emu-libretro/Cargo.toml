@@ -15,10 +15,10 @@ crate-type = ["cdylib"]
 workspace = true
 
 [dependencies]
-forge-c = { git = "https://github.com/emuforge/forge", rev = "598d685fa7f93ff20b4fc7ba32bd649a1ad534b0" }
-forge-libretro = { git = "https://github.com/emuforge/forge", rev = "598d685fa7f93ff20b4fc7ba32bd649a1ad534b0" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "530c1513cbb04e7841779772e88951165ba560c1" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "530c1513cbb04e7841779772e88951165ba560c1" }
 nx2emu = { path = "../nx2emu", default-features = false }
 
 [dev-dependencies]
-forge-app = { git = "https://github.com/emuforge/forge", rev = "598d685fa7f93ff20b4fc7ba32bd649a1ad534b0" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "530c1513cbb04e7841779772e88951165ba560c1" }
 serde_json = "1"
