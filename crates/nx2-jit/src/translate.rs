@@ -1279,7 +1279,7 @@ impl Block {
         atomic_from: Option<&mut Vec<i64>>,
     ) -> Address {
         debug_assert!(ea_base != RAX && ea_base != RCX);
-        debug_assert!(span >= 1 && span <= 4096);
+        debug_assert!((1..=4096).contains(&span));
         self.save_flags();
         let held = self.held;
         let flags = self.flags;

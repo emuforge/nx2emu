@@ -677,7 +677,6 @@ impl Writes {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn insert_semaphore(
         map: &mut SemaphoreMap,
         limit: &mut usize,
