@@ -1,6 +1,6 @@
 //! Maxwell attribute memory logical-to-physical address translator (`AL2P`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/attribute_memory_to_physical.cpp`.
 
 use crate::environment::Environment;

@@ -13,7 +13,7 @@ use crate::{File, Source};
 
 /// How much is decoded and kept at a time.
 const PART: u64 = 1 << 20;
-/// The largest window that a frame may ask for, as in Lichii.
+/// The largest window that a frame may ask for, as in the upstream reference.
 const MAX_WINDOW: u64 = 128 << 20;
 const CACHE_BYTES: usize = 256 << 20;
 /// Decoders that are kept. Each can hold a window.

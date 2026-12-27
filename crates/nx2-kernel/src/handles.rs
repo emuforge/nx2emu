@@ -30,7 +30,7 @@ pub const CURRENT_PROCESS: u32 = 0xffff_8001;
 
 const INDEX_BITS: u32 = 15;
 
-/// The table. A handle is a place in it, and a number that changes with each use (Lichii, `k_handle_table.h`).
+/// The table. A handle is a place in it, and a number that changes with each use (upstream `k_handle_table.h`).
 pub struct Handles {
     places: Vec<Option<(u32, Target)>>,
     next: u32,

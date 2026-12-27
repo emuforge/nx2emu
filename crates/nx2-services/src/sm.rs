@@ -37,7 +37,7 @@ impl ServiceManager {
             Ok(session) => Ok(Reply { sessions: vec![session], ..Reply::ok() }),
             Err(code) if call.request.protocol == Protocol::Tipc => {
                 // TIPC GetService always includes a 1-handle move descriptor (null on error)
-                // before the result word (Lichii `SM::GetServiceTipc`).
+                // before the result word (upstream `SM::GetServiceTipc`).
                 Ok(Reply { result: code, null_moves: 1, ..Reply::ok() })
             }
             Err(code) => Err(code.into()),
@@ -83,7 +83,7 @@ mod tests {
             assert_eq!(reply.sessions[0].name(), "set");
             assert!(reply.data.is_empty());
             sm.fails(kernel, 1, &[0; 8], INVALID_NAME);
-            // Unknown services are auto-stubbed in normal mode (Lichii `sm.cpp`).
+            // Unknown services are auto-stubbed in normal mode (upstream `sm.cpp`).
             let stub = sm.call(kernel, 1, b"nothing!");
             assert_eq!(stub.result, ResultCode::SUCCESS);
             assert_eq!(stub.sessions[0].name(), "nx2:nothing!");

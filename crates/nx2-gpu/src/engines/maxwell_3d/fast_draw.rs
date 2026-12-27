@@ -1,4 +1,4 @@
-//! The fast draw's part of `video_core/engines/maxwell_3d.cpp` of Lichii (359-565, 1574-1590, 1765-1796): which registers
+//! The fast draw's part of `video_core/engines/maxwell_3d.cpp` (upstream reference) (359-565, 1574-1590, 1765-1796): which registers
 //! and methods end the reuse of the draw before (`crate::nx2_fast_draw`).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

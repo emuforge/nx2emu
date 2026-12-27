@@ -13,7 +13,7 @@ use crate::machine::Machine;
 use crate::results::*;
 use crate::threads::Waitable;
 
-/// How many events the program can make (Lichii, `k_resource_limit.cpp`).
+/// How many events the program can make (upstream `k_resource_limit.cpp`).
 const MOST_EVENTS: usize = 900;
 
 struct Event {

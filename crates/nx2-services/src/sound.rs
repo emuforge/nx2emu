@@ -77,7 +77,7 @@ struct Speaker {
     newest: Mutex<u64>,
 }
 
-/// Six channels become two with the factors that Lichii has for a game that says none. Of others, the first two are taken.
+/// Six channels become two with the factors that the upstream reference has for a game that says none. Of others, the first two are taken.
 fn stereo(sound: &Output, volume: f32) -> Vec<i16> {
     let (channels, samples) = (sound.channels, &sound.samples);
     let pair = |from: &[i16]| match *from {
@@ -394,7 +394,7 @@ const MAX_AUDIO_BUFFERS: usize = 32;
 const DEVICE_OUT: [u8; 0x100] = name("DeviceOut");
 const DEVICE_IN: [u8; 0x100] = name("AudioBuiltInMicrophone");
 
-/// `audout:u`: Switch 1/2 PCM audio output manager (Lichii `audio_out_manager.cpp`).
+/// `audout:u`: Switch 1/2 PCM audio output manager (upstream `audio_out_manager.cpp`).
 pub struct AudioOutManager(pub(crate) Sound);
 
 impl AudioOutManager {
@@ -554,7 +554,7 @@ impl AudioOutShared {
     }
 }
 
-/// `IAudioOut` (Lichii `audio_out.cpp`).
+/// `IAudioOut` (upstream `audio_out.cpp`).
 pub struct AudioOut {
     shared: Arc<AudioOutShared>,
     release_event: EventId,
@@ -707,7 +707,7 @@ impl Interface for AudioOut {
     }
 }
 
-/// `audin:u`: silent microphone capture manager (Lichii `audio_in_manager.cpp`).
+/// `audin:u`: silent microphone capture manager (upstream `audio_in_manager.cpp`).
 pub struct AudioInManager;
 
 impl AudioInManager {
@@ -778,7 +778,7 @@ impl Interface for AudioInManager {
     ];
 }
 
-/// `IAudioIn`: captures silence on guest clock pace (Lichii `audio_in.cpp`).
+/// `IAudioIn`: captures silence on guest clock pace (upstream `audio_in.cpp`).
 pub struct AudioIn {
     started: bool,
     channels: u32,

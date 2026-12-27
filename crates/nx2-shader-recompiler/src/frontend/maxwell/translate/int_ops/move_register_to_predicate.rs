@@ -1,6 +1,6 @@
 //! Maxwell `R2P` (move register to predicate or condition code) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/move_register_to_predicate.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/move_register_to_predicate.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_logic_error;

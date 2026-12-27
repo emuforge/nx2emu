@@ -1,4 +1,4 @@
-//! Non-geometry stage layer emulation pass (ported from Lichii `ir_opt/layer_pass.cpp`).
+//! Non-geometry stage layer emulation pass (ported from upstream `ir_opt/layer_pass.cpp`).
 
 use crate::frontend::ir::attribute::Attribute;
 use crate::frontend::ir::opcodes::Opcode;

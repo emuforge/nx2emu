@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/word_manager` (.h) of Lichii.
+//! `video_core/buffer_cache/word_manager` (.h) (upstream reference).
 //!
 //! The template's sizes are those of its one use, a 4 MiB manager. The second way of joining ranges
 //! that NX2EMU_PERF_VERIFY compares with is not here.

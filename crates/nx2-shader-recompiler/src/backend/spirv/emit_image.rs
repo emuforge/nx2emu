@@ -1,5 +1,5 @@
 //! SPIR-V sampled texture, storage image, query, and rescaling emitters
-//! (ported from Lichii `emit_spirv_image.cpp`).
+//! (ported from upstream `emit_spirv_image.cpp`).
 
 use crate::backend::sirit::{Id, Module, spv, valid_id};
 use crate::backend::spirv::emit_context::EmitContext;

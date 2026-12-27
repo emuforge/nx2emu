@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/fast_graphics_pipeline` (.h) of Lichii.
+//! `video_core/renderer_vulkan/fast_graphics_pipeline` (.h) (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

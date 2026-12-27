@@ -3,7 +3,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 
-//! Lichii shader recompiler ported 1:1 to safe Rust.
+//! The upstream reference shader recompiler ported 1:1 to safe Rust.
 //!
 //! Covers Maxwell and Switch 2 Ampere frontends, SSA IR and optimization passes,
 //! and the SPIR-V backend.

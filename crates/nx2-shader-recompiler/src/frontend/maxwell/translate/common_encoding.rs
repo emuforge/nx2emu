@@ -1,6 +1,6 @@
 //! Common floating-point encoding enums shared across Maxwell instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/common_encoding.h`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/common_encoding.h`.
 
 use crate::exception::throw_not_implemented;
 use crate::frontend::ir::{FmzMode as IrFmzMode, FpRounding as IrFpRounding};

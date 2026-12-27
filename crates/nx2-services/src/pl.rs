@@ -1,8 +1,8 @@
-//! `pl:u` and `nx2:pl:font`: Switch and Switch 2 shared fonts (after Lichii `platform_service_manager.cpp`).
+//! `pl:u` and `nx2:pl:font`: Switch and Switch 2 shared fonts (after the reference `platform_service_manager.cpp`).
 //!
-//! Uses open-source replacement TrueType fonts carried by Lichii (`src/core/file_sys/system_archive/data/`):
-//! - `fonts/standard.ttf`: Open Sans Regular (Apache-2.0, via Lichii `font_standard.cpp`, GPL-2.0-or-later)
-//! - `fonts/extended.ttf`: YuzuOSSExtension controller button glyphs (via Lichii `font_nintendo_extended.cpp`,
+//! Uses open-source replacement TrueType fonts carried by the upstream reference (`src/core/file_sys/system_archive/data/`):
+//! - `fonts/standard.ttf`: Open Sans Regular (Apache-2.0, via the upstream reference `font_standard.cpp`, GPL-2.0-or-later)
+//! - `fonts/extended.ttf`: YuzuOSSExtension controller button glyphs (via the upstream reference `font_nintendo_extended.cpp`,
 //!   GPL-2.0-or-later)
 //!
 //! No proprietary console firmware dump is needed.
@@ -17,14 +17,14 @@ use crate::font_merge::merge_glyphs;
 use crate::framework::{Answer, Call, Command, Interface, Out, done, fixed, named, real};
 use crate::saves::lock;
 
-/// Open Sans Regular replacement standard font (from Lichii `font_standard.cpp`).
+/// Open Sans Regular replacement standard font (from the upstream reference `font_standard.cpp`).
 const FONT_STANDARD: &[u8] = include_bytes!("fonts/standard.ttf");
-/// YuzuOSSExtension replacement Nintendo Extended button-icon font (from Lichii `font_nintendo_extended.cpp`).
+/// YuzuOSSExtension replacement Nintendo Extended button-icon font (from the upstream reference `font_nintendo_extended.cpp`).
 const FONT_EXTENDED: &[u8] = include_bytes!("fonts/extended.ttf");
 
-/// Switch 1 BFTTF encrypted magic (Lichii `EXPECTED_MAGIC`).
+/// Switch 1 BFTTF encrypted magic (upstream `EXPECTED_MAGIC`).
 const BFTTF_MAGIC: u32 = 0x36f8_1a1e;
-/// Switch 1 BFTTF decrypted magic (Lichii `EXPECTED_RESULT`).
+/// Switch 1 BFTTF decrypted magic (upstream `EXPECTED_RESULT`).
 const BFTTF_RESULT: u32 = 0x7f9a_0218;
 /// Switch 1 shared font memory size expected by `nn::pl` when calling `svcMapSharedMemory` (17 MiB).
 const SHARED_FONT_MEM_SIZE: u64 = 0x110_0000;
@@ -33,7 +33,7 @@ const FONT_TYPES: usize = 6;
 /// Index of `SharedFontType::NintendoExtended`.
 const EXTENSION_FONT_TYPE: usize = 5;
 /// Controller button icons from the extension font that Switch 2 titles look up in the standard font
-/// (Lichii `BUTTON_GLYPHS`).
+/// (upstream `BUTTON_GLYPHS`).
 const BUTTON_GLYPHS: [u32; 24] = [
     0xE0A0, 0xE0A1, 0xE0A2, 0xE0A3, 0xE0A4, 0xE0A5, 0xE0A6, 0xE0A7, 0xE0A8, 0xE0A9, 0xE0B3, 0xE0B4,
     0xE0E0, 0xE0E1, 0xE0E2, 0xE0E3, 0xE0E4, 0xE0E5, 0xE0E6, 0xE0E7, 0xE0E8, 0xE0E9, 0xE0EF, 0xE0F0,
@@ -146,7 +146,7 @@ impl SharedFonts {
     }
 }
 
-/// Appends a Switch 1 shared-font entry matching Lichii `DecryptSharedFont`:
+/// Appends a Switch 1 shared-font entry matching upstream `DecryptSharedFont`:
 /// an 8-byte decrypted BFTTF header followed immediately by the plain TTF bytes (4-byte padded).
 ///
 /// The returned `FontRegion` points past the 8-byte header directly to the plain TTF payload.

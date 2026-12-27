@@ -1,7 +1,7 @@
 //! Images that have the card's memory only in parts: under what the guest maps and has written.
 //!
 //! The console's programs name textures of many gigabytes and give memory to the few blocks of them that they use. The
-//! base is Lichii's `SparseLayers` and `SparseTiles` (`renderer_vulkan/vk_texture_cache.cpp`, `texture_cache/util.cpp`).
+//! base is the reference `SparseLayers` and `SparseTiles` (`renderer_vulkan/vk_texture_cache.cpp`, `texture_cache/util.cpp`).
 //! Here one kind of image does both, as every block of every layer can get its own memory.
 //!
 //! A block of memory can be at several places of an image: a map that goes on at the other side is mapped 2 x 2 times, so that

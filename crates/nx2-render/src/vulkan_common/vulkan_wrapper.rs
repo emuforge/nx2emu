@@ -1,4 +1,4 @@
-//! Lichii: `video_core/vulkan_common/vulkan_wrapper.h`, `vulkan_wrapper.cpp`, and in [`vulkan_instance`] `vulkan_instance.h`,
+//! The upstream reference: `video_core/vulkan_common/vulkan_wrapper.h`, `vulkan_wrapper.cpp`, and in [`vulkan_instance`] `vulkan_instance.h`,
 //! `vulkan_instance.cpp`.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -65,7 +65,7 @@ pub struct InstanceDispatch {
 
 /// Table holding Vulkan device function pointers.
 ///
-/// A function of an extension that the device does not have panics when it is called. Those that Lichii loads under a second
+/// A function of an extension that the device does not have panics when it is called. Those that the upstream reference loads under a second
 /// name, or asks for before it calls them, are `Option`s.
 pub struct DeviceDispatch {
     pub instance: &'static InstanceDispatch,
@@ -949,7 +949,7 @@ impl Queue {
     }
 }
 
-/// The logical device. What Lichii's wrapper does not name is called on `ash`'s device, which this derefs to.
+/// The logical device. What the reference wrapper does not name is called on `ash`'s device, which this derefs to.
 pub struct Device {
     dld: &'static DeviceDispatch,
 }
@@ -2283,7 +2283,7 @@ pub fn get_driver_name(driver: &vk::PhysicalDeviceDriverProperties<'_>) -> Strin
     .to_owned()
 }
 
-/// Lichii: `video_core/vulkan_common/vulkan_instance.h`, `vulkan_instance.cpp`. Left out: what Streamline asks for (DLSS), and
+/// The upstream reference: `video_core/vulkan_common/vulkan_instance.h`, `vulkan_instance.cpp`. Left out: what Streamline asks for (DLSS), and
 /// the address map (`NX2EMU_FAULT_MAP`).
 pub mod vulkan_instance {
     use super::*;

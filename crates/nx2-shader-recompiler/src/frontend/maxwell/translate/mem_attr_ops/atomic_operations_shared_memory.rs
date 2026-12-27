@@ -1,6 +1,6 @@
 //! Maxwell shared memory atomic translators (`ATOMS`, `ATOMS_cas`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_shared_memory.cpp`.
 
 use crate::environment::Environment;

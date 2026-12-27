@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/clear_targets.h` of Lichii.
+//! `video_core/texture_cache/clear_targets.h` (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

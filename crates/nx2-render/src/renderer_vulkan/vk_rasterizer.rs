@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_rasterizer` (.h and .cpp) of Lichii, with the small headers that only it uses:
+//! `video_core/renderer_vulkan/vk_rasterizer` (.h and.cpp) (upstream reference), with the small headers that only it uses:
 //! `submission_policy.h`, `framebuffer_clear_layers.h`, `mesh_fallback.h`, `vertex_input_cache.h` and `inline_write_pieces.h`.
 //!
 //! `RasterizerVulkan` owns the scheduler, the pools, the runtimes and the caches as fields. What a C++ class reaches through
@@ -1376,7 +1376,7 @@ pub struct RasterizerVulkan {
     last_target_formats: u64,
     dynamic_state_mask: Flags,
     /// Exact bitmask of Maxwell3D registers read by `ShaderCache::refresh_stages` and
-    /// `FixedPipelineState::refresh` for this device's dynamic features (Lichii
+    /// `FixedPipelineState::refresh` for this device's dynamic features (the upstream reference
     /// `vk_rasterizer.cpp:700-831`), so per-draw dynamic state never breaks `key_unchanged`.
     vulkan_key_mask: nx2_render_view::KeyMaskArray,
     last_repack_dynamic_input: bool,
@@ -1469,7 +1469,7 @@ pub struct RasterizerVulkan {
     urgent_fence_release: Arc<AtomicBool>,
     render_wake_flag: Arc<AtomicBool>,
     /// True while `"GPURender"` exclusively owns `scheduler` and `fence_manager` (`render_flush_active`,
-    /// Lichii `gpu_split.h:975`); cleared by `drain_render_follower` before any lent op on `GPUBack`.
+    /// The upstream reference `gpu_split.h:975`); cleared by `drain_render_follower` before any lent op on `GPUBack`.
     render_flush_active: Arc<AtomicBool>,
     /// Serializes idle `GPURender` wake/before-sleep hooks against `drain_render_follower`.
     render_wake_lock: Arc<Mutex<()>>,
@@ -1507,7 +1507,7 @@ struct CleanInvalEntry {
     epoch: u32,
 }
 
-/// Lichii `CleanInvalTable` (`vk_rasterizer.cpp:5201-5240`): direct-mapped cache of single-page
+/// The upstream reference `CleanInvalTable` (`vk_rasterizer.cpp:5201-5240`): direct-mapped cache of single-page
 /// ranges verified clean of `PipelineCache`, `TextureCache`, `QueryCache`, and GPU-written pages
 /// at the current `(pipe_gen, tex_gen, qry_gen, gpu_gen)` epoch.
 struct CleanInvalCache {
@@ -2202,7 +2202,7 @@ impl RasterizerVulkan {
         }
 
         // Exact Maxwell3D register bitmask read by `ShaderCache::refresh_stages` and
-        // `FixedPipelineState::refresh` (Lichii `vk_rasterizer.cpp:700-831`).
+        // `FixedPipelineState::refresh` (upstream `vk_rasterizer.cpp:700-831`).
         let vulkan_key_mask = {
             use std::mem::offset_of;
             let features = *pipeline_cache.features();
@@ -2531,7 +2531,7 @@ impl RasterizerVulkan {
                     Some(&wake_flag),
                     || {
                         // Flush any deferred submission or urgent fence release before parking
-                        // (`SetRenderFlushHook`, Lichii `gpu_split.h:964`), returning any remaining
+                        // (`SetRenderFlushHook`, the upstream reference `gpu_split.h:964`), returning any remaining
                         // deferred-flush deadline so `GPURender` never sleeps past a queued flush.
                         // SAFETY: `service_render_wake_idle` holds `render_wake_lock` and checks
                         // `render_flush_active` so it never races with `GPUBack` lent operations.
@@ -2595,7 +2595,7 @@ impl RasterizerVulkan {
         }) {
             Ok(handle) => {
                 // Full fast draws stay off while unlent draws run on GPURender, while uniform
-                // delta tracking stays on for BufferCache::BeginGraphicsUniforms (Lichii
+                // delta tracking stays on for BufferCache::BeginGraphicsUniforms (the upstream reference
                 // `gpu_split.cpp:419-420`). Leaving G_ENABLED=true without note_handles_read()
                 // forced SeqCst fences on guest writes and broke UniformKeep on identical CB writes.
                 self.fast_draw_restore = nx2_fast_draw::G_ENABLED.swap(false, Ordering::Relaxed);
@@ -3197,7 +3197,7 @@ impl RasterizerVulkan {
     }
 
     fn flush_deferred_if_due_on_render(&mut self) {
-        // Never flush mid-render-pass from the periodic timer (matches Lichii
+        // Never flush mid-render-pass from the periodic timer (matches the upstream reference
         // `vk_scheduler.cpp:283` + `gpu_split.cpp:1909`), and check due-ness before
         // `with_render_flush_flags` so non-due packets pay zero dirty-flag clears.
         if self.scheduler.is_render_pass_active() || !self.scheduler.is_deferred_flush_due() {
@@ -3516,7 +3516,7 @@ impl RasterizerVulkan {
     }
 
     /// Posts `wait_for_idle` onto `"GPURender"` when no query buffer sync is owed
-    /// (Lichii `RasterizerVulkan::WaitForIdle`, `vk_rasterizer.cpp:5752-5780`).
+    /// (upstream `RasterizerVulkan::WaitForIdle`, `vk_rasterizer.cpp:5752-5780`).
     /// `buffer_cache.accumulate_flushes()` runs here on `GPUBack`, and `FenceManager::release_batch`
     /// stops cleanly before any `BUFFER_FLUSHES` fence while `skip_buffer_half` is set.
     pub fn try_post_wait_for_idle(&mut self) -> bool {
@@ -3543,7 +3543,7 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `flush_deferred` (`PostedOp::IdleHook`, Lichii `vk_rasterizer.cpp:749`) to
+    /// Posts `flush_deferred` (`PostedOp::IdleHook`, the upstream reference `vk_rasterizer.cpp:749`) to
     /// `"GPURender"` without draining when the follower is active.
     ///
     /// When packets are still queued in the follower ring, posts `RenderPacketKind::FlushDeferred`
@@ -3562,7 +3562,7 @@ impl RasterizerVulkan {
             return false;
         }
         // When packets are still queued in the follower ring, post `FlushDeferred` strictly in
-        // FIFO order (`PostedOp::IdleHook`, Lichii `vk_rasterizer.cpp:658`) without ALSO raising
+        // FIFO order (`PostedOp::IdleHook`, the upstream reference `vk_rasterizer.cpp:658`) without ALSO raising
         // `urgent_flush_requested`, which would flush prematurely in the middle of queued draws.
         if pending {
             self.unlend_sequence += 1;
@@ -3712,7 +3712,7 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `BindChannel` onto `"GPURender"` (`PostedOp::BindChannel`, Lichii
+    /// Posts `BindChannel` onto `"GPURender"` (`PostedOp::BindChannel`, the upstream reference
     /// `vk_rasterizer.cpp:8346-8374`) without draining.
     pub fn try_unlend_bind_channel(&mut self, channel_id: i32, maxwell3d: &mut Maxwell3D) -> bool {
         if self.render_follower.is_none() || self.bound_channel_id < 0 {
@@ -3740,7 +3740,7 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `ResetCounter(ZPassPixelCount64)` onto `"GPURender"` (`PostedOp::QueryReset`, Lichii
+    /// Posts `ResetCounter(ZPassPixelCount64)` onto `"GPURender"` (`PostedOp::QueryReset`, the upstream reference
     /// `vk_rasterizer.cpp:4338`).
     pub fn try_post_reset_counter(&mut self, query_type: QueryType) -> bool {
         if self.render_follower.is_none() || query_type != QueryType::ZPassPixelCount64 {
@@ -3758,7 +3758,7 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `QueryReport` / `FenceReport` / `PayloadWrite` onto `"GPURender"` (Lichii
+    /// Posts `QueryReport` / `FenceReport` / `PayloadWrite` onto `"GPURender"` (the upstream reference
     /// `vk_rasterizer.cpp:4415-4595`) without draining `GPURender`.
     pub fn try_post_query_report(
         &mut self,
@@ -3922,7 +3922,7 @@ impl RasterizerVulkan {
 
     /// Splits a cache invalidation between `GPUBack` (`BufferCache` + `PipelineCache`) and
     /// `"GPURender"` (`TextureCache` + `QueryCache`) without draining when no range touches a
-    /// GPU-modified buffer page (`PostedOp::Invalidation`, Lichii `vk_rasterizer.cpp:5265-5340`).
+    /// GPU-modified buffer page (`PostedOp::Invalidation`, the upstream reference `vk_rasterizer.cpp:5265-5340`).
     pub fn try_unlend_invalidation(
         &mut self,
         ranges: &[(DAddr, u64)],
@@ -4200,7 +4200,7 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Lichii `RasterizerVulkan::PostInlineToMemory` (`vk_rasterizer.cpp:6900-6950`): writes guest
+    /// The upstream reference `RasterizerVulkan::PostInlineToMemory` (`vk_rasterizer.cpp:6900-6950`): writes guest
     /// memory on `GPUBack`, runs `BufferCache::inline_memory` into a collected `CommandArena` when
     /// touching GPU-modified buffer data, and posts `PostedOp::Inline` (`InlineUpload`) onto
     /// `GPURender` without draining.
@@ -5160,7 +5160,7 @@ impl RasterizerVulkan {
                     dispatch.indirect_buffer = buffer_cache.get_buffer(buffer).handle();
                     dispatch.indirect_offset = u64::from(offset);
                 }
-                // Lichii `vk_rasterizer.cpp:3873-3886`: prepare speculative early downloads on
+                // The upstream reference `vk_rasterizer.cpp:3873-3886`: prepare speculative early downloads on
                 // GPUBack so GPURender plays them right behind the dispatch without lending or
                 // dropping early downloads.
                 dispatch.early_download = if buffer_cache.has_early_downloads() {
@@ -5314,7 +5314,7 @@ impl RasterizerVulkan {
         self.put_render_view(dispatch.channel_id, view);
     }
 
-    /// `BufferCache::PlayUnlentReadDownload` (Lichii `buffer_cache.h:1188-1230`): runs on
+    /// `BufferCache::PlayUnlentReadDownload` (upstream `buffer_cache.h:1188-1230`): runs on
     /// `"GPURender"`, allocating download staging directly from `staging_pool`, recording copy +
     /// host-read barrier directly on `scheduler`, and publishing `(staging, tick)` to `pending`.
     fn play_unlent_read_download(&mut self, download: Nx2UnlentReadDownload) {
@@ -5391,7 +5391,7 @@ impl RasterizerVulkan {
     }
 
     /// `BufferCache::Nx2PlayUnlentListCopies` + `BufferCacheRuntime::RecordListPageCopiesDirect`
-    /// (Lichii `buffer_cache.h:5015-5080`, `vk_buffer_cache.cpp:1290-1325`): runs on `"GPURender"`
+    /// (upstream `buffer_cache.h:5015-5080`, `vk_buffer_cache.cpp:1290-1325`): runs on `"GPURender"`
     /// directly after an unlent compute dispatch, touching only `staging_pool`, `scheduler`, and
     /// the mutex-guarded `render_list_pages` (never `buffer_cache`).
     fn play_unlent_list_copies(&mut self, requests: &[Nx2UnlentListCopy]) {
@@ -8556,7 +8556,7 @@ impl RasterizerVulkan {
     pub fn nx2_list_slots_supported(&self) -> bool {
         // A direct dispatch skips a grid over the device's limits; an indirect one must not get one.
         // The slot's height and depth are 16 bits, and so is the width where the device takes no
-        // more (takes_wide_grids). Lichii has no slots there.
+        // more (takes_wide_grids). the upstream reference has no slots there.
         let max_dim = self.device.get_max_compute_work_group_count();
         let fits = max_dim.iter().all(|&dim| dim >= 0xffff);
         static LOGGED: AtomicBool = AtomicBool::new(false);
@@ -8612,7 +8612,7 @@ impl RasterizerVulkan {
         });
     }
 
-    /// Posts `Nx2SnapshotListWords` onto `"GPURender"` (`PostedOp::ListWords`, Lichii
+    /// Posts `Nx2SnapshotListWords` onto `"GPURender"` (`PostedOp::ListWords`, the upstream reference
     /// `vk_rasterizer.cpp:4709-4735`) without draining.
     pub fn try_post_nx2_snapshot_list_words(
         &mut self,
@@ -8679,7 +8679,7 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Posts `Nx2NoteOwedListWord` onto `"GPURender"` (`PostedOp::ListWords`, Lichii
+    /// Posts `Nx2NoteOwedListWord` onto `"GPURender"` (`PostedOp::ListWords`, the upstream reference
     /// `vk_rasterizer.cpp:4737-4763`) without draining.
     pub fn try_post_nx2_note_owed_list_word(&mut self, device_addr: DAddr, value: u32) -> bool {
         if !self.list_words_on_back() {
@@ -8847,7 +8847,7 @@ impl RasterizerVulkan {
 impl RasterizerVulkan {
     /// Answers `MustFlushRegion` on `GPUBack` without draining `"GPURender"` whenever the buffer
     /// cache decides it or no unplayed packet / registered image can cover the range (`FlushesOnBack`,
-    /// Lichii `vk_rasterizer.cpp:4985-5005`).
+    /// The upstream reference `vk_rasterizer.cpp:4985-5005`).
     pub fn try_must_flush_region_unlent(
         &mut self,
         addr: DAddr,
@@ -8876,7 +8876,7 @@ impl RasterizerVulkan {
     }
 
     /// Answers a clean `FlushRegion` on `GPUBack` without draining `"GPURender"` (`FlushesOnBack`,
-    /// Lichii `vk_rasterizer.cpp:4801-4837`). Returns `true` when nothing needs flushing.
+    /// The upstream reference `vk_rasterizer.cpp:4801-4837`). Returns `true` when nothing needs flushing.
     pub fn try_flush_region_unlent(&mut self, addr: DAddr, size: u64, which: CacheType) -> bool {
         if addr == 0 || size == 0 {
             return true;
@@ -9797,7 +9797,7 @@ impl RasterizerVulkan {
         self.tick_frame_back_full();
     }
 
-    /// Lichii `RasterizerVulkan::AccelerateConditionalRendering` (`vk_rasterizer.cpp:6736-6762`):
+    /// The upstream reference `RasterizerVulkan::AccelerateConditionalRendering` (`vk_rasterizer.cpp:6736-6762`):
     /// static render enable (`override != UseRenderEnable` or `True`/`False`) is decided from
     /// `GPUBack`'s registers without draining `GPURender`, posting `EndConditionalRendering` only
     /// when a dynamic conditional render may be active.
@@ -10133,7 +10133,7 @@ impl RasterizerVulkan {
         // on command list pages and kept words (GPU-written too). Every range the buffer cache records
         // as GPU-written marks its pages in G_NX2_GPU_WRITTEN_PAGES first, on
         // this thread, and the bits never clear. So when no written page has either mark this
-        // changes nothing (jpkto/Lichii 7a5e5357cb).
+        // changes nothing (jpkto/the upstream reference 7a5e5357cb).
         let copy_size = memory.len() as u64;
         let page_begin = align_down(cpu_addr, DEVICE_PAGESIZE as usize);
         let page_end = align_up(cpu_addr + copy_size, DEVICE_PAGESIZE as usize);
@@ -11494,7 +11494,7 @@ impl RasterizerVulkan {
         maxwell3d.dirty.flags.and_not_assign(VERTEX_INPUT_CLEAR_MASK);
 
         // The state these registers built before, recorded by reference instead of built and copied
-        // into the command again (jpkto/Lichii e7581fa9f6).
+        // into the command again (jpkto/the upstream reference e7581fa9f6).
         let regs = &*maxwell3d.regs;
         let key = self.vertex_input_key_of(regs, max_attributes, max_bindings);
         self.input_strides = key.strides;

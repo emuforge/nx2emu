@@ -1,4 +1,4 @@
-//! `video_core/engines/maxwell_dma` (.h, .cpp) of Lichii: the copy class, which moves memory between the two layouts.
+//! `video_core/engines/maxwell_dma` (.h,.cpp) (upstream reference): the copy class, which moves memory between the two layouts.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -558,7 +558,7 @@ impl Context<'_> {
         let regs = *self.channel.engines.maxwell_dma.regs;
         let launch = regs.launch_dma;
         unimplemented_if(launch.interrupt_type() != 0, "a launch asks for an interrupt");
-        // A renderer that is not written after Lichii's gets the whole launch, and what follows is for what it leaves.
+        // A renderer that is not written after the reference gets the whole launch, and what follows is for what it leaves.
         if !self.shared.renderer.is_rasterizer()
             && self.render(Class::Copy, |renderer, state| renderer.copy(state, Copy2d::Copy))
         {
@@ -824,7 +824,7 @@ impl Context<'_> {
         x_elements = x_elements.min(width - x_offset);
         let dst_size = surface_size(&dst_params, bytes_per_pixel, width);
         let Ok(pitch_in) = u32::try_from(regs.pitch_in) else {
-            // Lichii's size of the source wraps with a negative pitch.
+            // The reference size of the source wraps with a negative pitch.
             return log::error(format_args!("a copy from lines with the pitch {}", regs.pitch_in));
         };
         let src_size = pitch_in as usize * regs.line_count as usize;

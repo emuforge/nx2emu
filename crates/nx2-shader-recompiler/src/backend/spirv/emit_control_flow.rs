@@ -1,4 +1,4 @@
-//! SPIR-V control-flow emitters (ported from Lichii `emit_spirv_control_flow.cpp`).
+//! SPIR-V control-flow emitters (ported from upstream `emit_spirv_control_flow.cpp`).
 
 use crate::backend::sirit::spv;
 use crate::backend::spirv::emit_context::EmitContext;

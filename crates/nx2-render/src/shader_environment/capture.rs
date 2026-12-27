@@ -1,4 +1,4 @@
-//! `video_core/native_lowering` (.h and .cpp) of Lichii, delegating Ampere capture,
+//! `video_core/native_lowering` (.h and.cpp) (upstream reference), delegating Ampere capture,
 //! trap-guard verification, address mapping, and Ampere-to-Maxwell lowering 1:1 to
 //! `nx2_shader_recompiler::frontend::ampere`.
 //
@@ -70,7 +70,7 @@ pub fn loads_program_counter(native: &[Instruction], geometry: bool) -> bool {
 }
 
 /// Lowers captured native Ampere instructions to canonical Maxwell instructions via
-/// `nx2_shader_recompiler::frontend::ampere::lower_to_maxwell` (Lichii `LowerNativeProgram`).
+/// `nx2_shader_recompiler::frontend::ampere::lower_to_maxwell` (upstream `LowerNativeProgram`).
 #[must_use]
 pub fn lower_native_program(
     native: &[Instruction],
@@ -94,7 +94,7 @@ pub fn lower_native_program(
     )
 }
 
-/// Packs a lowered native program into Lichii's canonical Maxwell environment code layout
+/// Packs a lowered native program into the reference canonical Maxwell environment code layout
 /// (`MakeLoweredNativeCode`, `native_lowering.cpp:39-64`): 80-byte SPH, 64-bit instructions with
 /// 0u64 Maxwell scheduling words every 32 bytes, trailing 0u64, and the native address map.
 #[must_use]
@@ -108,7 +108,7 @@ pub fn make_lowered_native_code(
     let trap_count = verified_traps.last().map_or(0, |last| *last as usize / INSTRUCTION_SIZE + 1);
     let mut lowered_code =
         Vec::with_capacity(10 + lowered.instructions.len() + lowered.instructions.len() / 3 + 16);
-    // Lichii `Shader::ProgramHeader` is 80 bytes (20 u32 words = 10 u64 words).
+    // The upstream reference `Shader::ProgramHeader` is 80 bytes (20 u32 words = 10 u64 words).
     for pair in sph.raw[..20].chunks_exact(2) {
         lowered_code.push(u64::from(pair[1]) << 32 | u64::from(pair[0]));
     }

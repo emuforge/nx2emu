@@ -1,5 +1,5 @@
 //! The queue between the two halves of the graphics thread (`GpuSplit` in `video_core/gpu_split.h`
-//! and `.cpp` of Lichii): a cache-line isolated lock-free SPSC ring of recycled batches with
+//! and `.cpp` (upstream reference)): a cache-line isolated lock-free SPSC ring of recycled batches with
 //! coalesced 3D state writes (`StateBlock`), constant buffer writes (`CbData`), constant buffer
 //! binds (`CbBind`), and instanced draws (`AddInstances`), zero per-send heap allocations, and
 //! spin-then-park wakeups.
@@ -17,11 +17,11 @@ use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
 /// `PublishEvery`: approximate 8-byte ring words that go over together while the back is busy
-/// (matches Lichii `GpuSplit::PublishEvery = 64` words: ~32 methods, ~64 state writes, or ~128 CB
+/// (matches upstream `GpuSplit::PublishEvery = 64` words: ~32 methods, ~64 state writes, or ~128 CB
 /// words for low compute/list-copy/semaphore latency).
 const PUBLISH_EVERY_WORDS: usize = 64;
 /// `PublishAfterWait`: words published immediately when the back is idle or right after a wait
-/// (matches Lichii `GpuSplit::PublishAfterWait = 8`).
+/// (matches upstream `GpuSplit::PublishAfterWait = 8`).
 const AFTER_WAIT_WORDS: usize = 8;
 /// Initial entry vector capacity per batch.
 const INITIAL_BATCH_ENTRIES: usize = 32;
@@ -31,12 +31,12 @@ const STATE_WRITES_PUBLISH: usize = 128;
 const CB_WORDS_PUBLISH: usize = 128;
 /// Power-of-two number of batch slots in the SPSC ring (2048 slots x 64..256 entries gives
 /// ample burst headroom so `graphics` does not stall in `hand_over` while `draws` catches up,
-/// matching Lichii's 8 MiB ring).
+/// matching upstream 8 MiB ring).
 const RING_SLOTS: usize = 2048;
 const RING_MASK: usize = RING_SLOTS - 1;
 /// Batches preallocated at startup; remaining ring slots allocate lazily on demand.
 const INITIAL_FREE_BATCHES: usize = 64;
-/// Max registers coalesced into one `StateBlock` entry (matches Lichii's 128-reg block).
+/// Max registers coalesced into one `StateBlock` entry (matches upstream 128-reg block).
 const MAX_STATE_BLOCK: u16 = 128;
 /// Max words coalesced into one `CbData` entry (matches `CB_WORDS_PUBLISH` so up to 1 KiB
 /// constant uploads stay in a single `write_bound_constant_buffer` call).
@@ -79,7 +79,7 @@ pub(crate) enum Entry<T> {
     /// Coalesced block of constant buffer data writes (`Kind::CbData`).
     /// Words live in `Batch::cb_words[start..start+count]`; `slot_mask` and `slot_last` record
     /// which `const_buffer.buffer[0..16]` slots were written and the index of the last word for
-    /// each slot (matching Lichii `gpu_split.cpp:2456-2465`).
+    /// each slot (matching upstream `gpu_split.cpp:2456-2465`).
     CbData {
         base_offset: u32,
         start: u32,
@@ -269,7 +269,7 @@ pub(crate) struct Front<T> {
     batch: Batch<T>,
     /// Approximate 8-byte ring words accumulated in `batch` since the last publish.
     batch_words: usize,
-    /// Adaptive publish threshold in ring words (`8 -> 16 -> 32 -> 64`, matching Lichii
+    /// Adaptive publish threshold in ring words (`8 -> 16 -> 32 -> 64`, matching the upstream reference
     /// `GpuSplit::publish_every`).
     publish_every: usize,
     /// Behind the last entry sent, handed over or not.
@@ -721,7 +721,7 @@ impl<T> Front<T> {
         // the instant it finishes `position` instead of waiting for the rest of a batch.
         self.common.target.0.store(position, Ordering::SeqCst);
         self.publish();
-        // Lichii `gpu_split.cpp:640`: ramp publish size back up from `AFTER_WAIT_WORDS` after
+        // The upstream reference `gpu_split.cpp:640`: ramp publish size back up from `AFTER_WAIT_WORDS` after
         // waiting so the back restarts promptly with minimal starving latency.
         self.publish_every = AFTER_WAIT_WORDS;
         let common = &self.common;

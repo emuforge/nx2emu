@@ -1,4 +1,4 @@
-//! INT64 to 2x32-bit integer lowering pass (ported from Lichii `ir_opt/lower_int64_to_int32.cpp`).
+//! INT64 to 2x32-bit integer lowering pass (ported from upstream `ir_opt/lower_int64_to_int32.cpp`).
 
 use crate::exception::throw_not_implemented;
 use crate::frontend::ir::basic_block::IrArena;

@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_update_descriptor` (.h and .cpp) of Lichii, with `descriptor_payload_growth.h` in
+//! `video_core/renderer_vulkan/vk_update_descriptor` (.h and.cpp) (upstream reference), with `descriptor_payload_growth.h` in
 //! [`descriptor_payload_growth`] and `vk_descriptor_buffer` (.h and .cpp) in [`vk_descriptor_buffer`].
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

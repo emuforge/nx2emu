@@ -1,4 +1,4 @@
-//! `common/lru_cache.h` of Lichii.
+//! `common/lru_cache.h` (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

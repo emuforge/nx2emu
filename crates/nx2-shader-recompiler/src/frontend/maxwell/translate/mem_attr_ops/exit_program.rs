@@ -1,6 +1,6 @@
 //! Maxwell program exit translator (`EXIT`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/exit_program.cpp`.
 
 use crate::environment::Environment;

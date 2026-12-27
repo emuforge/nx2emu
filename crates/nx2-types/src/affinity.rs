@@ -1,6 +1,6 @@
 //! L3 cache-domain and physical-core thread pinning for GPU and guest CPU threads.
 //!
-//! Ported from Lichii's `common/core_pinning.cpp` and `common/thread.cpp` (`PlanGpuThreadPinning`
+//! ported from upstream `common/core_pinning.cpp` and `common/thread.cpp` (`PlanGpuThreadPinning`
 //! and `PinCurrentThread`), extended on Linux to read L3 last-level cache domains from sysfs so
 //! multi-CCD CPUs isolate the GPU pipeline and guest cores within a single L3 cache domain.
 
@@ -88,7 +88,7 @@ pub fn parse_cpu_list(list: &str) -> Vec<u32> {
 
 /// Computes the GPU and guest CPU thread pinning plan from discovered host processors.
 ///
-/// Follows Lichii's `PlanGpuThreadPinning`:
+/// follows upstream `PlanGpuThreadPinning`:
 /// - Core 0 of the chosen domain is avoided for dedicated GPU threads because it handles most OS
 ///   interrupts; GPU front, back, and (with 8+ P-cores) render take cores 1, 2, and 3, keeping
 ///   their SMT siblings exclusive so no other emulator thread shares their physical core.
@@ -250,7 +250,7 @@ pub fn pin_vulkan_worker() {
 }
 
 /// Pins a guest CPU core thread off the dedicated GPU physical cores and their SMT siblings,
-/// staying inside the primary L3 cache domain on 8+ core CCDs (matching Lichii's `cpu_manager.cpp`).
+/// staying inside the primary L3 cache domain on 8+ core CCDs (matching upstream `cpu_manager.cpp`).
 pub fn pin_cpu_core(core_index: usize) {
     let _ = core_index;
     #[cfg(target_os = "linux")]

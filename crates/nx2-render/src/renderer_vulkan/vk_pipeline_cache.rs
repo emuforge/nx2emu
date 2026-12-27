@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_pipeline_cache` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_pipeline_cache` (.h and.cpp) (upstream reference).
 //!
 //! The C++ class derives from `VideoCommon::ShaderCache`; here it holds one and derefs to it. What the jobs of the workers
 //! read of the class lies in [`Shared`], as Rust gives a job no reference to the cache. The caches that C++ keeps references
@@ -174,7 +174,7 @@ use crate::vulkan_common::vulkan_device::{
 };
 use crate::vulkan_common::vulkan_wrapper::{self as vkw, VkResult};
 
-/// `Settings::values`, as Lichii has them by default. Those that a player can change are in `common::settings`.
+/// `Settings::values`, as the upstream reference has them by default. Those that a player can change are in `common::settings`.
 mod settings {
     pub const USE_VULKAN_DRIVER_PIPELINE_CACHE: bool = true;
     pub const BUILD_ALL_CACHED_SHADERS: bool = false;
@@ -712,7 +712,7 @@ fn emit_pipeline_shader(
     emit_spirv_mut(profile, runtime_info, program, binding)
 }
 
-/// `EmitComputeShader`. Updates `program.info.uses_cooperative_matrix` 1:1 with Lichii.
+/// `EmitComputeShader`. Updates `program.info.uses_cooperative_matrix` 1:1 with the upstream reference.
 fn emit_compute_shader(profile: &Profile, program: &mut Program) -> ShaderResult<Vec<u32>> {
     let mut binding = Bindings::default();
     if profile.select_global_memory_buffer && program.stage == Stage::Compute {

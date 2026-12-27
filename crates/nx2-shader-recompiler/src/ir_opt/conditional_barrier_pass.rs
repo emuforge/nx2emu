@@ -1,5 +1,5 @@
 //! Divergent control-flow barrier handling pass
-//! (ported from Lichii `ir_opt/conditional_barrier_pass.cpp`).
+//! (ported from upstream `ir_opt/conditional_barrier_pass.cpp`).
 
 use std::collections::HashSet;
 

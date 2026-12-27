@@ -1,4 +1,4 @@
-//! SPIR-V type conversion emitters (ported from Lichii `emit_spirv_convert.cpp`).
+//! SPIR-V type conversion emitters (ported from upstream `emit_spirv_convert.cpp`).
 
 use crate::backend::sirit::{Id, spv};
 use crate::backend::spirv::emit_context::EmitContext;

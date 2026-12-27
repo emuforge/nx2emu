@@ -1,5 +1,5 @@
 //! IR values, arena references, and microinstructions
-//! (ported from Lichii `frontend/ir/value.{h,cpp}` and `microinstruction.cpp`).
+//! (ported from upstream `frontend/ir/value.{h,cpp}` and `microinstruction.cpp`).
 
 use crate::exception::{throw_invalid_argument, throw_logic_error};
 use crate::frontend::ir::attribute::Attribute;
@@ -19,7 +19,7 @@ pub struct InstRef(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockRef(pub u32);
 
-/// Typed value aliases matching Lichii's `TypedValue<T>` naming for 1:1 readability.
+/// Typed value aliases matching upstream `TypedValue<T>` naming for 1:1 readability.
 pub type U1 = Value;
 pub type U8 = Value;
 pub type U16 = Value;

@@ -1,6 +1,6 @@
 //! Maxwell texture and surface instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/`:
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/`:
 //! - `surface_atomic_operations.cpp`
 //! - `surface_load_store.cpp`
 //! - `texture_fetch.cpp`
@@ -29,7 +29,7 @@ use crate::frontend::ir::Reg;
 
 /// Post-increments an IR register, returning its previous value.
 ///
-/// Mirrors Lichii's `IR::Reg::operator++(int)`: `RZ` stays `RZ`, and overflowing
+/// Mirrors the reference `IR::Reg::operator++(int)`: `RZ` stays `RZ`, and overflowing
 /// past `R254` triggers a logic error via [`Reg::offset`].
 #[inline]
 pub(super) fn post_inc_reg(reg: &mut Reg) -> Reg {

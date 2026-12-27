@@ -1,4 +1,4 @@
-//! FP64 to FP32 lowering pass (ported from Lichii `ir_opt/lower_fp64_to_fp32.cpp`).
+//! FP64 to FP32 lowering pass (ported from upstream `ir_opt/lower_fp64_to_fp32.cpp`).
 
 use crate::frontend::ir::basic_block::IrArena;
 use crate::frontend::ir::ir_emitter::IREmitter;

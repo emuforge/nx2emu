@@ -2,7 +2,7 @@
 //!
 //! With bit 0 of `SET_MESH_CONTROL`, the slots of the programs mean something else: slot 1 is a task program and slot 3 its
 //! mesh program, or slot 1 is a mesh program when slot 3 is off. Slot 4 has no program then, but a header for what a mesh
-//! program writes for whole primitives. This is from Lichii (`vk_pipeline_cache.cpp`).
+//! program writes for whole primitives. This is from the upstream reference (`vk_pipeline_cache.cpp`).
 //!
 //! `docs/hw/shaders.md` has what these programs read and write, and how one gets its buffers by address.
 

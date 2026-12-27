@@ -1,4 +1,4 @@
-//! Lichii: `video_core/vulkan_common/vulkan_device.h`, `vulkan_device.cpp`, and in modules of their own `descriptor_limits.h`,
+//! The upstream reference: `video_core/vulkan_common/vulkan_device.h`, `vulkan_device.cpp`, and in modules of their own `descriptor_limits.h`,
 //! `device_buffer_pool.h`, `graphics_pipeline_library_policy.h`, `push_descriptor_policy.h` and `integrated_vram_cap.h`.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -44,7 +44,7 @@ use crate::common::settings::{self as common_settings, VramUsageMode};
 
 const GIB: u64 = 1 << 30;
 
-/// The settings that only Lichii's device reads, with their defaults on the desktop (`common/settings.h`).
+/// The settings that only the reference device reads, with their defaults on the desktop (`common/settings.h`).
 pub mod settings {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ExtendedDynamicState {
@@ -379,7 +379,7 @@ vk_lists! {
         vk::KHR_DEPTH_STENCIL_RESOLVE_NAME, depth_stencil_resolve;
         vk::KHR_DRAW_INDIRECT_COUNT_NAME, draw_indirect_count;
         vk::KHR_DRIVER_PROPERTIES_NAME, driver_properties;
-        // Not in Lichii: share.rs hands pictures to other programs with these.
+        // Not in the upstream reference: share.rs hands pictures to other programs with these.
         vk::KHR_EXTERNAL_MEMORY_FD_NAME, external_memory_fd;
         vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME, external_semaphore_fd;
         vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME, external_memory_dma_buf;
@@ -451,7 +451,7 @@ pub enum FormatType {
 /// Subgroup size of the guest emulated hardware (Nvidia has 32 threads per subgroup).
 pub const GUEST_WARP_SIZE: u32 = 32;
 
-/// The most push descriptors Lichii puts in one set on MoltenVK.
+/// The most push descriptors the upstream reference puts in one set on MoltenVK.
 ///
 /// MoltenVK reports maxPushDescriptors as maxPerStageResources (287 on Apple GPUs: 31 buffers and 256 textures), but it binds a
 /// push descriptor set one Metal slot per descriptor, and a stage has 31 buffer slots. MoltenVK takes slot 0 for push constants,
@@ -462,10 +462,10 @@ pub const GUEST_WARP_SIZE: u32 = 32;
 /// The limit counts every descriptor and only buffers take buffer slots, so 16 holds a push set to 16 buffer slots: a compute
 /// stage keeps 10 slots spare, and a graphics stage fits 6 vertex buffers with all 8 implicit buffers in use (1 + 16 + 6 + 8 =
 /// 31). One limit covers both kinds of pipeline, and a larger one would fit compute but take the slots graphics needs for vertex
-/// buffers. Ryujinx's MoltenVK fork reported the same 16 (a MoltenVK patch, lost in later versions).
+/// buffers. Older patched MoltenVK builds reported the same 16 (a MoltenVK patch, lost in later versions).
 pub const MOLTEN_VK_MAX_PUSH_DESCRIPTORS: u32 = 16;
 
-/// The maxPushDescriptors Lichii uses for a driver that reports `reported`.
+/// The maxPushDescriptors the upstream reference uses for a driver that reports `reported`.
 pub fn usable_max_push_descriptors(driver_id: vk::DriverId, reported: u32) -> u32 {
     if driver_id == vk::DriverId::MOLTENVK && reported > MOLTEN_VK_MAX_PUSH_DESCRIPTORS {
         return MOLTEN_VK_MAX_PUSH_DESCRIPTORS;
@@ -2193,7 +2193,7 @@ impl DeviceInfo {
         );
 
         // VK_EXT_image_compression_control: only to create colour images without DCC on RADV before GFX10 (wave64 only). There DCC
-        // is never compressed in the GENERAL layout Lichii keeps its images in, and each copy's TRANSFER_SRC/DST -> GENERAL
+        // is never compressed in the GENERAL layout the upstream reference keeps its images in, and each copy's TRANSFER_SRC/DST -> GENERAL
         // transition decompresses the whole image. RADV_DEBUG=nodcc: 9.5 -> 21 fps in Ocarina of Time's Kokiri Forest on an RX
         // 580.
         extensions.image_compression_control =
@@ -3240,7 +3240,7 @@ impl DeviceInfo {
         &self.properties.descriptor_indexing
     }
 
-    /// Lichii runs its native `VK_EXT_descriptor_buffer` + Set 1 separate arrays + `Bindings`
+    /// The upstream reference runs its native `VK_EXT_descriptor_buffer` + Set 1 separate arrays + `Bindings`
     /// Vulkan binding ABI rather than the custom `NX2_BINDLESS_BDA` detour.
     #[must_use]
     pub const fn is_bindless_bda_supported(&self) -> bool {
@@ -3867,7 +3867,7 @@ dynamic_state3_accessors! {
     supports_dynamic_state3_alpha_to_one_enable => dynamic_state3_alpha_to_one;
 }
 
-/// Lichii: `video_core/vulkan_common/descriptor_limits.h`
+/// The upstream reference: `video_core/vulkan_common/descriptor_limits.h`
 pub mod descriptor_limits {
     use ash::vk;
 
@@ -4005,7 +4005,7 @@ pub mod descriptor_limits {
     }
 }
 
-/// Lichii: `video_core/vulkan_common/device_buffer_pool.h`
+/// The upstream reference: `video_core/vulkan_common/device_buffer_pool.h`
 pub mod device_buffer_pool {
     pub const DEFAULT_SEPARATE_POOL_BLOCK_SIZE: u64 = 16 << 20;
     pub const SMALL_DEVICE_BUFFER_POOL_BLOCK_SIZE: u64 = 4 << 20;
@@ -4032,7 +4032,7 @@ pub mod device_buffer_pool {
     }
 }
 
-/// Lichii: `video_core/vulkan_common/graphics_pipeline_library_policy.h`
+/// The upstream reference: `video_core/vulkan_common/graphics_pipeline_library_policy.h`
 pub mod graphics_pipeline_library_policy {
     use ash::vk;
 
@@ -4056,7 +4056,7 @@ pub mod graphics_pipeline_library_policy {
     }
 }
 
-/// Lichii: `video_core/vulkan_common/push_descriptor_policy.h`
+/// The upstream reference: `video_core/vulkan_common/push_descriptor_policy.h`
 pub mod push_descriptor_policy {
     use ash::vk;
 
@@ -4109,7 +4109,7 @@ pub mod push_descriptor_policy {
     }
 }
 
-/// Lichii: `video_core/vulkan_common/integrated_vram_cap.h`
+/// The upstream reference: `video_core/vulkan_common/integrated_vram_cap.h`
 pub mod integrated_vram_cap {
     /// Integrated GPUs share system RAM. Switch 2 titles (12 GiB guest layout) regularly exceed 3.2 GiB of texture + buffer usage
     /// even at 1080p, which keeps the texture cache past expected_memory under the 4 GiB Switch 1 cap and triggers synchronous GC

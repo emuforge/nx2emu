@@ -1,6 +1,6 @@
 //! The picture for a window that draws with OpenGL, without a copy through the processor's memory: it goes to buffers
 //! of the card that the window imports once. Ported from nx2-vk's `share.rs`, which is from xbemu's `xb-gpu`, whose protocol
-//! this is. It takes the place of the swapchain that Lichii's present manager copies a frame to.
+//! this is. It takes the place of the swapchain that the reference present manager copies a frame to.
 //!
 //! What the window does with a picture in buffer B: it waits on `ready(B)` once before it first reads it. When it shows
 //! something else after it, it signals `released(B)` once. When it gets new buffers, it drops all it had and signals nothing.
@@ -834,7 +834,7 @@ impl Pictures {
         Ok(DmabufResult { frame: Some(ready.frame), pixels: read_pixels })
     }
 
-    /// How many programs were made for the card, and for how long the one that is made now is in work. Lichii's pipeline cache
+    /// How many programs were made for the card, and for how long the one that is made now is in work. the reference pipeline cache
     /// does not say, so this is nothing.
     #[must_use]
     pub fn making(&self) -> (u64, Option<Duration>) {

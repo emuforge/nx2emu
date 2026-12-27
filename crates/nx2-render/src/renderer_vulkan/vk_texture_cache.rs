@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `video_core/renderer_vulkan/vk_texture_cache` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_texture_cache` (.h and.cpp) (upstream reference).
 //!
 //! What C++ reaches through references that `TextureCacheRuntime` stores is an argument here, in the order of its
 //! constructor: scheduler, (the blit helper's) state tracker, memory allocator, staging buffer pool, blit helper,
@@ -4135,7 +4135,7 @@ impl TextureCacheRuntime {
         }
     }
 
-    /// Game-agnostic counterpart of Lichii's `AllowDepthImageReuse` (`depth_image_reuse.h:14`).
+    /// Game-agnostic counterpart (upstream reference)'s `AllowDepthImageReuse` (`depth_image_reuse.h:14`).
     #[must_use]
     pub fn depth_image_reuse_enabled(&self) -> bool {
         crate::texture_cache::depth_image_reuse::allow_depth_image_reuse(
@@ -8627,7 +8627,6 @@ impl ImageView {
                 view.allow(TextureType::ColorArray2D);
                 view.rt_texture_type = TextureType::ColorArray2D as u8;
                 // Native shaders can sample six layers of a 2D array as a cube (point-light shadows).
-                // Adapted from Duck912/eden-fefw a1b23ac3.
                 if info.r#type == ImageViewType::E2DArray
                     && info.range.extent.layers >= 6
                     && image.info.num_samples == 1

@@ -1,4 +1,4 @@
-//! Reusable object pool container (ported from Lichii `object_pool.h`).
+//! Reusable object pool container (ported from upstream `object_pool.h`).
 
 /// Arena-backed pool for reusing allocations across shader compilations.
 #[derive(Debug, Clone)]

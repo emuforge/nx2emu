@@ -35,7 +35,7 @@ pub(crate) type RootTables = [[u32; 64]; 8];
 pub(crate) enum Source<'a> {
     /// A class of a channel.
     Engines(&'a mut Engines, Class),
-    /// A copy on the renderer's side, for a renderer that is not written after Lichii's.
+    /// A copy on the renderer's side, for a renderer that is not written after the reference's.
     Mirror {
         registers: &'a [u32],
         dirty: &'a mut Dirty,
@@ -88,7 +88,7 @@ impl<'a> State<'a> {
     }
 }
 
-/// The pipeline slot whose registers have a stage's program. Task and mesh programs lie in others' slots, as Lichii
+/// The pipeline slot whose registers have a stage's program. Task and mesh programs lie in others' slots, as the upstream reference
 /// has it: the task program in the vertex slot, and the mesh program in the tessellation slot, or in the vertex slot
 /// when there is no task program.
 fn pipeline(registers: &[u32], stage: ShaderStage) -> usize {

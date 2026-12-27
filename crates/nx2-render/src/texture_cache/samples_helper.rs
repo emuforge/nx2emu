@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/samples_helper.h` of Lichii.
+//! `video_core/texture_cache/samples_helper.h` (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-2.0-or-later
 //!

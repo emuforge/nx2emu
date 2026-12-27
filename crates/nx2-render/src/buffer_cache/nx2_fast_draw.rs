@@ -1,4 +1,4 @@
-//! `video_core/nx2_fast_draw` (.h, .cpp) of Lichii, which is in nx2-gpu, as the engines end the reuse of draws.
+//! `video_core/nx2_fast_draw` (.h,.cpp) (upstream reference), which is in nx2-gpu, as the engines end the reuse of draws.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

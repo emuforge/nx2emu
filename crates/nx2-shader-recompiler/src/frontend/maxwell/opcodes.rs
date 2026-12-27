@@ -1,6 +1,6 @@
 //! Maxwell SASS opcodes and display names.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/opcodes.{h,cpp}` and `maxwell.inc`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/opcodes.{h,cpp}` and `maxwell.inc`.
 
 use std::fmt;
 

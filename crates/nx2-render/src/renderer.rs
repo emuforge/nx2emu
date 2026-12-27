@@ -1,6 +1,6 @@
 //! What nx2emu's front end and apps use of this crate: [`VulkanRenderer`] is an [`nx2_gpu::Renderer`] whose functions call
 //! [`RasterizerVulkan`](crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan) and [`RendererVulkan`]. This file is not from
-//! Lichii, but for [`Reader`], which is `GPU::OnCPURead` (gpu.cpp:457-507).
+//! The upstream reference, but for [`Reader`], which is `GPU::OnCPURead` (gpu.cpp:457-507).
 //!
 //! All of the renderer is behind one lock, as the guest's threads come in too: when one touches memory that only the card has,
 //! [`ReadBack`] brings it back on that thread.
@@ -297,7 +297,7 @@ pub struct Step {
 }
 
 /// Gets a line for each thing that is not supported or went wrong, once for each. It is called with the renderer's lock
-/// held, so it must not use the renderer. What the translated files log goes to the error output, as in Lichii.
+/// held, so it must not use the renderer. What the translated files log goes to the error output, as in the upstream reference.
 pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
 struct Telling {
@@ -387,7 +387,7 @@ impl Inner {
 struct Reader(Weak<Mutex<Inner>>);
 
 impl ReadBack for Reader {
-    /// `Memory::Impl::DownloadFromRasterizer`: `GPU::OnCPURead` for each device address of the page. In Lichii the GPU thread
+    /// `Memory::Impl::DownloadFromRasterizer`: `GPU::OnCPURead` for each device address of the page. In the upstream reference the GPU thread
     /// submits the downloads and goes on, and the reading thread waits for them. Here the reading thread does both, and has
     /// the renderer's lock for the first only.
     fn read_back(&self, page: PAddr) {
@@ -433,7 +433,7 @@ impl ReadBack for Reader {
 /// The number that the folder of [`Options::cache`] stands for: that is a title's own already, and 0 loads nothing.
 const TITLE_OF_CACHE: u64 = 1;
 
-/// Draws with Vulkan, as Lichii's rasterizer does.
+/// Draws with Vulkan, as the reference rasterizer does.
 ///
 /// The functions that [`Renderer::signal_fence`] and its like get are called in [`Renderer::release_fences`], and with the
 /// other calls that release fences.
@@ -632,7 +632,7 @@ impl VulkanRenderer {
         out
     }
 
-    /// Why nothing is drawn any more. Never, as in Lichii: the program ends with a report when the card is lost.
+    /// Why nothing is drawn any more. Never, as in the upstream reference: the program ends with a report when the card is lost.
     #[must_use]
     pub fn failure(&self) -> Option<Error> {
         None
@@ -1241,7 +1241,7 @@ impl Renderer for VulkanRenderer {
             if self.pending_buffer_flushes.load(Ordering::Acquire) == 0
                 && self.render_flush_active.load(Ordering::Acquire)
             {
-                // SoftReleasesOnBack (Lichii `vk_rasterizer.cpp:5676`): GPUFencingThread posts
+                // SoftReleasesOnBack (upstream `vk_rasterizer.cpp:5676`): GPUFencingThread posts
                 // ReleaseSignaledFences onto GPURender asynchronously, so GPUBack need not drain.
                 return;
             }

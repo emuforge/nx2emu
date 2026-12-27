@@ -1,6 +1,6 @@
 //! Maxwell surface atomic operation translators (`SUATOM`, `SURED`).
 //!
-//! Ported 1:1 from Lichii `frontend/maxwell/translate/impl/surface_atomic_operations.cpp`.
+//! Ported 1:1 from the upstream reference `frontend/maxwell/translate/impl/surface_atomic_operations.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;
@@ -15,8 +15,8 @@ const TYPE_2D: u64 = 3;
 const TYPE_2D_ARRAY: u64 = 4;
 const TYPE_3D: u64 = 5;
 
-// Note: GPU disassembly orders S64 after F16x2FTZRN, but Lichii keeps this exact
-// encoding order for compatibility. Keep 1:1 with Lichii.
+// Note: GPU disassembly orders S64 after F16x2FTZRN, but the upstream reference keeps this exact
+// encoding order for compatibility. Keep 1:1 with the upstream reference.
 const SIZE_U32: u64 = 0;
 const SIZE_S32: u64 = 1;
 const SIZE_SD32: u64 = 6;

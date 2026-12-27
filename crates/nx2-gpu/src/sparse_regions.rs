@@ -1,4 +1,4 @@
-//! `video_core/nx2.h` of Lichii, the sparse regions (nx2.h:300-503): which of their blocks have been written, and which tiles
+//! `video_core/nx2.h` (upstream reference), the sparse regions (nx2.h:300-503): which of their blocks have been written, and which tiles
 //! the game maps there.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

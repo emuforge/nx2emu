@@ -1,4 +1,4 @@
-//! The formats that registers name, from `video_core/gpu.h` and `video_core/textures/texture.h` of Lichii.
+//! The formats that registers name, from `video_core/gpu.h` and `video_core/textures/texture.h` (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

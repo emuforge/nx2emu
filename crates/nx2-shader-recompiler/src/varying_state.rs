@@ -1,4 +1,4 @@
-//! Per-stage varying attribute bitmask (ported from Lichii `varying_state.h`).
+//! Per-stage varying attribute bitmask (ported from upstream `varying_state.h`).
 
 use crate::frontend::ir::attribute::{Attribute, NUM_FIXED_FNC_TEXTURE};
 

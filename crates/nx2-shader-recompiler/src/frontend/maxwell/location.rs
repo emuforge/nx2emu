@@ -1,6 +1,6 @@
 //! Maxwell program counter location type.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/location.h`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/location.h`.
 
 use std::fmt;
 use std::ops::{Add, Sub};

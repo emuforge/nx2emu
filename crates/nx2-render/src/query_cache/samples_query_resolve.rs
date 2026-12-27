@@ -1,4 +1,4 @@
-//! `video_core/query_cache/samples_query_resolve` (.h) of Lichii.
+//! `video_core/query_cache/samples_query_resolve` (.h) (upstream reference).
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 

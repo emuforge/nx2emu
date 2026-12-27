@@ -1,4 +1,4 @@
-//! SPIR-V integer arithmetic, bitfield, and comparison emitters (ported from Lichii `emit_spirv_integer.cpp`).
+//! SPIR-V integer arithmetic, bitfield, and comparison emitters (ported from upstream `emit_spirv_integer.cpp`).
 
 use crate::backend::sirit::Id;
 use crate::backend::spirv::emit_context::EmitContext;

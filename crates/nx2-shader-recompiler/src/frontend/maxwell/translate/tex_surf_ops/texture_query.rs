@@ -1,6 +1,6 @@
 //! Maxwell texture query translators (`TXQ`, `TXQ_b`).
 //!
-//! Ported 1:1 from Lichii `frontend/maxwell/translate/impl/texture_query.cpp`.
+//! Ported 1:1 from the upstream reference `frontend/maxwell/translate/impl/texture_query.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

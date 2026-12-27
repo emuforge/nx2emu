@@ -1,6 +1,6 @@
 //! `hid`: controllers. A game reads their state in memory that it shares with the console.
 //!
-//! The layout of that memory is Lichii's, which has it from the first Switch.
+//! The layout of that memory is the reference, which has it from the first Switch.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -18,7 +18,7 @@ use crate::saves::lock;
 const SIZE: u64 = 0x4_0000;
 /// States that a list keeps.
 const ENTRIES: u64 = 17;
-/// How often there is a new state of buttons and touches, and one of motion, in ticks: 4 and 5 ms. Lichii has them from the
+/// How often there is a new state of buttons and touches, and one of motion, in ticks: 4 and 5 ms. the upstream reference has them from the
 /// number of states in a second on a console.
 const EACH: [u64; 2] = [COUNTER_HZ / 250, COUNTER_HZ / 200];
 /// Players with a controller that is not a part of the console.
@@ -268,7 +268,7 @@ impl View {
         let mut state = [0; 2 + FINGERS * 5];
         (state[0], state[1]) = (number, fingers.len() as u64);
         for ((touch, news), words) in fingers.iter().zip(state[2..].as_chunks_mut::<5>().0) {
-            // The first is a time, which Lichii leaves at zero, and the last an angle.
+            // The first is a time, which the upstream reference leaves at zero, and the last an angle.
             words[1] = u64::from(*news) | u64::from(touch.finger) << 32;
             words[2] = u64::from(touch.at[0]) | u64::from(touch.at[1]) << 32;
             words[3] = WIDE | WIDE << 32;
@@ -302,7 +302,7 @@ struct Sensor {
 }
 
 impl Sensor {
-    /// From a console, by Lichii.
+    /// From a console, by the upstream reference.
     const FUSION: [f32; 2] = [0.03, 0.4];
     const STANDARD_DRIFT: u32 = 1;
     const NEW: Self =
@@ -913,7 +913,7 @@ impl Controllers {
         }
         done()
     }
-    /// The same with a mode, which nothing uses. As in Lichii, a handle that is not known is no error.
+    /// The same with a mode, which nothing uses. As in the upstream reference, a handle that is not known is no error.
     fn shake_all_in_mode(&mut self, call: &mut Call<'_>) -> Answer {
         let (Ok(handles), Ok(how)) = (call.read(0), call.read(1)) else { return done() };
         for (handle, how) in handles.as_chunks::<4>().0.iter().zip(how.as_chunks::<16>().0) {
@@ -950,7 +950,7 @@ impl Controllers {
         Out::new().bool(self.0.state().has(motor)).reply()
     }
     /// Switch 2 `SendVibrationValueInMode` (213): accepts either `[mode, handle, value]` or
-    /// `[handle, mode, value]` and silently drops unrecognized handles (Lichii `hid_server.cpp`).
+    /// `[handle, mode, value]` and silently drops unrecognized handles (upstream `hid_server.cpp`).
     fn shake_in_mode(&mut self, call: &mut Call<'_>) -> Answer {
         let raw = call.params().bytes::<24>(4)?;
         let value: Shaking = raw[8..24].try_into().expect("16 bytes");
@@ -968,7 +968,7 @@ impl Controllers {
         done()
     }
     /// Switch 2 `IsOunceVibrationDeviceMounted` (220): unrecognized handles report `false` instead
-    /// of returning an error (Lichii `hid_server.cpp`).
+    /// of returning an error (upstream `hid_server.cpp`).
     fn is_ounce_mounted(&mut self, call: &mut Call<'_>) -> Answer {
         let handle = call.params().bytes::<4>(4)?;
         let mounted = motor(handle).is_ok_and(|motor| self.0.state().has(motor));

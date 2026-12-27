@@ -1,4 +1,4 @@
-//! `common/range_sets` (.h, .inc) of Lichii: `RangeSet`.
+//! `common/range_sets` (.h,.inc) (upstream reference): `RangeSet`.
 //!
 //! SPDX-License-Identifier: GPL-2.0-or-later
 

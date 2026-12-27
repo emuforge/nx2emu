@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_query_cache` (.h and .cpp) and `vk_query_copy.h` of Lichii.
+//! `video_core/renderer_vulkan/vk_query_cache` (.h and.cpp) and `vk_query_copy.h` (upstream reference).
 //!
 //! The scheduler ends counters and conditional rendering when a render pass ends, in C++ through a pointer to the query
 //! cache that is often busy with the scheduler at that moment. What that takes is in [`QuerySegments`], which both have.

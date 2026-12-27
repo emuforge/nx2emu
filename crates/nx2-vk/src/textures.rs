@@ -1,6 +1,6 @@
 //! Textures and samplers, as the entries of the console's two tables describe them.
 //!
-//! The base is Lichii's `video_core/textures/texture.h` with its table of formats.
+//! The base is the reference `video_core/textures/texture.h` with its table of formats.
 
 use std::sync::Arc;
 
@@ -307,7 +307,7 @@ impl Texture {
         });
         let volume = kind == TextureKind::D3;
         let deep = bits(5, 16, 14) + 1;
-        // The fields for the first layer are not zero here, but the address already is the view's own. After Lichii.
+        // The fields for the first layer are not zero here, but the address already is the view's own. after the reference.
         let layers = match kind {
             TextureKind::Cube | TextureKind::CubeArray => deep * 6,
             _ => deep,
@@ -322,7 +322,7 @@ impl Texture {
                 height: bits(3, 3, 3),
                 depth: bits(3, 6, 3),
                 wide: bits(3, 10, 3),
-                // That these have the first Switch's order is what Lichii found.
+                // That these have the first Switch's order is what the upstream reference found.
                 old: hint && (kind == TextureKind::CubeArray || !volume && is_bc7),
                 ..Tiles::default()
             }
@@ -345,7 +345,7 @@ impl Texture {
 }
 
 impl Texture {
-    /// Whether a program can see it as `kind`. After Lichii.
+    /// Whether a program can see it as `kind`. after the reference.
     pub fn can_be(&self, kind: TextureKind) -> bool {
         use TextureKind as K;
         match (self.kind, kind) {
@@ -392,7 +392,7 @@ fn wraps(words: &Entry) -> [u32; 3] {
     [0, 3, 6].map(|from| bits(words, 0, from, 3))
 }
 
-/// Lichii's reading: the fourth way has a part of the border in it only with a filter.
+/// The reference reading: the fourth way has a part of the border in it only with a filter.
 fn has_border(words: &Entry) -> bool {
     wraps(words).iter().any(|&wrap| wrap == 3 || wrap == 4 && bits(words, 1, 0, 2) == 2)
 }

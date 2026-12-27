@@ -207,7 +207,7 @@ fn table(
     Some(found)
 }
 
-/// Symbolically verifies a bounded uniform prologue before a `BPT` trap (port of Lichii
+/// Symbolically verifies a bounded uniform prologue before a `BPT` trap (port (upstream reference)
 /// `frontend/ampere/trap_guards.h::VerifyTrapGuards`). Returns `true` only if the trap at
 /// `trap_offset` is proven unreachable for the current constant buffer values.
 fn verify_trap_guards(environment: &mut dyn Environment, trap_offset: u32) -> bool {
@@ -1343,7 +1343,7 @@ impl Lift {
                         Some("M8") => 8.0,
                         _ => return Err(unsupported()),
                     };
-                    // As in Lichii. Only a first factor at the end of what a float can hold tells it from scaling last.
+                    // As in the upstream reference. Only a first factor at the end of what a float can hold tells it from scaling last.
                     a = self.with(Op::FloatMul { flush }, a, scale.to_bits());
                 }
                 let zero = self.number(0);
@@ -1447,7 +1447,7 @@ impl Lift {
                     Some("FROM_8") => 8,
                     _ => return Err(unsupported()),
                 };
-                // The part is the number of the byte or the half. After Lichii.
+                // The part is the number of the byte or the half. after the reference.
                 let part = instruction.source(Field::B).map_or(0, |source| u32::from(source.part));
                 refuse(part >= 32 / bits)?;
                 if bits < 32 {
@@ -1855,7 +1855,7 @@ impl Lift {
                 let yes = self.truth(true);
                 let zero = self.number(0);
                 // Broadcast Ra from the lowest active lane satisfying the execution guard into
-                // every lane's uniform register (matching hardware and Lichii lower_to_maxwell).
+                // every lane's uniform register (matching hardware and the upstream reference lower_to_maxwell).
                 let ballot = self.emit(Op::Ballot, &[self.guard, yes]);
                 let neg = self.emit(Op::Sub, &[zero, ballot]);
                 let isolated = self.emit(Op::And, &[ballot, neg]);

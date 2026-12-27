@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/util` (.h and .cpp) of Lichii.
+//! `video_core/texture_cache/util` (.h and.cpp) (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
 //! SPDX-FileCopyrightText: Ryujinx Team and Contributors

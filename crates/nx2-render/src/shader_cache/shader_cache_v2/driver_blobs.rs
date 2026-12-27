@@ -1,4 +1,4 @@
-//! `video_core/shader_cache_v2/driver_blobs` (.h and .cpp) of Lichii: what the driver compiled, per pipeline, in a log of
+//! `video_core/shader_cache_v2/driver_blobs` (.h and.cpp) (upstream reference): what the driver compiled, per pipeline, in a log of
 //! its own beside the title's v2 log (DRIVER_FILE_NAME), framed and written the same way (cache_format). The file holds the
 //! blobs of one device and driver, named by its DeviceIdentity record (key 0); a file of another identity is discarded
 //! whole when it is opened. The v2 log is never touched.

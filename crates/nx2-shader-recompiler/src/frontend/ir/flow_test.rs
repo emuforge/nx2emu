@@ -1,4 +1,4 @@
-//! Condition-code flow test enum (ported from Lichii `frontend/ir/flow_test.h`).
+//! Condition-code flow test enum (ported from upstream `frontend/ir/flow_test.h`).
 
 use std::fmt;
 

@@ -1,5 +1,5 @@
 //! Shader metadata and resource collection pass
-//! (ported 1:1 from Lichii `ir_opt/collect_shader_info_pass.cpp`).
+//! (ported 1:1 from the upstream reference `ir_opt/collect_shader_info_pass.cpp`).
 
 use crate::environment::Environment;
 use crate::exception::{throw_invalid_argument, throw_not_implemented};

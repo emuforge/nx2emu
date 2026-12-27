@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/present/filters` (.h, .cpp) of Lichii.
+//! `video_core/renderer_vulkan/present/filters` (.h,.cpp) (upstream reference).
 //!
 //! Left out: every scaling filter but the default one (filters.cpp:31-98).
 //

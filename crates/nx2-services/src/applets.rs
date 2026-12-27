@@ -21,10 +21,10 @@ const BAD_OFFSET: ResultCode = ResultCode::new(128, 503);
 /// `nn::account`: the player chose nobody.
 const NOBODY: ResultCode = ResultCode::new(124, 1);
 
-/// Swkbd output buffer size (Lichii `STRING_BUFFER_SIZE = 0x7D4`, plus 4-byte `SwkbdResult`).
+/// Swkbd output buffer size (upstream `STRING_BUFFER_SIZE = 0x7D4`, plus 4-byte `SwkbdResult`).
 const SWKBD_STRING_BYTES: usize = 0x7D4;
 const SWKBD_OUTPUT_SIZE: usize = 4 + SWKBD_STRING_BYTES;
-/// Switch 2 Swkbd applet revisions (Lichii `applet_software_keyboard_types.h`).
+/// Switch 2 Swkbd applet revisions (upstream `applet_software_keyboard_types.h`).
 const SWKBD_REV_140010: u32 = 0x140010;
 const SWKBD_REV_160012: u32 = 0x160012;
 const SWKBD_NATIVE_CONFIG_SIZE: usize = 0x530;
@@ -83,7 +83,7 @@ enum Kind {
 }
 
 impl Kind {
-    /// The bits above the first byte are not known, and Lichii leaves them out too.
+    /// The bits above the first byte are not known, and the upstream reference leaves them out too.
     fn of(number: u32) -> Option<Self> {
         match number & 0xff {
             0x0a => Some(Self::Auth),
@@ -298,7 +298,7 @@ fn error(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
     Some(vec![0; 0x1000])
 }
 
-/// Switch 1 and Switch 2 Software Keyboard applet (`0x11`, Lichii `applet_software_keyboard_types.h`).
+/// Switch 1 and Switch 2 Software Keyboard applet (`0x11`, the upstream reference `applet_software_keyboard_types.h`).
 /// Supports Switch 1 configs (`0x3e0`/`0x400`/`0x4c8`) as well as Switch 2 `0x140010` (`0x4c8` or `0x530`
 /// UTF-8) and `0x160012` (`0x530` `SwkbdConfigNative`).
 fn software_keyboard(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
@@ -392,7 +392,7 @@ fn software_keyboard(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Switch 1 and Switch 2 MiiEdit applet (`0x0f`, Lichii `applet_mii_edit.cpp`).
+/// Switch 1 and Switch 2 MiiEdit applet (`0x0f`, the upstream reference `applet_mii_edit.cpp`).
 /// Handles both Switch 1 (no `CommonArguments` storage) and Switch 2 (0x20-byte `CommonArguments` prefix).
 fn mii_edit(given: &[Vec<u8>], journal: &Journal) -> Option<Vec<u8>> {
     let first = given.first()?;

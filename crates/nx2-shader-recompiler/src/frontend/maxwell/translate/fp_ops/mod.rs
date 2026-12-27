@@ -1,6 +1,6 @@
 //! Maxwell floating-point, double-precision, half-precision, and conversion instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/`:
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/`:
 //! - `double_add.cpp`, `double_compare_and_set.cpp`, `double_fused_multiply_add.cpp`,
 //!   `double_min_max.cpp`, `double_multiply.cpp`, `double_set_predicate.cpp`
 //! - `floating_point_add.cpp`, `floating_point_compare.cpp`, `floating_point_compare_and_set.cpp`,

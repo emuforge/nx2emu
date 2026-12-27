@@ -1,6 +1,6 @@
 //! Maxwell `PSET` (predicate set register) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/predicate_set_register.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/predicate_set_register.cpp`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{Pred, Reg};

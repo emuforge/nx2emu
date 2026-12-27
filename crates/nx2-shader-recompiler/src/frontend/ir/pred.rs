@@ -1,4 +1,4 @@
-//! IR predicate registers (ported from Lichii `frontend/ir/pred.h`).
+//! IR predicate registers (ported from upstream `frontend/ir/pred.h`).
 
 use std::fmt;
 

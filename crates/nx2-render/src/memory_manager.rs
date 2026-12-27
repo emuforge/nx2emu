@@ -1,4 +1,4 @@
-//! `video_core/memory_manager` (.h, .cpp) of Lichii for the caches and the pipelines, over the memory manager of nx2-gpu.
+//! `video_core/memory_manager` (.h,.cpp) (upstream reference) for the caches and the pipelines, over the memory manager of nx2-gpu.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

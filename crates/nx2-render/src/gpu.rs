@@ -1,4 +1,4 @@
-//! The register enums of `video_core/gpu.h` of Lichii that the texture cache and the surfaces use.
+//! The register enums of `video_core/gpu.h` (upstream reference) that the texture cache and the surfaces use.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

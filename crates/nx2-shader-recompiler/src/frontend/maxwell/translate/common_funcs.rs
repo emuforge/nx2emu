@@ -1,6 +1,6 @@
 //! Shared integer, predicate, and floating-point comparison helpers for Maxwell translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/common_funcs.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/common_funcs.{h,cpp}`.
 
 use super::{BooleanOp, CompareOp, FPCompareOp, PredicateOp};
 use crate::frontend::ir::{F16F32F64, FpControl, IREmitter, U1, U32};

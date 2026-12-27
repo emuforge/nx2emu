@@ -1,6 +1,6 @@
 //! Maxwell swizzled texture gather translator (`TLD4S`).
 //!
-//! Ported 1:1 from Lichii `frontend/maxwell/translate/impl/texture_gather_swizzled.cpp`.
+//! Ported 1:1 from the upstream reference `frontend/maxwell/translate/impl/texture_gather_swizzled.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::{throw_logic_error, throw_not_implemented};

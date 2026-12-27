@@ -1,4 +1,4 @@
-//! `video_core/shader_cache_v2/cache_format` (.h and .cpp) of Lichii.
+//! `video_core/shader_cache_v2/cache_format` (.h and.cpp) (upstream reference).
 //!
 //! File header (32 bytes): the magic, u32 format version, u32 header size, u64 creation time (Unix seconds), u32 CRC-32
 //! of the bytes before it, u32 zero.
@@ -8,7 +8,7 @@
 //! The latest record of a (kind, key) wins. A tombstone record removes the earlier record of its key and of the kind its
 //! payload names. Kinds this build does not know are kept as they are.
 //!
-//! Lichii hashes with XXH3-64. Here it is CityHash64, which the crate has anyway: the file is only this crate's, and has
+//! The upstream reference hashes with XXH3-64. Here it is CityHash64, which the crate has anyway: the file is only this crate's, and has
 //! its own magic.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

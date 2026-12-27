@@ -1,4 +1,4 @@
-//! `externals/bc_decoder/bc_decoder` (.h and .cpp) of Lichii.
+//! `externals/bc_decoder/bc_decoder` (.h and.cpp) (upstream reference).
 //!
 //! SPDX-License-Identifier: MPL-2.0
 //! Copyright © 2022 Skyline Team and Contributors (https://github.com/skyline-emu/)

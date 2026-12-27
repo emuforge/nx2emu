@@ -1,4 +1,4 @@
-//! `common/cityhash` (.h and .cpp) of Lichii.
+//! `common/cityhash` (.h and.cpp) (upstream reference).
 //
 // SPDX-FileCopyrightText: 2011 Google, Inc.
 // SPDX-FileContributor: Geoff Pike

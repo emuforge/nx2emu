@@ -1,4 +1,4 @@
-// Stands in for Lichii's log, which these formulas do not need.
+// Stands in for the reference log, which these formulas do not need.
 #pragma once
 #include <algorithm>
 #include <cmath>

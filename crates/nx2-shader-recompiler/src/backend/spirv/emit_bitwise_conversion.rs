@@ -1,4 +1,4 @@
-//! SPIR-V bitwise conversion and pack/unpack emitters (ported from Lichii `emit_spirv_bitwise_conversion.cpp`).
+//! SPIR-V bitwise conversion and pack/unpack emitters (ported from upstream `emit_spirv_bitwise_conversion.cpp`).
 
 use crate::backend::sirit::Id;
 use crate::backend::spirv::emit_context::EmitContext;

@@ -1,6 +1,6 @@
 //! Maxwell `IADD3` (three-input integer add) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_add_three_input.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_add_three_input.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

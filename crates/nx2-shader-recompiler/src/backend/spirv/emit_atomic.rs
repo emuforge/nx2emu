@@ -1,4 +1,4 @@
-//! SPIR-V shared, storage, and global atomic emitters (ported from Lichii `emit_spirv_atomic.cpp`).
+//! SPIR-V shared, storage, and global atomic emitters (ported from upstream `emit_spirv_atomic.cpp`).
 
 use crate::backend::sirit::{Id, Module, spv, valid_id};
 use crate::backend::spirv::emit_context::{

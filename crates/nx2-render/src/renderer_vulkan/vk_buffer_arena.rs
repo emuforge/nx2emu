@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_buffer_arena` (.h and .cpp) of Lichii, with `vertex_bind_tracker.h` in
+//! `video_core/renderer_vulkan/vk_buffer_arena` (.h and.cpp) (upstream reference), with `vertex_bind_tracker.h` in
 //! [`vertex_bind_tracker`].
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/pipeline_build_failure` (.h and .cpp) of Lichii, without the part for Windows
+//! `video_core/renderer_vulkan/pipeline_build_failure` (.h and.cpp) (upstream reference), without the part for Windows
 //! (pipeline_build_failure.cpp:17-32), which reads the system's commit limit.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later

@@ -1,11 +1,11 @@
-//! Command lists that the card wrote itself: how `video_core/dma_pusher.cpp` of Lichii reads them without waiting for all
+//! Command lists that the card wrote itself: how `video_core/dma_pusher.cpp` (upstream reference) reads them without waiting for all
 //! of the card's work (`ReadGpuWrittenCommands`, `FlushGpuWrittenCommands`, `FlushCachedCommands`).
 //
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Lichii does this with its split graphics thread only, and that is its default. Here it is done where the renderer is, which
+// The upstream reference does this with its split graphics thread only, and that is its default. Here it is done where the renderer is, which
 // has recorded what came before the list: without the split, or on its back, which `front_list` in split/front.rs asks. That
 // has the waits for the other half (`WaitForSync`, `WaitForListCopyWriters`). `TakeGpuWrittenListWords`, which passes the words of some compute macros on unread, is not here yet.
 

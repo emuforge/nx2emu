@@ -76,7 +76,7 @@ pub fn load(
     let (id, handle) = process
         .create_thread(threads, CODE_START, 0, bottom.0 + stack, priority, core)
         .map_err(failed("first thread"))?;
-    // How a program starts: X0 is 0 and X1 its first thread (Lichii, `KProcess::Run`).
+    // How a program starts: X0 is 0 and X1 its first thread (upstream `KProcess::Run`).
     threads.get_mut(id).context.as_mut().expect("it does not run").x[1] = handle.into();
     threads.make_ready(id, false);
     Ok(process)

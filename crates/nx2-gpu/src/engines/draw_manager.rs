@@ -1,4 +1,4 @@
-//! `video_core/engines/draw_manager.cpp` of Lichii: `Maxwell3D::DrawManager`, which collects what a list says about a draw.
+//! `video_core/engines/draw_manager.cpp` (upstream reference): `Maxwell3D::DrawManager`, which collects what a list says about a draw.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -493,7 +493,7 @@ impl Context<'_> {
         if !self.should_execute() {
             return;
         }
-        // The same draw as a value, for a renderer that is not written after Lichii's. That one looks at the draw state.
+        // The same draw as a value, for a renderer that is not written after the reference's. That one looks at the draw state.
         let draw_state = self.draw_state();
         let (first, count) = match draw_indexed {
             true => (draw_state.index_buffer.first, draw_state.index_buffer.count),

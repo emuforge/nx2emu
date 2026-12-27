@@ -1,4 +1,4 @@
-//! SPIR-V undefined value emitters (ported from Lichii `emit_spirv_undefined.cpp`).
+//! SPIR-V undefined value emitters (ported from upstream `emit_spirv_undefined.cpp`).
 
 use crate::backend::sirit::Id;
 use crate::backend::spirv::emit_context::EmitContext;

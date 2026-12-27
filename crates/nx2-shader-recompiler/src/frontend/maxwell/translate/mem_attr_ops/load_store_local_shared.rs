@@ -1,6 +1,6 @@
 //! Maxwell local and shared memory load/store translators (`LDL`, `LDS`, `STL`, `STS`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/load_store_local_shared.cpp`.
 
 use crate::environment::Environment;

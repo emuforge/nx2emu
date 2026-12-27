@@ -2,7 +2,7 @@
 #include "core/memory.h"
 namespace Core::Memory {
 enum class GuestMemoryFlags { UnsafeRead };
-// Ends with zeros, as Lichii asks for less ADPCM than it reads.
+// Ends with zeros, as the upstream reference asks for less ADPCM than it reads.
 template <typename T, GuestMemoryFlags>
 class CpuGuestMemory {
 public:

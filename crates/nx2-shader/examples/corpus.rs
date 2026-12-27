@@ -96,7 +96,7 @@ impl Environment for State<'_> {
         (offset + 4 <= size).then(|| word(self.engine, self.memory, at.0 + u64::from(offset)))?
     }
     fn texture(&mut self, handle: u32) -> Option<(TextureKind, TexelKind)> {
-        // SET_TEX_HEADER_POOL, and headers of 32 bytes. Their fields are those of Lichii's `TICEntry`.
+        // SET_TEX_HEADER_POOL, and headers of 32 bytes. Their fields are those (upstream reference)'s `TICEntry`.
         let registers = self.engine.registers();
         let pool = u64::from(registers[0x55d]) << 32 | u64::from(registers[0x55e]);
         let at = pool + u64::from(handle & 0xf_ffff) * 32;
@@ -343,7 +343,7 @@ impl<R: Renderer> Renderer for Watch<R> {
             u64::from(registers[0x805 + slot * 16]) << 32 | u64::from(registers[0x806 + slot * 16])
         };
         // SET_PIPELINE_SHADER has whether a slot is on. The vertex slot always is. With SET_MESH_CONTROL it holds the task
-        // program, or the mesh program when slot 3 is off, and the geometry slot has only a header. After Lichii.
+        // program, or the mesh program when slot 3 is off, and the geometry slot has only a header. after the reference.
         let is_on = |slot: usize| registers[0x800 + slot * 16] & 1 == 1;
         let mut programs = Vec::new();
         if registers[0x453] & 1 == 1 {
@@ -372,7 +372,7 @@ impl<R: Renderer> Renderer for Watch<R> {
         self.rest.draw(state, draw);
     }
     fn dispatch(&mut self, state: &mut dyn EngineState, dispatch: &Dispatch<'_>) {
-        // Fields of version 3.0, as Lichii reads them.
+        // Fields of version 3.0, as the upstream reference reads them.
         let words = dispatch.qmd;
         let at = u64::from(words[49] & 0x1_ffff) << 32 | u64::from(words[48]);
         let sizes = ComputeSizes {

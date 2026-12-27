@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/pipeline_helper` (.h) of Lichii.
+//! `video_core/renderer_vulkan/pipeline_helper` (.h) (upstream reference).
 //!
 //! What a pipeline has references to in C++ comes with each call here: [`ConfigureContext`] holds it, and the macros
 //! `buffers!` and `textures!` give the caches their runtimes from it, as in the rasterizer.

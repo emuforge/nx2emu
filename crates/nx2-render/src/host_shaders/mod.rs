@@ -1,7 +1,7 @@
-//! `video_core/host_shaders` of Lichii: the shaders that `blit_image` and `vk_compute_pass` use. The GLSL sources beside this
-//! file are Lichii's, unchanged, each with its own license header.
+//! `video_core/host_shaders` (upstream reference): the shaders that `blit_image` and `vk_compute_pass` use. The GLSL sources beside this
+//! file are the reference, unchanged, each with its own license header.
 //!
-//! `build.sh` compiles them to the `.spv` files that are included here, with glslangValidator and the flags of Lichii's
+//! `build.sh` compiles them to the `.spv` files that are included here, with glslangValidator and the flags (upstream reference)'s
 //! `CMakeLists.txt`: `-V -DUseUniformBlock=1 --target-env spirv1.3`. It has to be run before the crate is built, and again after
 //! a source has changed. `build.sh --check` compares the files with what the sources give.
 

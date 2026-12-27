@@ -1,4 +1,4 @@
-//! SPIR-V backend for the Lichii shader recompiler.
+//! SPIR-V backend for the the upstream reference shader recompiler.
 
 pub mod emit_atomic;
 pub mod emit_barriers;

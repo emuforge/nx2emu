@@ -1,6 +1,6 @@
 //! `LDC` (Load Constant) instruction encoding shared by CFG tracking and translation.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/load_constant.h`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/load_constant.h`.
 
 use super::{bits, sbits};
 use crate::frontend::ir::Reg;

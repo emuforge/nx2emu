@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/texture_cache_base.h` of Lichii, with `ChannelSetupCaches` of
+//! `video_core/texture_cache/texture_cache_base.h` (upstream reference), with `ChannelSetupCaches` of
 //! `video_core/control/channel_state_cache` (.h and .inc), which the texture cache derives from.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

@@ -1,6 +1,6 @@
 //! Formats of render targets, by the numbers of the 3D class (`SET_COLOR_TARGET_FORMAT`, `SET_ZT_FORMAT`).
 //!
-//! The base is Lichii's table (`video_core/surface.cpp`).
+//! The base is the reference table (`video_core/surface.cpp`).
 
 use ash::vk;
 

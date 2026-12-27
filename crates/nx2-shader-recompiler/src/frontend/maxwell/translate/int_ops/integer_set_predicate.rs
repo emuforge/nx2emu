@@ -1,6 +1,6 @@
 //! Maxwell `ISETP` (integer compare and set predicate) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_set_predicate.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_set_predicate.cpp`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{IREmitter, Pred, Reg, U1, U32};

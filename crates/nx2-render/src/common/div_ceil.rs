@@ -1,4 +1,4 @@
-//! `common/div_ceil.h` of Lichii.
+//! `common/div_ceil.h` (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-2.0-or-later
 

@@ -54,7 +54,7 @@ pub struct Writes {
 }
 
 impl Writes {
-    /// The time for a report, in nanoseconds. That the Switch 2 counts in these is Lichii's reading.
+    /// The time for a report, in nanoseconds. That the Switch 2 counts in these is the reference reading.
     fn time(&self) -> u64 {
         let ticks = u128::from(self.clock.ticks());
         (ticks * 1_000_000_000 / u128::from(COUNTER_HZ)) as u64

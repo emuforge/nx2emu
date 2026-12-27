@@ -1,6 +1,6 @@
 //! Maxwell program translation pipeline, dual-vertex merging, and geometry passthrough lowering.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate_program.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate_program.{h,cpp}`.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -907,7 +907,7 @@ pub fn generate_geometry_passthrough(
     program
 }
 
-/// Helper alias matching Lichii's `InvalidArgument` usage if callers pass invalid stage data.
+/// Helper alias matching upstream `InvalidArgument` usage if callers pass invalid stage data.
 #[allow(dead_code)]
 fn _check_valid_stage(stage: Stage) {
     let _ = stage;

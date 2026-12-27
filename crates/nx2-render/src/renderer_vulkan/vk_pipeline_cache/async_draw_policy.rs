@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/async_draw_policy.h` of Lichii.
+//! `video_core/renderer_vulkan/async_draw_policy.h` (upstream reference).
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -24,7 +24,7 @@ pub const fn can_discard_pending_draw(
     // skipped when the user opts in (NX2EMU_ASYNC_DISCARD=1), trading a possible missing
     // effect for no stall while a new pipeline builds.
     if native {
-        // Eglantine #785 (7a940ca19d): Star Fox builds persistent font atlases with no
+        // Some titles build persistent font atlases with no
         // depth buffer and 30-672 vertices. Skipping a draw loses its glyph for the session.
         return discard_native && depth_enabled;
     }
@@ -33,7 +33,7 @@ pub const fn can_discard_pending_draw(
 }
 
 /// Whether a draw writes color, and only into render targets first written in an earlier frame,
-/// so skipping it leaves last frame's image rather than an unwritten one (Eglantine #874).
+/// so skipping it leaves last frame's image rather than an unwritten one.
 /// - `count`: color outputs of the draw (rt_control.count).
 /// - `map`: render target index of a color output (rt_control.Map).
 /// - `writes`: whether the draw writes color into a render target index.

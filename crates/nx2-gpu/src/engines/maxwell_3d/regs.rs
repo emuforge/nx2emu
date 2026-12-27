@@ -1,4 +1,4 @@
-//! `Maxwell3D::Regs` of `video_core/engines/maxwell_3d.h` of Lichii: the registers of the 3D class with their names there.
+//! `Maxwell3D::Regs` of `video_core/engines/maxwell_3d.h` (upstream reference): the registers of the 3D class with their names there.
 //!
 //! A C++ `BitField` is a function here, on the word that has it (`raw`, or the name of the union's own word). C++ enums are
 //! words with constants, as a register can hold any value. A type inside of another lies in a module with that type's name.

@@ -1,4 +1,4 @@
-//! IR value type bitmask (ported from Lichii `frontend/ir/type.{h,cpp}`).
+//! IR value type bitmask (ported from upstream `frontend/ir/type.{h,cpp}`).
 
 use std::fmt;
 use std::ops::{BitAnd, BitOr, BitOrAssign};
@@ -131,7 +131,7 @@ impl fmt::Display for Type {
     }
 }
 
-/// Free function matching Lichii `IR::AreTypesCompatible`.
+/// Free function matching upstream `IR::AreTypesCompatible`.
 #[must_use]
 pub const fn are_types_compatible(lhs: Type, rhs: Type) -> bool {
     Type::are_types_compatible(lhs, rhs)

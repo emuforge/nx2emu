@@ -1,6 +1,6 @@
 //! Maxwell `IADD` and `IADD32I` (integer add) instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_add.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_add.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

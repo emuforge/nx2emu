@@ -1,4 +1,4 @@
-//! What Lichii writes to its log. Each text is said once.
+//! What the upstream reference writes to its log. Each text is said once.
 
 use std::collections::HashSet;
 use std::fmt::Arguments;

@@ -1,6 +1,6 @@
 //! Maxwell texture mipmap level query translators (`TMML`, `TMML_b`).
 //!
-//! Ported 1:1 from Lichii `frontend/maxwell/translate/impl/texture_mipmap_level.cpp`.
+//! Ported 1:1 from the upstream reference `frontend/maxwell/translate/impl/texture_mipmap_level.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

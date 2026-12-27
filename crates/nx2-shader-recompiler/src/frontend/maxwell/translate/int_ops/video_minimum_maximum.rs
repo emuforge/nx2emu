@@ -1,6 +1,6 @@
 //! Maxwell `VMNMX` (video minimum / maximum) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/video_minimum_maximum.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/video_minimum_maximum.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

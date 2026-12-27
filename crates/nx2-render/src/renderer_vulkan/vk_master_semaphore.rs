@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_master_semaphore` (.h and .cpp) of Lichii, and in [`vk_wait_stall`] its `vk_wait_stall.h`.
+//! `video_core/renderer_vulkan/vk_master_semaphore` (.h and.cpp) (upstream reference), and in [`vk_wait_stall`] its `vk_wait_stall.h`.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

@@ -1,6 +1,6 @@
 //! Maxwell SASS shader frontend: decoder, CFG builder, structured control flow, and translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/`.
 
 pub mod control_flow;
 pub mod decode;

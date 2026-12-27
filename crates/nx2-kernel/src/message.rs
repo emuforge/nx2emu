@@ -1,6 +1,6 @@
 //! How a message is written: headers, handles, buffers and data.
 //!
-//! The layout is the one on switchbrew's page about IPC marshalling, as Lichii reads and writes it (`hle_ipc.cpp`,
+//! The layout is the one on switchbrew's page about IPC marshalling, as the upstream reference reads and writes it (`hle_ipc.cpp`,
 //! `ipc_helpers.h`).
 
 use nx2_types::VAddr;
@@ -214,7 +214,7 @@ pub fn write(message: &Message, answer: &Answer) -> Vec<u32> {
     }
     let begin = words.len();
     if message.protocol == Protocol::Tipc {
-        // One word for the result (Lichii's row N22).
+        // One word for the result (upstream row N22).
         words[0] = message.number;
         words.push(answer.result);
         words.extend(data);

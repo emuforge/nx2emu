@@ -1,4 +1,4 @@
-//! The `.nup` container, after Lichii's reader (`nup_container.cpp` and `loader/nup.cpp`, GPL-3.0-or-later).
+//! The `.nup` container, after the reference reader (`nup_container.cpp` and `loader/nup.cpp`, GPL-3.0-or-later).
 //!
 //! A file has a header, a table of contents with a SHA-256, and the files' bytes, as they are or packed. It holds packages:
 //! games, their updates and add-ons, each with a folder `exefs`, a folder `romfs` or both, and with names, icons and
@@ -29,10 +29,10 @@ const FILE: u64 = 0x50;
 /// No folder.
 const NONE: u32 = u32::MAX;
 
-/// The largest table of contents and names and icons of one package. Ours, as Lichii has no limit for reading.
+/// The largest table of contents and names and icons of one package. Ours, as the upstream reference has no limit for reading.
 const MAX_TABLE: u64 = 256 << 20;
 const MAX_META: u64 = 64 << 20;
-/// Folders inside each other, as in Lichii.
+/// Folders inside each other, as in the upstream reference.
 const MAX_DEPTH: usize = 128;
 /// Folders may be in several places. This is the most files and folders of one tree, so that few bytes cannot name
 /// more than there is memory for.
@@ -336,7 +336,7 @@ impl Archive {
         self.of_kind(UPDATE).rev().max_by_key(|&i| self.packages[i].version)
     }
 
-    /// Finds the program for the Switch 2 (Lichii's `SelectProgram`): the newest update's, or one that the update has beside that
+    /// Finds the program for the Switch 2 (upstream `SelectProgram`): the newest update's, or one that the update has beside that
     /// for the first Switch, or the game's own.
     fn choose(&self) -> Result<Program> {
         let first = self.of_kind(BASE).next();
@@ -438,7 +438,7 @@ impl Archive {
         Ok(files)
     }
 
-    /// Sibling programs' RomFS trees indexed by program offset (1..=255), matching Lichii `loader/nup.cpp`.
+    /// Sibling programs' RomFS trees indexed by program offset (1..=255), matching upstream `loader/nup.cpp`.
     fn sibling_romfs(&self, program: &Program) -> Result<BTreeMap<u8, FileTree>> {
         let app_base = application(program.id);
         let switch1_base = first_switch(app_base);

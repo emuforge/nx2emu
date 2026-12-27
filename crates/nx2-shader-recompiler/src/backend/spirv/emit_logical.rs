@@ -1,4 +1,4 @@
-//! SPIR-V logical emitters (ported from Lichii `emit_spirv_logical.cpp`).
+//! SPIR-V logical emitters (ported from upstream `emit_spirv_logical.cpp`).
 
 use crate::backend::sirit::Id;
 use crate::backend::spirv::emit_context::EmitContext;

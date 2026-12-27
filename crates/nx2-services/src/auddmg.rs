@@ -1,5 +1,5 @@
 //! `auddmg:u` and `audsmx:u`: Switch 2 virtual audio devices and sysmix shared-memory ring buffer
-//! streams (after Lichii `nx2_audio_device_manager.h` and `nx2_sysmix.cpp`).
+//! streams (after the reference `nx2_audio_device_manager.h` and `nx2_sysmix.cpp`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -23,7 +23,7 @@ const PHYSICAL_DEVICE_NAME: &str = "AudioTvOutput";
 const INPUT_DEVICE_NAME: &str = "AudioVirtualInput0";
 const PHYSICAL_INPUT_DEVICE_NAME: &str = "AudioBuiltInMicrophone";
 
-/// Audio service error codes (module 153, Lichii `audio/errors.h`).
+/// Audio service error codes (module 153, the upstream reference `audio/errors.h`).
 const OPERATION_FAILED: ResultCode = ResultCode::new(153, 2);
 const INVALID_ARGUMENT: ResultCode = ResultCode::new(153, 3);
 const INSUFFICIENT_BUFFER: ResultCode = ResultCode::new(153, 4);
@@ -31,7 +31,7 @@ const NOT_SUPPORTED: ResultCode = ResultCode::new(153, 5);
 const INVALID_ADDRESS_INFO: ResultCode = ResultCode::new(153, 102);
 const INVALID_HANDLE: ResultCode = ResultCode::new(1, 114);
 
-/// Switch 2 sysmix ring buffer layout (Lichii `nx2_sysmix.cpp`).
+/// Switch 2 sysmix ring buffer layout (upstream `nx2_sysmix.cpp`).
 const READ_OFFSET: u64 = 0x44;
 const WRITE_OFFSET: u64 = 0x1004;
 const PAYLOAD_OFFSET: u64 = 0x1040;

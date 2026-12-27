@@ -1,6 +1,6 @@
 //! Maxwell attribute load, store, and fragment interpolation translators (`ALD`, `AST`, `IPA`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/load_store_attribute.cpp`.
 
 use crate::environment::Environment;

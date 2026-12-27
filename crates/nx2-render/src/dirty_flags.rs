@@ -1,4 +1,4 @@
-//! `video_core/dirty_flags` (.h, .cpp) of Lichii, as nx2-gpu has them.
+//! `video_core/dirty_flags` (.h,.cpp) (upstream reference), as nx2-gpu has them.
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 

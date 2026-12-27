@@ -11,7 +11,7 @@ use crate::threads::{ThreadId, Threads};
 
 /// The process's number. Applications have one above those of the system (it is a guess, and any is as good).
 pub const PROCESS_NUMBER: u64 = 0x51;
-/// How many threads there can be (Lichii, `k_resource_limit.cpp`).
+/// How many threads there can be (upstream `k_resource_limit.cpp`).
 pub const MOST_THREADS: usize = 800;
 /// Bytes of a thread's own storage. Several share a page.
 const STORAGE_SIZE: u64 = 0x200;
@@ -112,7 +112,7 @@ impl Process {
             ..ThreadContext::default()
         };
         context.x[0] = register;
-        // The console leaves a random odd number here (Lichii, `k_thread.cpp`).
+        // The console leaves a random odd number here (upstream `k_thread.cpp`).
         context.x[18] = self.random() | 1;
         let id = threads.create(context, priority, core, storage);
         let handle = self.handles.add(Target::Thread(id)).inspect_err(|_| {
@@ -162,7 +162,7 @@ impl Process {
         }
     }
 
-    /// `GetInfo` (Lichii, `svc_info.cpp`). `None` is a number that is not known.
+    /// `GetInfo` (upstream `svc_info.cpp`). `None` is a number that is not known.
     pub fn info(
         &mut self,
         threads: &Threads,
@@ -181,7 +181,7 @@ impl Process {
             4 => regions.heap.start,
             5 => size(&regions.heap),
             // All of the application's memory, leaving out the Switch 2 remote memory its pool also backs
-            // (Lichii `WithoutRemoteMemory` in `svc_info.cpp`).
+            // (upstream `WithoutRemoteMemory` in `svc_info.cpp`).
             6 => (usage.total() + self.memory.left()).saturating_sub(REMOTE_MEMORY_SIZE),
             7 => usage.total(),
             12 => regions.aslr.start,
@@ -200,10 +200,10 @@ impl Process {
             24 => (MOST_THREADS - threads.alive()) as u64,
             // How much larger the alias region was made.
             28 => 0,
-            // Switch 2: where the program places memory itself (Lichii's row N7).
+            // Switch 2: where the program places memory itself (upstream row N7).
             29 => regions.alias.start + size(&regions.alias) / 2,
             30 => size(&regions.alias) / 2,
-            // Switch 2: remote memory size and used bytes (Lichii `Nx2RemoteMemorySize`, game-agnostic).
+            // Switch 2: remote memory size and used bytes (upstream `Nx2RemoteMemorySize`, game-agnostic).
             31 => REMOTE_MEMORY_SIZE,
             32 => 0,
             // Switch 2: the step for modules and mappings (row N8).
@@ -238,7 +238,7 @@ impl Process {
             11 => without_handle
                 .and_then(|()| check(sub < 4, INVALID_COMBINATION))
                 .map(|()| self.entropy[sub as usize]),
-            // Privileged process ID bounds (Lichii `svc_info.cpp`).
+            // Privileged process ID bounds (upstream `svc_info.cpp`).
             19 => without_handle.and(match sub {
                 0 => Ok(0),
                 1 => Ok(64),
@@ -254,7 +254,7 @@ impl Process {
                     _ => 0,
                 })
             }),
-            // Asked by no program that was seen. What they are is not known, and 0 is Lichii's guess.
+            // Asked by no program that was seen. What they are is not known, and 0 is the reference guess.
             37 | 38 => Ok(0),
             // MesosphereMeta (65000): KernelVersion = 0, IsKTraceEnabled = 1, IsSingleStepEnabled = 2.
             65000 => without_handle.and(match sub {

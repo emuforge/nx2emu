@@ -1,5 +1,5 @@
 //! Global memory to storage buffer lowering pass
-//! (ported 1:1 from Lichii `ir_opt/global_memory_to_storage_buffer_pass.cpp`).
+//! (ported 1:1 from the upstream reference `ir_opt/global_memory_to_storage_buffer_pass.cpp`).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 

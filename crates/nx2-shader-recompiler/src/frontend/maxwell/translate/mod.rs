@@ -1,6 +1,6 @@
 //! Maxwell SASS instruction translator dispatcher and visitor core.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/translate.{h,cpp}`
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/translate.{h,cpp}`
 //! and `translate/impl/impl.{h,cpp}`.
 
 pub mod common_encoding;

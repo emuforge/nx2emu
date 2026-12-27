@@ -1,4 +1,4 @@
-//! The slots and placeholders of `video_core/nx2_list_indirect` (.h) of Lichii: command lists
+//! The slots and placeholders of `video_core/nx2_list_indirect` (.h) (upstream reference): command lists
 //! written by the GPU, whose words the host GPU takes over. The tagged macro run belongs to the
 //! engines.
 //!

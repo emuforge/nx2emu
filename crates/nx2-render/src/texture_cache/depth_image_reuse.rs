@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/depth_image_reuse.h` of Lichii.
+//! `video_core/texture_cache/depth_image_reuse.h` (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //!
@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-/// Game-agnostic counterpart of Lichii's `AllowDepthImageReuse` (`depth_image_reuse.h:14`):
+/// Game-agnostic counterpart (upstream reference)'s `AllowDepthImageReuse` (`depth_image_reuse.h:14`):
 /// enabled on RADV when Vulkan memory budget reporting is available.
 #[must_use]
 pub const fn allow_depth_image_reuse(radv: bool, reports_budget: bool) -> bool {

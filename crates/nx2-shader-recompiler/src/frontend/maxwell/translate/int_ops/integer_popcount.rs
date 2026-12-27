@@ -1,6 +1,6 @@
 //! Maxwell `POPC` (integer population count) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_popcount.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_popcount.cpp`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{Reg, U32};

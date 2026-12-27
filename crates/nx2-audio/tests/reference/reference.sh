@@ -1,13 +1,13 @@
 #!/bin/sh
-# Makes expected.txt anew: Lichii's own formulas, run on made-up data. Usage: reference.sh LICHII, a checkout at the
-# commit that ATTRIBUTION.md names. `stubs` stands in for its log and its memory; the formulas are Lichii's files.
+# Makes expected.txt anew from the upstream C++ reference formulas on synthetic data. Usage: reference.sh UPSTREAM_DIR,
+# a checkout at the commit that ATTRIBUTION.md names. `stubs` stands in for its log and memory.
 set -eu
-lichii=$(realpath "$1")/src
+upstream=$(realpath "$1")/src
 here=$(dirname "$(realpath "$0")")
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
-renderer=$lichii/audio_core/renderer/command
-g++ -std=c++23 -O1 -w -ffp-contract=off -I"$here/stubs" -I"$lichii" -o "$work/reference" "$here/main.cpp" \
+renderer=$upstream/audio_core/renderer/command
+g++ -std=c++23 -O1 -w -ffp-contract=off -I"$here/stubs" -I"$upstream" -o "$work/reference" "$here/main.cpp" \
     "$renderer"/resample/*.cpp "$renderer/data_source/decode.cpp" \
     "$renderer/mix/mix_ramp.cpp" "$renderer/mix/volume_ramp.cpp" "$renderer/mix/depop_for_mix_buffers.cpp" \
     "$renderer/effect/biquad_filter.cpp" "$renderer/effect/delay.cpp" "$renderer/effect/reverb.cpp" \

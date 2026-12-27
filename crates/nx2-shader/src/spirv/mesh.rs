@@ -1,5 +1,5 @@
 //! Task and mesh programs. The console's write to a stage buffer that the next stage reads. Here that is the task payload and
-//! workgroup memory, and what follows the program hands it to Vulkan (`VK_EXT_mesh_shader`). After Lichii.
+//! workgroup memory, and what follows the program hands it to Vulkan (`VK_EXT_mesh_shader`). after the reference.
 
 use super::{Id, OUTPUT, Writer, op, put};
 use crate::ir::Space;

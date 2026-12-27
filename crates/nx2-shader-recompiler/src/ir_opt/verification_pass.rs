@@ -1,4 +1,4 @@
-//! IR structural and type verification pass (ported from Lichii `ir_opt/verification_pass.cpp`).
+//! IR structural and type verification pass (ported from upstream `ir_opt/verification_pass.cpp`).
 
 use std::collections::{HashMap, HashSet};
 

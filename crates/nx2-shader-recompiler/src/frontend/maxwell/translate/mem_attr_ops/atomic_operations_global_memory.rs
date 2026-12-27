@@ -1,6 +1,6 @@
 //! Maxwell global memory atomic and reduction translators (`ATOM`, `ATOM_cas`, `RED`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_global_memory.cpp`.
 
 use crate::environment::Environment;

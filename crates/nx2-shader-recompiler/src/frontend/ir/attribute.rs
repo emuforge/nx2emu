@@ -1,4 +1,4 @@
-//! Shader stage input/output attributes (ported from Lichii `frontend/ir/attribute.h`).
+//! Shader stage input/output attributes (ported from upstream `frontend/ir/attribute.h`).
 
 use std::fmt;
 

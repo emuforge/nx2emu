@@ -1,6 +1,6 @@
 //! Maxwell pixel load translator (`PIXLD`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/pixel_load.cpp`.
 
 use crate::environment::Environment;

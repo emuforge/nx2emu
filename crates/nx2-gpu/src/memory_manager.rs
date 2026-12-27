@@ -1,4 +1,4 @@
-//! `video_core/memory_manager` (.h, .cpp) of Lichii: guest memory by graphics addresses, in order with what the renderer keeps
+//! `video_core/memory_manager` (.h,.cpp) (upstream reference): guest memory by graphics addresses, in order with what the renderer keeps
 //! of it.
 //!
 //! The mappings are those of [`Space`] and [`Memory`]. A `device` address below the end of the console's memory is that place
@@ -8,7 +8,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Lichii has tables of pages, TLBs of them, and the runs that they make (memory_manager.cpp:82-350, 1115-1242). `Space` keeps
+// The upstream reference has tables of pages, TLBs of them, and the runs that they make (memory_manager.cpp:82-350, 1115-1242). `Space` keeps
 // the runs themselves and has the ones that were asked for last near, so each answer comes from a run here. The renderer's
 // memory manager has a TLB of them for each thread. `WriteConstantBufferData` (968-1070) is in engines/maxwell_3d.
 //
@@ -85,7 +85,7 @@ impl Shared {
     /// Changes an address space, and tells the renderer of it as `PageTableOp` and `Unmap` do. `false` when there is no such
     /// space.
     pub(crate) fn change_space(&mut self, number: u32, mapping: Mapping) -> bool {
-        // Lichii `gpu_thread.cpp:200`: wait for background snapshot copies before mutating
+        // The upstream reference `gpu_thread.cpp:200`: wait for background snapshot copies before mutating
         // mappings so no background job reads against an about-to-be-unmapped page.
         self.snapshot_copier.wait_all();
         let Some(space) = self.spaces.get_mut(&number) else { return false };
@@ -243,7 +243,7 @@ impl Caching {
     }
 }
 
-/// How a renderer that is not written after Lichii's gets a write. One that is gets them all as Lichii's does.
+/// How a renderer that is not written after the reference gets a write. One that is gets them all as the reference does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
     /// With [`crate::Renderer::inline_write`].
@@ -467,7 +467,7 @@ impl MemoryManager<'_> {
         Self::is_range(at, size) && self.max_continuous_range(at, size) == size
     }
 
-    /// `IsFullyMappedRange`. A sparse range is not mapped, as with Lichii's big pages.
+    /// `IsFullyMappedRange`. A sparse range is not mapped, as with the upstream reference's big pages.
     #[must_use]
     pub fn is_fully_mapped_range(&self, at: GPUVAddr, size: usize) -> bool {
         let mut mapped = 0;

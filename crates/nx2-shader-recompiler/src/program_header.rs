@@ -1,4 +1,4 @@
-//! NVIDIA Shader Program Header (SPH) representation (ported from Lichii `program_header.h`).
+//! NVIDIA Shader Program Header (SPH) representation (ported from upstream `program_header.h`).
 
 /// Geometry shader output primitive topology from the SPH.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

@@ -1,6 +1,6 @@
 //! Half-precision (`F16x2`) swizzle, merge, and control helpers for Maxwell translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_helper.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/half_floating_point_helper.{h,cpp}`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{F16, F16F32F64, FmzMode, FpControl, FpRounding, IREmitter, Reg, U32};

@@ -1,6 +1,6 @@
 //! Maxwell `PRMT` (integer byte permute) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_byte_permute.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_byte_permute.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

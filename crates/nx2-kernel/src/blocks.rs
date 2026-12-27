@@ -6,7 +6,7 @@ use std::ops::Range;
 use nx2_mem::Permission;
 use nx2_types::VAddr;
 
-/// What memory is used for, with what may be done to it. The numbers are Lichii's (`k_memory_block.h`): the program
+/// What memory is used for, with what may be done to it. The numbers are the reference (`k_memory_block.h`): the program
 /// sees the low 8 bits, and the others are flags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State(u32);

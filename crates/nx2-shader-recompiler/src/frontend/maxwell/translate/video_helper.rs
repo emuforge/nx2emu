@@ -1,6 +1,6 @@
 //! Video instruction operand extraction helpers for Maxwell translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/video_helper.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/video_helper.{h,cpp}`.
 
 use crate::frontend::ir::{IREmitter, U32};
 

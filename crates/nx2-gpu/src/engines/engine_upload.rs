@@ -1,4 +1,4 @@
-//! `video_core/engines/engine_upload` (.h, .cpp) of Lichii: data that comes in a command list and goes to memory. Three
+//! `video_core/engines/engine_upload` (.h,.cpp) (upstream reference): data that comes in a command list and goes to memory. Three
 //! classes have it, each with the same registers from 0x60 on.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -336,7 +336,7 @@ impl Context<'_> {
         const MAX_KEEP_SCRATCH: usize = 32 << 20;
         let mut data = std::mem::take(&mut self.shared.dma_dst_scratch);
         data.resize(size, 0);
-        // One that is not written after Lichii's has to be asked for the destination too: see `Renderer::copy`.
+        // One that is not written after the reference has to be asked for the destination too: see `Renderer::copy`.
         if is_safe || !self.shared.renderer.is_rasterizer() {
             self.read_block(at, &mut data[..size], CacheType::ALL);
         } else if !overwrite_whole {

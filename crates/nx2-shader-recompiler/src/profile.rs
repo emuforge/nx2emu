@@ -1,4 +1,4 @@
-//! Backend target profile and device capabilities (ported from Lichii `profile.h`).
+//! Backend target profile and device capabilities (ported from upstream `profile.h`).
 
 use crate::stage::Stage;
 
@@ -110,7 +110,7 @@ pub struct Profile {
     pub has_broken_mesh_user_sgprs: bool,
     pub min_ssbo_alignment: u64,
     pub max_user_clip_distances: u32,
-    /// Optional SPIR-V emission toggle (replaces Lichii's `Settings::values.fix_bloom_effects`).
+    /// Optional SPIR-V emission toggle (replaces the reference `Settings::values.fix_bloom_effects`).
     pub fix_bloom_effects: bool,
     /// Optional SPIR-V loop guard toggle (replaces `disable_shader_loop_safety_checks`).
     pub disable_shader_loop_safety_checks: bool,

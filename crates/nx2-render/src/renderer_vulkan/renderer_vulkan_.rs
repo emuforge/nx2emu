@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/renderer_vulkan` (.h, .cpp) of Lichii, and the messenger of
+//! `video_core/renderer_vulkan/renderer_vulkan` (.h,.cpp) (upstream reference), and the messenger of
 //! `video_core/vulkan_common/vulkan_debug_callback.cpp`.
 //!
 //! There is no window: the pictures stay in the present manager's frames, and [`crate::renderer`] hands them on.

@@ -1,6 +1,6 @@
 //! Maxwell and Switch 2 internal stage buffer entry translators (`ISBERD`, `ISBE_nx2`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp`.
 
 use crate::environment::Environment;

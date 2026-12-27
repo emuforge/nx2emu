@@ -598,7 +598,7 @@ impl AudioController {
     fn library(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().f32(self.0.state().volumes[1]).reply()
     }
-    /// Lichii does not fade either.
+    /// The upstream reference does not fade either.
     fn change(&mut self, call: &mut Call<'_>) -> Answer {
         self.0.state().volumes[0] = volume(call.params().f32()?);
         done()
@@ -712,7 +712,7 @@ impl Interface for DebugFunctions {
     ];
 }
 
-/// `IGraphicsScaleController`. Lichii found it in Switch 2 games; its name and those of its commands are guesses.
+/// `IGraphicsScaleController`. the upstream reference found it in Switch 2 games; its name and those of its commands are guesses.
 pub struct GraphicsScale;
 
 impl GraphicsScale {
@@ -792,7 +792,7 @@ impl ApplicationFunctions {
         };
         Out::new().u64(data).u64(changes).reply()
     }
-    /// Cache storage is made on the SD card (1) in Lichii's answer, and needs no more bytes (0).
+    /// Cache storage is made on the SD card (1) in the upstream reference's answer, and needs no more bytes (0).
     fn create_cache(&mut self, call: &mut Call<'_>) -> Answer {
         let mut params = call.params();
         let index = u16::from_le_bytes(params.bytes(2)?);
@@ -832,7 +832,7 @@ impl ApplicationFunctions {
         self.0.applet.state().running = true;
         Out::new().bool(true).reply()
     }
-    /// A number for this console and this maker of games. The console mixes one of its own in, which Lichii leaves out too.
+    /// A number for this console and this maker of games. The console mixes one of its own in, which the upstream reference leaves out too.
     fn device(&mut self, _: &mut Call<'_>) -> Answer {
         let mut state = self.0.control.device_seed();
         let mut id = [0; 16];

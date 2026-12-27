@@ -1,4 +1,4 @@
-//! Bridge between `nx2-render` shader environments/pipeline cache and the 1:1 Lichii
+//! Bridge between `nx2-render` shader environments/pipeline cache and the 1:1 the upstream reference
 //! `nx2-shader-recompiler` shader recompiler (`frontend::maxwell`, `ir_opt`, `backend::spirv`).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -22,7 +22,7 @@ use super::{Environment, OutputTopology, ProgramHeader, ShaderError, ShaderResul
 use crate::common::settings::{self, ResolutionScalingInfo};
 use crate::surface::PixelFormat;
 
-/// `Shader::IR::Program` wrapper holding summary metadata alongside the Lichii SSA IR program.
+/// `Shader::IR::Program` wrapper holding summary metadata alongside the the upstream reference SSA IR program.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub info: Info,
@@ -35,12 +35,12 @@ pub struct Program {
     pub shared_memory_size: u32,
     pub is_geometry_passthrough: bool,
     pub mesh: MeshInfo,
-    /// Full Lichii SSA IR program (`None` for summary-only `StageCache` entries).
+    /// Full the upstream reference SSA IR program (`None` for summary-only `StageCache` entries).
     pub body: Option<Arc<sr::frontend::ir::program::Program>>,
 }
 
 impl Program {
-    /// Approximate heap bytes retained by the IR arena, matching Lichii's `IrBytes`.
+    /// Approximate heap bytes retained by the IR arena, matching upstream `IrBytes`.
     #[must_use]
     pub fn ir_bytes(&self) -> u64 {
         let Some(body) = &self.body else {
@@ -1312,7 +1312,7 @@ pub fn convert_legacy_to_generic(program: &mut Program, runtime_info: &RuntimeIn
 }
 
 /// `Shader::Backend::SPIRV::EmitSPIRV` for mutable `Program` (compute pipelines, zero IR clone
-/// when uniquely owned; updates `program.info.uses_cooperative_matrix` 1:1 with Lichii).
+/// when uniquely owned; updates `program.info.uses_cooperative_matrix` 1:1 with the upstream reference).
 pub fn emit_spirv_mut(
     profile: &Profile,
     runtime_info: &RuntimeInfo,

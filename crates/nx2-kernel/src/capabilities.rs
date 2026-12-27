@@ -1,4 +1,4 @@
-//! What a program's metadata lets it do (Lichii, `k_capabilities.cpp`).
+//! What a program's metadata lets it do (upstream `k_capabilities.cpp`).
 
 /// The parsed capabilities. The masks of system calls are checked, and not enforced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

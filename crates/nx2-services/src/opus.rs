@@ -1,5 +1,5 @@
 //! `hwopus`: the console's Opus decoder and Switch 2 async hardware audio codec (`hwacod`).
-//! libopus decodes synchronously on the request thread (after Lichii `hardware_opus_decoder_manager.cpp`
+//! libopus decodes synchronously on the request thread (after the reference `hardware_opus_decoder_manager.cpp`
 //! and `hardware_audio_codec.cpp`).
 
 use std::sync::{Arc, Mutex};
@@ -222,7 +222,7 @@ impl OpusDecoder {
         if rest.is_empty() {
             return Err(TOO_SHORT);
         }
-        // The size, and then a number to check the decoder by, which Lichii does not use either. Both are big-endian.
+        // The size, and then a number to check the decoder by, which the upstream reference does not use either. Both are big-endian.
         let [a, b, c, d, ..] = *header;
         let size = u32::from_be_bytes([a, b, c, d]) as usize;
         let packet = rest.get(..size).filter(|_| size <= self.most).ok_or(TOO_SMALL)?;
@@ -285,7 +285,7 @@ impl Interface for OpusDecoder {
     ];
 }
 
-// --- Switch 2 async hardware audio codec (`hwacod`, Lichii `hardware_audio_codec.cpp`) ---
+// --- Switch 2 async hardware audio codec (`hwacod`, the upstream reference `hardware_audio_codec.cpp`) ---
 
 const fn align_up(value: u64, alignment: u64) -> u64 {
     (value + alignment - 1) & !(alignment - 1)
@@ -372,7 +372,7 @@ impl HwacodConfig {
     }
 
     fn required_bytes(&self) -> u32 {
-        // Conservative libopus instance work-buffer size aligned to 64 bytes, matching Lichii's
+        // Conservative libopus instance work-buffer size aligned to 64 bytes, matching the reference
         // `DecoderOffset (0x140) + opus_decoder_get_size`.
         let per_stream = if self.kind == 1 {
             if self.channels == 1 { 0x4800 } else { 0x6a00 }

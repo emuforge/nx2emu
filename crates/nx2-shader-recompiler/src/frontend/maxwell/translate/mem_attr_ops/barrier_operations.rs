@@ -1,6 +1,6 @@
 //! Maxwell memory and execution barrier translators (`MEMBAR`, `DEPBAR`, `BAR`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/barrier_operations.cpp`.
 
 use crate::environment::Environment;

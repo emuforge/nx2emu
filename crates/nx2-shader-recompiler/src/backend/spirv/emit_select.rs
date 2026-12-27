@@ -1,4 +1,4 @@
-//! SPIR-V select emitters (ported from Lichii `emit_spirv_select.cpp`).
+//! SPIR-V select emitters (ported from upstream `emit_spirv_select.cpp`).
 
 use crate::backend::sirit::Id;
 use crate::backend::spirv::emit_context::EmitContext;

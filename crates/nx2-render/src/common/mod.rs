@@ -1,4 +1,4 @@
-//! `common` of Lichii: the parts that the texture cache uses.
+//! `common` (upstream reference): the parts that the texture cache uses.
 
 pub mod alignment;
 pub mod div_ceil;

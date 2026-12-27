@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_scheduler` (.h and .cpp) of Lichii, with `frame_pacer.h` in [`frame_pacer`],
+//! `video_core/renderer_vulkan/vk_scheduler` (.h and.cpp) (upstream reference), with `frame_pacer.h` in [`frame_pacer`],
 //! `fragment_barrier_state.h` in [`fragment_barrier_state`] and `common/dkb_frame_trace.h` in [`dkb_frame_trace`].
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -134,7 +134,7 @@ pub mod dkb_frame_trace {
     }
 
     /// `NX2EMU_GPU_SITES=1` with `NX2EMU_FRAME_TRACE=1`: the Vulkan scheduler timestamps every recorded
-    /// command of the sampled frame for the `DKB gpu_sites` report. Off by default because thousands
+    /// command of the sampled frame for the `Frame trace gpu_sites` report. Off by default because thousands
     /// of timestamps make that frame slower.
     pub fn gpu_sites_enabled() -> bool {
         static ENABLED: LazyLock<bool> = LazyLock::new(|| enabled() && is_one("NX2EMU_GPU_SITES"));
@@ -1890,7 +1890,7 @@ impl Scheduler {
     pub fn idle_gpu_awaits_work(&mut self, _pass_ending: bool) -> bool {
         // Keep an idle GPU fed without chopping high-draw-count frames into 50+ micro-submits/frame.
         const AGE: Duration = Duration::from_micros(400);
-        // Never chop an active render pass (Lichii `vk_scheduler.cpp:285`). A deferred clear
+        // Never chop an active render pass (upstream `vk_scheduler.cpp:285`). A deferred clear
         // belongs to the next pass.
         if self.state.renderpass != vk::RenderPass::null()
             || !self.deferred_clear.framebuffer.is_null()

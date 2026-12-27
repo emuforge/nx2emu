@@ -1,7 +1,7 @@
 //! What the 3D engine's registers say about a draw beside its programs, as Vulkan has it.
 //!
 //! The numbers are those of NVIDIA's class headers. Most have two sets of them, from Direct3D and from OpenGL. How depth
-//! ranges, the origin and depth bias are read is Lichii's (`renderer_vulkan/vk_rasterizer.cpp`).
+//! ranges, the origin and depth bias are read is the reference (`renderer_vulkan/vk_rasterizer.cpp`).
 
 use ash::vk;
 

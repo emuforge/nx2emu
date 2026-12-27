@@ -35,7 +35,7 @@ impl Pointer {
 }
 
 /// Collects `(first_offset, stride)` candidates for a dynamically-indexed constant buffer offset
-/// (matching Lichii's `CollectPointerSlots`). `stride == 0` denotes a single static offset.
+/// (matching upstream `CollectPointerSlots`). `stride == 0` denotes a single static offset.
 fn collect_pointer_slots(
     program: &Program,
     value: Value,

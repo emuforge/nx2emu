@@ -1,4 +1,4 @@
-//! `video_core/gpu_timestamp.h` of Lichii: game-agnostic GPU timestamp scaling with
+//! `video_core/gpu_timestamp.h` (upstream reference): game-agnostic GPU timestamp scaling with
 //! [`AmpereAnchor`] and [`ampere_clock_divisor`].
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

@@ -1,4 +1,4 @@
-//! SPIR-V global and storage buffer memory emitters (ported from Lichii `emit_spirv_memory.cpp`).
+//! SPIR-V global and storage buffer memory emitters (ported from upstream `emit_spirv_memory.cpp`).
 
 use crate::backend::sirit::{Id, valid_id};
 use crate::backend::spirv::emit_context::{EmitContext, StorageDefinitions, StorageTypeDefinition};

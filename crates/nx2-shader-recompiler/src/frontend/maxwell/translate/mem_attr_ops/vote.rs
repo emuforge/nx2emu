@@ -1,6 +1,6 @@
 //! Maxwell warp vote translators (`VOTE`, `VOTE_vtg`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/vote.cpp`.
 
 use crate::environment::Environment;

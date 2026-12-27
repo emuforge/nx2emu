@@ -1,6 +1,6 @@
 //! Maxwell unimplemented, stubbed, and no-op instruction translators.
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp`.
 
 use crate::environment::Environment;

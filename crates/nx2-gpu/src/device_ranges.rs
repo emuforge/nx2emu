@@ -1,11 +1,11 @@
-//! `core/device_memory_manager` (.h, .inc) of Lichii, the device addresses of the graphics processor (`Allocate`, `Free`, `Map`,
+//! `core/device_memory_manager` (.h,.inc) (upstream reference), the device addresses of the graphics processor (`Allocate`, `Free`, `Map`,
 //! `Unmap`, the pages behind an address and the addresses of a page).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// In Lichii all memory that is mapped has a range of device addresses. Here a device address below the end of the console's
+// In the upstream reference all memory that is mapped has a range of device addresses. Here a device address below the end of the console's
 // memory is that place in memory. Ranges of their own, above it, have sparse regions, the mappings of a recording, and
 // memory of a game that is in several pieces: the caches take a buffer to go on in device addresses after its first page.
 // A region keeps its range from 214 to 215, so the graphics address spaces and the caches see no change when memory comes behind it.

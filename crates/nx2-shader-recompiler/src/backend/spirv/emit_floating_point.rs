@@ -1,4 +1,4 @@
-//! SPIR-V floating-point emitters (ported from Lichii `emit_spirv_floating_point.cpp`).
+//! SPIR-V floating-point emitters (ported from upstream `emit_spirv_floating_point.cpp`).
 
 use crate::backend::sirit::{Id, Module, spv};
 use crate::backend::spirv::emit_context::EmitContext;

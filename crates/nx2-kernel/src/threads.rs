@@ -17,7 +17,7 @@ use crate::results::TIMED_OUT;
 /// A thread.
 pub type ThreadId = Id<Thread>;
 
-/// The priorities whose threads share a core by turns, core by core (Lichii, `global_scheduler_context.cpp`).
+/// The priorities whose threads share a core by turns, core by core (upstream `global_scheduler_context.cpp`).
 const TURNS: [i32; CORES] = [59, 59, 59, 63, 59, 59];
 /// How long a turn is.
 const TURN: u64 = COUNTER_HZ / 100;

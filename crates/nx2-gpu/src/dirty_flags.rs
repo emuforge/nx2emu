@@ -1,4 +1,4 @@
-//! `video_core/dirty_flags` (.h and .cpp) of Lichii.
+//! `video_core/dirty_flags` (.h and.cpp) (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

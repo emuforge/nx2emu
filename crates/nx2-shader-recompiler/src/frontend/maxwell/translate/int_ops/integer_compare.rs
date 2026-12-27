@@ -1,6 +1,6 @@
 //! Maxwell `ICMP` (integer compare and select) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_compare.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_compare.cpp`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{Reg, U32};

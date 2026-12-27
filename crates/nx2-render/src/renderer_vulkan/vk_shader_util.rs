@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `video_core/renderer_vulkan/vk_shader_util` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_shader_util` (.h and.cpp) (upstream reference).
 
 use ash::vk;
 
@@ -28,7 +28,7 @@ pub fn build_guest_shader(device: &Device, code: &[u32], hash: u64) -> vkw::Shad
     module
 }
 
-/// The module with OpSourceExtension "lichii <hash>" first in its debug section, so a driver's copy of the SPIR-V (RADV's
+/// The module with OpSourceExtension "reference <hash>" first in its debug section, so a driver's copy of the SPIR-V (RADV's
 /// GPU hang report keeps the bound pipelines') names the program.
 #[must_use]
 pub fn name_spirv_program(code: &[u32], hash: u64) -> Vec<u32> {

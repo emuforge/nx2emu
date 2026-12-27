@@ -1,4 +1,4 @@
-//! `video_core/textures` of Lichii.
+//! `video_core/textures` (upstream reference).
 
 pub mod astc;
 pub mod bc_decoder;

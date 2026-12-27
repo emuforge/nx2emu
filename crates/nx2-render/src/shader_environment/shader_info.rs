@@ -1,4 +1,4 @@
-//! The types of Lichii's shader recompiler that the pipelines read: `shader_recompiler/shader_info.h`, `varying_state.h`,
+//! The types (upstream reference)'s shader recompiler that the pipelines read: `shader_recompiler/shader_info.h`, `varying_state.h`,
 //! `storage_write_extent.h`, `runtime_info.h`, `profile.h`, `host_translate_info.h`, `stage.h`, `backend/bindings.h`, the
 //! constants of `backend/spirv/emit_spirv.h`, and `video_core/shader_handle_program.h`.
 //!

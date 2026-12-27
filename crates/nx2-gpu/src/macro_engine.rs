@@ -1,4 +1,4 @@
-//! `video_core/macro.cpp` of Lichii for the macros of Turing and later (`MacroEngine::Execute` with `native_turing`), and the
+//! `video_core/macro.cpp` (upstream reference) for the macros of Turing and later (`MacroEngine::Execute` with `native_turing`), and the
 //! same in `KeplerCompute::ProcessNativeMethod`: what a macro's methods do. [`crate::mme`] runs the instructions.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -748,7 +748,7 @@ struct Host<'a, 'b> {
     class: Class,
     guard: Option<&'a mut BackMacroGuard>,
     /// Batched consecutive `DATA_UPLOAD` words emitted by a compute macro on the split front
-    /// (Lichii `kepler_compute.cpp:3310-3331`).
+    /// (upstream `kepler_compute.cpp:3310-3331`).
     compute_upload_batch: Vec<u32>,
 }
 
@@ -845,7 +845,7 @@ impl Context<'_> {
     }
 
     /// Runs a macro directly from a borrowed parameter slice without copying parameters on the
-    /// hot JIT path (matching Lichii `FrontCallMacroDirect`).
+    /// hot JIT path (matching upstream `FrontCallMacroDirect`).
     pub(crate) fn execute_macro_slice(
         &mut self,
         class: Class,
@@ -1002,7 +1002,7 @@ impl Context<'_> {
         fifo: &mut Vec<u32>,
         data_ram: &mut [u32],
     ) {
-        // Lichii `FrontDmaRead/Write/Reduction/Sync` (`maxwell_3d.cpp:3324, 3441, 3473, 3500`):
+        // The upstream reference `FrontDmaRead/Write/Reduction/Sync` (`maxwell_3d.cpp:3324, 3441, 3473, 3500`):
         // sync back-owned DMA address/RAM registers before using them on the split front.
         let (addr_hi, addr_lo, ram) = if self.is_front() && class == Class::Threed {
             (
@@ -1175,7 +1175,7 @@ impl mme::Host for Host<'_, '_> {
 mod tests {
     use super::*;
 
-    // The two tests of turing_macro_ram.cpp of Lichii.
+    // The two tests of turing_macro_ram.cpp (upstream reference).
 
     #[test]
     fn uploads_reach_entry_points_past_instruction_0x1000_and_nothing_behind_the_code() {

@@ -1,4 +1,4 @@
-//! `video_core/nx2_render_view` (.h, .cpp) of Lichii: GPURender's copy of each channel's 3D
+//! `video_core/nx2_render_view` (.h,.cpp) (upstream reference): GPURender's copy of each channel's 3D
 //! registers (the view), fed by what the GPU back sends at every draw.
 //!
 //! The back notes the words its engine writes (`process_dirty_registers`, `store_state_registers`)
@@ -594,7 +594,7 @@ impl Writes {
         self.key_dirty = 0;
         if wm_all != 0 {
             if (wm_all & (wm_all - 1)) == 0 {
-                // Single-dirty-word fast path (Lichii `nx2_render_view.cpp:277`).
+                // Single-dirty-word fast path (upstream `nx2_render_view.cpp:277`).
                 let word = wm_all.trailing_zeros() as usize;
                 if word < MASK_WORDS {
                     let mut bits = std::mem::replace(&mut self.dirty[word], 0);

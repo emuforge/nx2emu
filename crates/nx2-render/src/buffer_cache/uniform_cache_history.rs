@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/uniform_cache_history` (.h) of Lichii.
+//! `video_core/buffer_cache/uniform_cache_history` (.h) (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 

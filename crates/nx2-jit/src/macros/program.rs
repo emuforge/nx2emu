@@ -1,15 +1,15 @@
-//! `video_core/macro_turing_jit.h` of Lichii: every instruction of the macro memory compiled once, each a block that falls
+//! `video_core/macro_turing_jit.h` (upstream reference): every instruction of the macro memory compiled once, each a block that falls
 //! through to the next one, with branches and loops through a table.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Different from Lichii:
+// Different from the upstream reference:
 // - all registers are read without a call, and what code reads itself is asked for again after each write;
 // - the source registers of both operations are checked before the first one does something, as the interpreter does;
 // - instructions are counted, and not only jumps, so that a loop without an end stops as early as in the interpreter;
 // - the bound of the data is its length.
-// Left out is the second program that notes the instruction of an error (`trace_pc`), which only a trace of Lichii asks for.
+// Left out is the second program that notes the instruction of an error (`trace_pc`), which only a trace (upstream reference) asks for.
 
 use std::mem::offset_of;
 
@@ -549,7 +549,7 @@ impl Generator {
             self.store_byte(field!(cancel_end), 0);
         }
         // Both operations read the registers before the first one writes its own (or reads a
-        // register via op 22, matching Lichii `macro_turing_jit.h:429`).
+        // register via op 22, matching upstream `macro_turing_jit.h:429`).
         let is_early = is_active(0)
             && is_active(1)
             && ((it.to[0] < 24 && (it.to[0] == it.a[1] || it.to[0] == it.b[1])) || it.op[0] == 22);

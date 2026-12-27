@@ -1,5 +1,5 @@
 //! Geometry shader subgroup compaction rewrite pass
-//! (ported from Lichii `ir_opt/geometry_compaction_pass.cpp`).
+//! (ported from upstream `ir_opt/geometry_compaction_pass.cpp`).
 
 use crate::frontend::ir::attribute::Attribute;
 use crate::frontend::ir::basic_block::IrArena;

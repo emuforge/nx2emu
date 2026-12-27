@@ -1,4 +1,4 @@
-//! SPIR-V image atomic emitters (ported from Lichii `emit_spirv_image_atomic.cpp`).
+//! SPIR-V image atomic emitters (ported from upstream `emit_spirv_image_atomic.cpp`).
 
 use crate::backend::sirit::{Id, Module, spv};
 use crate::backend::spirv::emit_context::EmitContext;

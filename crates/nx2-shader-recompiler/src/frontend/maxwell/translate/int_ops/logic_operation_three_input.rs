@@ -1,6 +1,6 @@
 //! Maxwell `LOP3` (three-input bitwise LUT logic operation) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/logic_operation_three_input.cpp`,
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/logic_operation_three_input.cpp`,
 //! including all 256 LUT3 truth-table cases.
 
 use crate::environment::Environment;

@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache` of Lichii, with what the caches use of its `common` and `core`
+//! `video_core/buffer_cache` (upstream reference), with what the caches use of its `common` and `core`
 //! (`range_sets`, `device_memory_manager`, `gpu_memory`) and the small headers beside it (`nx2*`).
 
 pub mod buffer_base;

@@ -155,7 +155,7 @@ pub trait GpuPort: Send + Sync {
         wait: &[Fence],
         raise: &[(u32, u32)],
     ) -> Result<(), SubmitError>;
-    /// Memory of 0x2000 bytes at `start` that the graphics processor can write is there now, or is gone. Lichii takes the
+    /// Memory of 0x2000 bytes at `start` that the graphics processor can write is there now, or is gone. the upstream reference takes the
     /// second page of such memory for a mirror of the semaphores in the first, and writes each release to both
     /// (`Nx2AddSemaphoreRegion`, `Nx2RemoveSemaphoreRegion`).
     fn semaphore_region(&self, start: GpuVa, is_there: bool) {

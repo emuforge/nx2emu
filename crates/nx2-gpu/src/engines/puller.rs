@@ -1,4 +1,4 @@
-//! `video_core/engines/puller` (.h, .cpp) of Lichii: the channel's own methods, which bind classes, and wait for and write
+//! `video_core/engines/puller` (.h,.cpp) (upstream reference): the channel's own methods, which bind classes, and wait for and write
 //! semaphores and syncpoints.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -103,7 +103,7 @@ pub(crate) enum Subchannel {
 }
 
 impl Subchannel {
-    /// What a class number means. The numbers of the first Switch are those that Lichii's own recordings have.
+    /// What a class number means. The numbers of the first Switch are those that the reference's own recordings have.
     pub fn of(engine: u32) -> Option<Self> {
         Some(match engine {
             0xc797 | 0xb197 => Self::Engine(Class::Threed),
@@ -146,7 +146,7 @@ impl Context<'_> {
 
     /// `acquire.Matches(ReadSemaphoreWord(..))`.
     fn is_acquired(&mut self, acquire: &PendingAcquire) -> bool {
-        // A renderer that is not written after Lichii's may have to finish its work for the word. A value that only goes up
+        // A renderer that is not written after the reference may have to finish its work for the word. A value that only goes up
         // and is there already stays reached without that.
         if !self.shared.renderer.is_rasterizer() && acquire.operation == ACQUIRE_GEQUAL {
             let mut word = [0; 4];
@@ -175,7 +175,7 @@ impl Context<'_> {
                 true,
             ) {
                 AcquireCheck::MetByQueued(release) => {
-                    // Lichii `puller.cpp:358`: sync only up to the release position itself.
+                    // The upstream reference `puller.cpp:358`: sync only up to the release position itself.
                     if let Some(split) = &mut self.shared.split {
                         split.writes.note_sync(release);
                     }
@@ -239,7 +239,7 @@ impl Context<'_> {
             if kick && let Some(pending) = &mut self.channel.puller.pending_acquire {
                 pending.last_fences = now;
             }
-            // Lichii `puller.cpp:414-422`: at Normal GPU accuracy, kick pending fences without
+            // The upstream reference `puller.cpp:414-422`: at Normal GPU accuracy, kick pending fences without
             // forcing a full GPU fence wait (`kick_pending_fences`, not `release_fences(true)`).
             let (current, met) = self.front_drain_and_check_semaphore(
                 acquire.address,
@@ -248,7 +248,7 @@ impl Context<'_> {
                 kick.then_some(false),
                 drain_why,
             );
-            // Reset the 1 ms valve from the end of the drain (Lichii `puller.cpp:447`).
+            // Reset the 1 ms valve from the end of the drain (upstream `puller.cpp:447`).
             if let Some(pending) = &mut self.channel.puller.pending_acquire {
                 pending.last_drain = Instant::now();
             }
@@ -318,7 +318,7 @@ impl Context<'_> {
         if engine & !GF100_BIND_CLASS_MASK != 0 && engine & !GF100_BIND_VALID_MASK == 0 {
             engine &= GF100_BIND_CLASS_MASK;
         }
-        // Switch 2 binds Ampere classes. Class 0 unbinds the subchannel, and Lichii leaves it as it is.
+        // Switch 2 binds Ampere classes. Class 0 unbinds the subchannel, and the upstream reference leaves it as it is.
         if engine & 0xffff == 0 {
             return;
         }
@@ -337,7 +337,7 @@ impl Context<'_> {
     fn process_fence_action_method(&mut self, fence_action: u32) {
         nx2_fast_draw::break_unsplit(Reason::Call);
         match fence_action & 1 {
-            // `Acquire`. Lichii does not wait here.
+            // `Acquire`. the upstream reference does not wait here.
             0 => {
                 self.release_fences(true);
                 nx2_fast_draw::note_sync();
@@ -529,7 +529,7 @@ impl Context<'_> {
     /// `Puller::ProcessSemaphoreExecute`: Ampere `SEM_EXECUTE` (method 0x1B): operation in bits 2:0 on the semaphore at
     /// `SEM_ADDR_HI:SEM_ADDR_LO` (methods 0x18/0x17) with payload `SEM_PAYLOAD_LO` (0x19).
     ///
-    /// As in Lichii a release writes one word whatever the other bits say, and an acquire that is not met goes on.
+    /// As in the upstream reference a release writes one word whatever the other bits say, and an acquire that is not met goes on.
     fn process_semaphore_execute(&mut self, argument: u32) {
         let regs = &self.channel.engines.puller;
         let address = u64::from(regs[method::SEMAPHORE_ADDR_HI] & 0x1ff_ffff) << 32
@@ -551,7 +551,7 @@ impl Context<'_> {
             _ => true,
         };
         if self.is_front() {
-            // Lichii `puller.cpp:761-795`: SEM_EXECUTE acquire drains the split, reads the word
+            // The upstream reference `puller.cpp:761-795`: SEM_EXECUTE acquire drains the split, reads the word
             // on the back, and releases fences if not met yet.
             self.shared.break_fast_draw();
             self.shared.note_fast_draw_sync();

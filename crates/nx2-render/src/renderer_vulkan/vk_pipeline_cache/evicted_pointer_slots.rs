@@ -1,4 +1,4 @@
-//! `video_core/evicted_pointer_slots.h` of Lichii.
+//! `video_core/evicted_pointer_slots.h` (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

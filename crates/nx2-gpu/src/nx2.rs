@@ -1,4 +1,4 @@
-//! `video_core/nx2.h` of Lichii, the part about semaphores: releases that are written a second time, and the channels that wait
+//! `video_core/nx2.h` (upstream reference), the part about semaphores: releases that are written a second time, and the channels that wait
 //! for a value.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -67,7 +67,7 @@ struct Slot {
 
 /// `g_nx2_semaphore_regions`, `Nx2MirrorShadow` and `Nx2SemaphoreWaiters`. A renderer that writes reports to memory itself
 /// calls [`Semaphores::note_direct_release`], [`Semaphores::diverts`], [`Semaphores::set`] and [`Semaphores::on_write`] where
-/// Lichii's query cache does.
+/// The reference query cache does.
 ///
 /// NVN2 queues release their progress values into the second page of a two-page GPU-accessible
 /// region and GPU acquires read the same offsets in the first page (the CPU polls the second).
@@ -169,7 +169,7 @@ impl Semaphores {
     }
 
     /// `Nx2DirectReleaseWords::Contains`: whether a first-page GPU word has received a direct
-    /// release of its own counter and therefore suppresses mirrored releases (Lichii `nx2.h:208`).
+    /// release of its own counter and therefore suppresses mirrored releases (upstream `nx2.h:208`).
     #[inline]
     #[must_use]
     pub fn is_direct_release_word(&self, gpu_address: GPUVAddr) -> bool {

@@ -1,4 +1,4 @@
-//! SSA Intermediate Representation (ported 1:1 from Lichii `frontend/ir/`).
+//! SSA Intermediate Representation (ported 1:1 from the upstream reference `frontend/ir/`).
 
 pub mod abstract_syntax_list;
 pub mod attribute;

@@ -1,4 +1,4 @@
-//! `video_core/engines/kepler_memory` (.h, .cpp) of Lichii: the class that only writes data of a list to memory.
+//! `video_core/engines/kepler_memory` (.h,.cpp) (upstream reference): the class that only writes data of a list to memory.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

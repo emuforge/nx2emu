@@ -1,4 +1,4 @@
-//! Maxwell and Switch 2 native IR register identifiers (ported from Lichii `frontend/ir/reg.h`).
+//! Maxwell and Switch 2 native IR register identifiers (ported from upstream `frontend/ir/reg.h`).
 
 use std::fmt;
 

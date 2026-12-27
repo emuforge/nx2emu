@@ -49,7 +49,7 @@ impl Area {
 }
 
 /// The value of a colour clear for Vulkan. The registers' bits are taken as they are: a float for normalized and float
-/// formats, and an integer for integer formats. Lichii makes integers from a float there instead.
+/// formats, and an integer for integer formats. the upstream reference makes integers from a float there instead.
 fn value(bits: [u32; 4]) -> vk::ClearValue {
     vk::ClearValue { color: vk::ClearColorValue { uint32: bits } }
 }

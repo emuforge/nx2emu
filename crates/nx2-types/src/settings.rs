@@ -1,6 +1,6 @@
 //! What a player can set, from the front end to the services and the renderer.
 
-/// The player's settings. The defaults are Lichii's. A running console takes changes of [`Settings::docked`] and
+/// The player's settings. The defaults are the reference. A running console takes changes of [`Settings::docked`] and
 /// [`Settings::fps_limit`]; the others are read when it is turned on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -156,7 +156,7 @@ impl MemoryUse {
 pub enum GpuAccuracy {
     /// Faster fence handling; empty sync fences may complete before the host GPU finishes.
     Normal,
-    /// Waits for the host GPU before releasing sync fences (Lichii's default).
+    /// Waits for the host GPU before releasing sync fences (upstream default).
     #[default]
     High,
 }

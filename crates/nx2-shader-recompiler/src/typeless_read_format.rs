@@ -1,4 +1,4 @@
-//! Typeless storage image read format resolution (ported from Lichii `typeless_read_format.h`).
+//! Typeless storage image read format resolution (ported from upstream `typeless_read_format.h`).
 
 use crate::shader_info::TexturePixelFormat;
 

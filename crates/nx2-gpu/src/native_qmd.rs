@@ -1,4 +1,4 @@
-//! `video_core/native_qmd.h` of Lichii: which compute launches can start. A launch is described by 64 words in memory, its
+//! `video_core/native_qmd.h` (upstream reference): which compute launches can start. A launch is described by 64 words in memory, its
 //! QMD (version 3.0).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

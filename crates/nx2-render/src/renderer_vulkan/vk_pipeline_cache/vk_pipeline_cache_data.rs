@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_pipeline_cache_data.h` of Lichii.
+//! `video_core/renderer_vulkan/vk_pipeline_cache_data.h` (upstream reference).
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 

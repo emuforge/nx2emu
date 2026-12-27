@@ -1,4 +1,4 @@
-//! FP16 to FP32 lowering pass (ported from Lichii `ir_opt/lower_fp16_to_fp32.cpp`).
+//! FP16 to FP32 lowering pass (ported from upstream `ir_opt/lower_fp16_to_fp32.cpp`).
 
 use crate::frontend::ir::opcodes::Opcode;
 use crate::frontend::ir::program::Program;

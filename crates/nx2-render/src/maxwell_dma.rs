@@ -1,4 +1,4 @@
-//! `video_core/engines/maxwell_dma.h` of Lichii, with `Tegra::DMA`, as nx2-gpu has them.
+//! `video_core/engines/maxwell_dma.h` (upstream reference), with `Tegra::DMA`, as nx2-gpu has them.
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 

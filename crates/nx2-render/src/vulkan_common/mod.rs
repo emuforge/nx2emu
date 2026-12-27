@@ -1,4 +1,4 @@
-//! `video_core/vulkan_common` of Lichii.
+//! `video_core/vulkan_common` (upstream reference).
 
 pub mod vma;
 pub mod vulkan_device;

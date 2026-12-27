@@ -1,4 +1,4 @@
-//! `video_core/query_cache/query_cache_base` (.h) of Lichii.
+//! `video_core/query_cache/query_cache_base` (.h) (upstream reference).
 //!
 //! Functions that call back into the rasterizer in C++ get what they reach there as arguments. The locks against the fencing
 //! thread are left out: it takes the rasterizer's before it calls anything here.
@@ -71,7 +71,7 @@ struct PendingReportsState {
 }
 
 /// Thread-safe tracker for query reports whose writes have not yet landed (`QueryFlushesOnBack`,
-/// Lichii `query_cache_base.h:141-225`). An atomic total count makes the common empty case
+/// The upstream reference `query_cache_base.h:141-225`). An atomic total count makes the common empty case
 /// lock-free on `Front` and `GPUBack`.
 #[derive(Default)]
 pub struct PendingReports {

@@ -22,7 +22,7 @@ impl Interface for ErrorContexts {
 pub struct ContextRegistrar;
 
 impl ContextRegistrar {
-    /// The number that it answers is not known, and 0 is Lichii's.
+    /// The number that it answers is not known, and 0 is the reference.
     fn complete(&mut self, call: &mut Call<'_>) -> Answer {
         call.journal.once("the context of an error is not kept".into());
         Out::new().u32(0).reply()

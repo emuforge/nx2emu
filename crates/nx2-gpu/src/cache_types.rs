@@ -1,4 +1,4 @@
-//! `video_core/cache_types` (.h) of Lichii.
+//! `video_core/cache_types` (.h) (upstream reference).
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 #![allow(missing_docs)]

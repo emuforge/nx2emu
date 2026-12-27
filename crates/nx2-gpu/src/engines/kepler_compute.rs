@@ -1,7 +1,7 @@
-//! `video_core/engines/kepler_compute` (.h, .cpp) of Lichii: the compute class.
+//! `video_core/engines/kepler_compute` (.h,.cpp) (upstream reference): the compute class.
 //!
 //! A channel of a Switch 2 is always native: its launches are QMDs in memory (`ProcessNativeMethod`). A renderer that is not
-//! written after Lichii's gets them from `behind.rs`.
+//! written after the reference gets them from `behind.rs`.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

@@ -1,4 +1,4 @@
-//! The slots and placeholders of `video_core/nx2_list_indirect.h` of Lichii: words of a command list that the card wrote, and
+//! The slots and placeholders of `video_core/nx2_list_indirect.h` (upstream reference): words of a command list that the card wrote, and
 //! that it uses itself. The renderer has the slots, and the front of the split runs macros with the placeholders.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

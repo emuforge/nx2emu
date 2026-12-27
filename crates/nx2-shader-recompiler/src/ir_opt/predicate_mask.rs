@@ -1,4 +1,4 @@
-//! Predicate mask value-range analysis (ported from Lichii `ir_opt/predicate_mask.h`).
+//! Predicate mask value-range analysis (ported from upstream `ir_opt/predicate_mask.h`).
 
 use crate::frontend::ir::basic_block::IrArena;
 use crate::frontend::ir::opcodes::Opcode;

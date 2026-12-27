@@ -10,7 +10,7 @@ use nx2_kernel::ipc::{
 use nx2_mem::AddressSpace;
 use nx2_types::{ResultCode, VAddr};
 
-/// Codes that the framework itself answers with. Lichii has none of them: it answers a bad request with success. They are
+/// Codes that the framework itself answers with. the upstream reference has none of them: it answers a bad request with success. They are
 /// from public descriptions of the message format, and not checked on a console.
 pub mod results {
     use nx2_types::ResultCode;
@@ -22,7 +22,7 @@ pub mod results {
     pub const UNKNOWN_COMMAND: ResultCode = ResultCode::new(10, 221);
     /// A buffer is not in memory that the caller can use.
     pub const BAD_MEMORY: ResultCode = ResultCode::new(1, 106);
-    /// A failure without a code of its own. Lichii uses it where the console's code is not known.
+    /// A failure without a code of its own. the upstream reference uses it where the console's code is not known.
     pub const UNKNOWN: ResultCode = ResultCode(u32::MAX);
 }
 
@@ -63,7 +63,7 @@ pub enum Basis {
 pub struct Command<T: 'static> {
     /// Its number.
     pub number: u32,
-    /// Its name, with "(guessed)" where Lichii says so.
+    /// Its name, with "(guessed)" where the upstream reference says so.
     pub name: &'static str,
     /// Bytes of its parameters. A shorter request is refused before the handler runs.
     pub input: usize,
@@ -171,7 +171,7 @@ struct Pages {
     lines: VecDeque<String>,
 }
 
-/// Bytes of an auto-stubbed reply: 32 zeroed 32-bit words (Lichii `StubZeroedWords` in `service.cpp`).
+/// Bytes of an auto-stubbed reply: 32 zeroed 32-bit words (upstream `StubZeroedWords` in `service.cpp`).
 pub(crate) const STUB_ZEROED_BYTES: usize = 32 * 4;
 
 /// What the services have to say to the developer. A handle that is cheap to clone.
@@ -232,7 +232,7 @@ impl Journal {
         if self.strict { Err(Halt::Stop(what)) } else { Ok(()) }
     }
 
-    /// What becomes of a command that nothing answers: logged once, then Lichii's zeroed auto-stub
+    /// What becomes of a command that nothing answers: logged once, then the reference zeroed auto-stub
     /// reply (`ResultSuccess` + 32 zeroed words) in normal mode, or the end with `strict`.
     pub(crate) fn unanswered(&self, what: Unanswered) -> Outcome {
         let new = self.pages().seen.insert(what);

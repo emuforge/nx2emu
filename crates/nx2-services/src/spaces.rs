@@ -219,7 +219,7 @@ struct Space {
     regions: BTreeMap<u64, Region>,
     /// Alias GPU VA mappings owned by `MapNativeImage` (426) for decoder images (`start -> end`).
     aliases: BTreeMap<u64, u64>,
-    /// Next alias VA cursor (Lichii `nx2_gsv.h` starts at `0xB0_0000_0000`, aligned to 64 KiB).
+    /// Next alias VA cursor (upstream `nx2_gsv.h` starts at `0xB0_0000_0000`, aligned to 64 KiB).
     next_alias: u64,
 }
 
@@ -505,7 +505,7 @@ impl Spaces {
             for gone in take_memory(&mut space.maps, handle) {
                 space.empty(&*self.gpu, &gone);
             }
-            // Lichii leaves tiles where they are, over pages that are free then. Here they read as zero.
+            // The upstream reference leaves tiles where they are, over pages that are free then. Here they read as zero.
             for gone in take_memory(&mut space.tiles, handle) {
                 if let Some(region) = space.region_with(&gone) {
                     remap(&*self.gpu, *id, region, &gone, Vec::new(), false);
@@ -764,7 +764,7 @@ impl Spaces {
     }
 
     /// Maps physical `pieces[offset..offset + size]` into a 64 KiB-aligned alias VA in `space`
-    /// starting at `0xB0_0000_0000` (matching Lichii `Nx2NativeObjects::QueryMappedImage` for
+    /// starting at `0xB0_0000_0000` (matching upstream `Nx2NativeObjects::QueryMappedImage` for
     /// decoder images whose CPU backing is not already mapped into the GPU address space).
     pub fn map_alias(
         &self,

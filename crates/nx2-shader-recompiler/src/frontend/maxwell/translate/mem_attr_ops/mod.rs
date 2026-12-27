@@ -1,7 +1,7 @@
 //! Maxwell memory, atomic, attribute, stage-buffer, barrier, warp, tensor, special-register,
 //! geometry output, exit, and unimplemented instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/`.
 
 pub mod atomic_operations_global_memory;
 pub mod atomic_operations_shared_memory;

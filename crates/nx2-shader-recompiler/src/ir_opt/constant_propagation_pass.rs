@@ -1,5 +1,5 @@
 //! Constant propagation and algebraic folding pass
-//! (ported 1:1 from Lichii `ir_opt/constant_propagation_pass.cpp`).
+//! (ported 1:1 from the upstream reference `ir_opt/constant_propagation_pass.cpp`).
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

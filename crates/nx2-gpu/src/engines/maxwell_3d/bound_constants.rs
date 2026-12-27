@@ -1,4 +1,4 @@
-//! `WriteBoundConstantBuffer` of `video_core/engines/maxwell_3d.cpp` (1592-1763) of Lichii, with what it calls of
+//! `WriteBoundConstantBuffer` of `video_core/engines/maxwell_3d.cpp` (1592-1763) (upstream reference), with what it calls of
 //! `memory_manager.cpp` (`WriteConstantBufferData`, 968-1002): the constants of a list go to memory by the device address of
 //! their buffer, which is looked up once, and the ones that are there already change nothing.
 //

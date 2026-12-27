@@ -1,5 +1,5 @@
 //! Host capabilities that influence IR translation and optimization
-//! (ported from Lichii `host_translate_info.h`).
+//! (ported from upstream `host_translate_info.h`).
 
 /// Resolution scaling parameters used by `rescaling_pass`.
 #[derive(Debug, Clone, Copy, PartialEq)]

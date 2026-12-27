@@ -143,7 +143,7 @@ fn an_unknown_opcode_is_an_error() {
     assert_eq!((error.name, error.unknown), (Some("LDL"), 7 << 73));
 }
 
-/// The opcodes that Lichii's `lower_to_maxwell.h` has a case for.
+/// The opcodes that the reference `lower_to_maxwell.h` has a case for.
 #[test]
 fn everything_that_lichii_lowers_is_known() {
     const OPCODES: &str = include_str!("../../tests/isa/ampere-opcodes.txt");

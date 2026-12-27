@@ -1,6 +1,6 @@
 //! The system calls that wait and that end a wait: locks, condition variables, addresses and objects.
 //!
-//! What each does is Lichii's (`k_condition_variable.cpp`, `k_address_arbiter.cpp`, `k_synchronization_object.cpp`).
+//! What each does is the reference (`k_condition_variable.cpp`, `k_address_arbiter.cpp`, `k_synchronization_object.cpp`).
 //! All of it is done under the kernel's lock, so nothing comes between a look at a value and the wait for it.
 
 use nx2_mem::Atomic;

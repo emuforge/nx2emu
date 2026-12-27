@@ -1,4 +1,4 @@
-//! The renderer of Lichii, translated file by file from its C++ (GPL-3.0-or-later). Modules, types and functions have the
+//! The renderer (upstream reference), translated file by file from its C++ (GPL-3.0-or-later). Modules, types and functions have the
 //! names that they have there.
 // The shape and the names are those of the C++, with what nothing calls yet.
 #![allow(missing_docs, clippy::all, dead_code, unused_variables, non_camel_case_types)]
@@ -42,7 +42,7 @@ pub use share::{DmabufFrame, DmabufResult};
 pub use share::{Pictures, Shared, SharedBuffer, SharedPicture};
 
 /// Configures NVIDIA's shader disk cache environment variables before any Vulkan/GL driver loads
-/// (matching Lichii `main.cpp:SetUpNvidiaShaderDiskCache`). Respects user overrides if either
+/// (matching upstream `main.cpp:SetUpNvidiaShaderDiskCache`). Respects user overrides if either
 /// variable is already set. Must be called once at process startup before spawning threads.
 pub fn configure_nvidia_shader_disk_cache() {
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]

@@ -1,4 +1,4 @@
-//! The container against Lichii's fixtures, and against damage of every kind.
+//! The container against the reference fixtures, and against damage of every kind.
 
 use std::path::PathBuf;
 

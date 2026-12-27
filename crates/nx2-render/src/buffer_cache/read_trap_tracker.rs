@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/read_trap_tracker` (.h) of Lichii.
+//! `video_core/buffer_cache/read_trap_tracker` (.h) (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 

@@ -1,4 +1,4 @@
-//! The graphics thread in two halves (`GpuSplit` of Lichii). The front reads the command lists, runs macros and waits for
+//! The graphics thread in two halves (`GpuSplit` (upstream reference)). The front reads the command lists, runs macros and waits for
 //! semaphores, on the thread that has the channels. The back has the engines as they are for a draw and the renderer, on a
 //! thread of its own.
 //!
@@ -390,7 +390,7 @@ impl Split {
                     }
                 } else {
                     // Unaligned, page-crossing, or unmapped semaphore release falls back to
-                    // `NoteWrite` so `other_target` sees it too (Lichii `gpu_split.cpp:1105-1127`).
+                    // `NoteWrite` so `other_target` sees it too (upstream `gpu_split.cpp:1105-1127`).
                     let writes = &mut self.writes;
                     memory.for_each_submapped_device_range(at, size as usize, |place, len| {
                         writes.note(place, len as u64, position);

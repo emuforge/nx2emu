@@ -6,7 +6,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: MIT
 //
-// `Decode` and what is around it in `video_core/macro_turing.h` of Lichii, which has it from Mesa's `mme_tu104_sim.c` and
+// `Decode` and what is around it in `video_core/macro_turing.h` (upstream reference), which has it from Mesa's `mme_tu104_sim.c` and
 // `mme_tu104.c` (MIT).
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

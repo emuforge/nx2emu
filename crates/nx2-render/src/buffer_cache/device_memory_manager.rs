@@ -1,4 +1,4 @@
-//! What the caches use of `core/device_memory_manager` (.h, .inc) of Lichii, over the guest memory
+//! What the caches use of `core/device_memory_manager` (.h,.inc) (upstream reference), over the guest memory
 //! and the page tracker of `nx2-mem`.
 //!
 //! A device address below the end of memory is a physical one here. Those above it are of sparse
@@ -20,7 +20,7 @@ use nx2_types::PAddr;
 use super::nx2_fast_draw;
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGESIZE};
 
-/// What Lichii's memory tracker asks of the device memory manager.
+/// What the reference memory tracker asks of the device memory manager.
 pub trait DeviceTracker: Send + Sync {
     /// Adds `delta` (1 or -1) to the counts of the pages of sorted, disjoint ranges.
     fn update_pages_cached_batch(&self, ranges: &[(DAddr, usize)], delta: i32);
@@ -87,7 +87,7 @@ impl MaxwellDeviceMemoryManager {
     }
 
     /// Direct host pointer to a 4 KiB page of guest memory for per-slot page pointer caching
-    /// (matching Lichii `DeviceMemoryManager::GetPointer<u8>`).
+    /// (matching upstream `DeviceMemoryManager::GetPointer<u8>`).
     #[inline(always)]
     #[must_use]
     pub fn get_direct_page_ptr(&self, page_addr: DAddr) -> Option<*const u8> {
@@ -316,7 +316,7 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
             if page_start >= page_end {
                 continue;
             }
-            // Lichii `device_memory_manager.inc:972-992`: bridge small gaps of already-cached
+            // The upstream reference `device_memory_manager.inc:972-992`: bridge small gaps of already-cached
             // physically contiguous pages into a single `mprotect` call to slash TLB shootdowns.
             if delta > 0
                 && cache_bytes > 0

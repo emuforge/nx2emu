@@ -1,6 +1,6 @@
 //! Pixels out of ASTC blocks on the processor, to compare the card's program with.
 //!
-//! Only blocks with colours of 8 bits (the LDR profile). The base is Lichii's `video_core/textures/astc.cpp`, which began as
+//! Only blocks with colours of 8 bits (the LDR profile). The base is the reference `video_core/textures/astc.cpp`, which began as
 //! FasTC (The University of North Carolina at Chapel Hill, Apache-2.0). Names and sections are those of the Khronos Data
 //! Format Specification, "ASTC Compressed Texture Image Formats".
 

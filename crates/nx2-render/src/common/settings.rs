@@ -1,4 +1,4 @@
-//! `common/settings.h` and `common/settings.cpp` of Lichii: the settings that the renderer reads.
+//! `common/settings.h` and `common/settings.cpp` (upstream reference): the settings that the renderer reads.
 //!
 //! [`set_values`] takes those that a player can choose, when a renderer starts. None of them is `runtime_modifiable`
 //! in C++, so a change needs a new start. The others stay at the desktop's defaults.

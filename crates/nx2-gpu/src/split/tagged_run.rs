@@ -1,4 +1,4 @@
-//! A macro that is only followed, to see where some of its words go (`RunTagged` in `video_core/nx2_list_indirect.h` of Lichii).
+//! A macro that is only followed, to see where some of its words go (`RunTagged` in `video_core/nx2_list_indirect.h` (upstream reference)).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

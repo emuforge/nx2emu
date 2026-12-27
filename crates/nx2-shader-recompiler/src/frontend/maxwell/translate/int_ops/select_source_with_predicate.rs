@@ -1,6 +1,6 @@
 //! Maxwell `SEL` (select source with predicate) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/select_source_with_predicate.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/select_source_with_predicate.cpp`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{Pred, Reg, U32};

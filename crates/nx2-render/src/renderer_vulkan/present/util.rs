@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/present/util` (.h, .cpp) of Lichii.
+//! `video_core/renderer_vulkan/present/util` (.h,.cpp) (upstream reference).
 //!
 //! Left out, as only anti-aliasing, the upscalers, HDR output and the other scaling filters call them: `UploadImage` (util.cpp:75),
 //! `CreateWrappedFramebuffer` (253), `CreateWrappedSampler` (268), `CreateWrappedShaderModule` (291),

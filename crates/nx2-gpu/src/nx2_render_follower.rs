@@ -1,4 +1,4 @@
-//! `video_core/nx2_render_follower.h` of Lichii: lock-free SPSC packet ring from GPU back (E) to
+//! `video_core/nx2_render_follower.h` (upstream reference): lock-free SPSC packet ring from GPU back (E) to
 //! GPURender (R), with preallocated slots, cache-line isolated atomics, spin-then-park wakeups,
 //! and synchronous `lend` execution in `#![forbid(unsafe_code)]` Rust.
 //

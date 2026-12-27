@@ -1,6 +1,6 @@
 //! Pictures that a game makes for the display: the graphics server's memory and images.
 //!
-//! The commands and the 16 words that describe an image are from Lichii, which has them from what games send.
+//! The commands and the 16 words that describe an image are from the upstream reference, which has them from what games send.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -36,7 +36,7 @@ pub(crate) fn long(words: &[u32], at: usize) -> u64 {
 /// 64 bytes of a row, the format, and one of two kinds of blocks. The rest is 0.
 pub(crate) type Wish = [u32; 16];
 
-/// Pixel format of a Switch 2 video decoder image (Lichii `Nx2CalculateDecoderImageLayout`).
+/// Pixel format of a Switch 2 video decoder image (upstream `Nx2CalculateDecoderImageLayout`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VideoFormat {
     /// Two-plane NV12 (`wish[1]` = 1 or 4, CPU descriptor kind `0xa`).
@@ -99,7 +99,7 @@ impl Shape {
         Self { width, height, pitch, block_height_log2, bytes_per_pixel, size, alignment }
     }
 
-    /// An image for a movie (Lichii `Nx2CalculateDecoderImageLayout`): NV12 (1, 4), BGRA8 (2, 5),
+    /// An image for a movie (upstream `Nx2CalculateDecoderImageLayout`): NV12 (1, 4), BGRA8 (2, 5),
     /// or RGBA8 (3, 6, 10..=13), rows padded to 128, pitch aligned to 64, pool capped at 2 GiB.
     pub fn video(wish: &Wish, count: u32) -> Option<Self> {
         const MOST: u32 = 8192;
@@ -403,7 +403,7 @@ pub(crate) struct VideoImage {
 }
 
 /// Swizzles a pitch-linear 4-bpp image into Tegra 16-GOB block-linear (`block_height_log2 = 4`,
-/// 64-byte GOB width, 8 rows per GOB, matching Lichii `nx2_gsv.h` `SwizzleBlockLinear`).
+/// 64-byte GOB width, 8 rows per GOB, matching upstream `nx2_gsv.h` `SwizzleBlockLinear`).
 fn swizzle_block_linear_16gob(linear: &[u8], width: usize, height: usize, dst: &mut [u8]) {
     const GOB_WIDTH: usize = 64;
     const GOB_HEIGHT: usize = 8;

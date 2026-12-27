@@ -1,6 +1,6 @@
 //! Maxwell `LOP` and `LOP32I` (bitwise logic operation) instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/logic_operation.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/logic_operation.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan` of Lichii.
+//! `video_core/renderer_vulkan` (upstream reference).
 
 pub mod blit_image;
 pub mod fast_graphics_pipeline;

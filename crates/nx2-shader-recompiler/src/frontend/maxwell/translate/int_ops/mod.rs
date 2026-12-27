@@ -1,6 +1,6 @@
 //! Maxwell integer, bitfield, logic, shift, predicate, move, select, LEA, and video translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/`.
 
 mod bitfield_extract;
 mod bitfield_insert;

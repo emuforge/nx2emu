@@ -1,4 +1,4 @@
-//! `ldr:ro` and `ro:1`: dynamic NRO module loader (after Lichii `hle/service/ro/ro.cpp`).
+//! `ldr:ro` and `ro:1`: dynamic NRO module loader (after the reference `hle/service/ro/ro.cpp`).
 //!
 //! Supports both Switch 1 NRRs (hash list at offset 0x340) and Switch 2 NRRs with 3072-bit keys
 //! and signatures (hash list at offset 0x4c0).
@@ -11,7 +11,7 @@ use nx2_types::{PAGE_SIZE, ResultCode, VAddr};
 use crate::framework::{Answer, Call, Command, Interface, Out, done, real};
 use crate::saves::lock;
 
-/// RO module error codes (module 22, Lichii `ro_results.h`).
+/// RO module error codes (module 22, the upstream reference `ro_results.h`).
 mod codes {
     use nx2_types::ResultCode;
 
@@ -143,7 +143,7 @@ impl RoService {
             return Err(codes::INVALID_NRR.into());
         }
         // Switch 2 NRRs use 3072-bit keys/signatures, shifting hashes_offset/num_hashes to 0x4c0
-        // (Lichii `ro.cpp:361-368`). Try Switch 2 offset first when it fits, then fall back to 0x340.
+        // (upstream `ro.cpp:361-368`). Try Switch 2 offset first when it fits, then fall back to 0x340.
         let mut parsed = None;
         if nrr_size >= 0x4c8 {
             let mut fields = [0u8; 8];

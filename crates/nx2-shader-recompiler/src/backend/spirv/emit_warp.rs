@@ -1,4 +1,4 @@
-//! SPIR-V subgroup/warp, quad, swizzle-add, and derivative emitters (ported from Lichii `emit_spirv_warp.cpp`).
+//! SPIR-V subgroup/warp, quad, swizzle-add, and derivative emitters (ported from upstream `emit_spirv_warp.cpp`).
 
 use crate::backend::sirit::{Id, spv};
 use crate::backend::spirv::emit_context::EmitContext;

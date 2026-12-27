@@ -1,5 +1,5 @@
 //! Warp-synchronous shared memory ordering pass
-//! (ported from Lichii `ir_opt/warp_shared_order_pass.cpp`).
+//! (ported from upstream `ir_opt/warp_shared_order_pass.cpp`).
 
 use std::collections::HashMap;
 

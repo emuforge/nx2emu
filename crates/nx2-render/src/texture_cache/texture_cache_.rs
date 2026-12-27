@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/texture_cache.h` of Lichii.
+//! `video_core/texture_cache/texture_cache.h` (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
@@ -2098,7 +2098,7 @@ impl TextureCache {
     /// forces a collect.
     fn follow_device_memory_budget(&mut self, runtime: &mut Runtime<'_>) -> bool {
         let mut spill_collect = false;
-        // Switch 2 titles (native tiling) stream far more texture data than Eden's thresholds
+        // Switch 2 titles (native tiling) stream far more texture data than legacy Switch 1 thresholds
         // were tuned for: title 1's attract loop alone keeps ~5.3 GB resident, so the collector
         // sat in aggressive mode evicting decoded ASTC (and decoding it again). Total use is
         // measured from the driver, so collect only near the device budget instead.
@@ -2118,7 +2118,7 @@ impl TextureCache {
         }
         // Follow the driver's budget (re-read now and then): it shrinks when other programs use
         // VRAM (another game: 7.0 -> 6.4 GB), and collecting only past it means the driver pages
-        // textures out. It is also the room to use: Eden's device memory figure is capped near
+        // textures out. It is also the room to use: the conservative device memory figure is capped near
         // 7 GB, which on a 12 GB card (11.2 GB budget) kept title 1 evicting textures with 3 GB
         // unused. Both thresholds stay under it with a margin (1/8 of it, at most 1 GiB): past it
         // allocations fail and images end up unbacked (garbage textures), and Windows shrinks the
@@ -4693,7 +4693,7 @@ impl TextureCache {
 
     /// `PublishComputeCollisionImage` (texture_cache.h:2340-2361): queues a preemptive download
     /// when a compute dispatch writes a CPU-readable 256x256 pitch-linear `R16G16B16A16_SNORM`
-    /// height map, matching Lichii without waiting synchronously on the GPU.
+    /// height map, matching upstream without waiting synchronously on the GPU.
     pub fn publish_compute_collision_image_view(
         &mut self,
         runtime: &Runtime<'_>,

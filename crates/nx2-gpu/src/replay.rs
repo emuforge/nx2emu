@@ -18,7 +18,7 @@ use crate::space::{Memory, Space};
 use crate::trace::{BlobName, Record, TraceError, TraceLayer, TraceReader};
 
 /// Gigabytes of memory for each of the layouts that a recording can name. The last is that of a Switch 2, with 2 more
-/// that Lichii keeps for its own graphics service.
+/// that the upstream reference keeps for its own graphics service.
 const LAYOUTS: [u64; 5] = [4, 6, 8, 10, 14];
 
 struct Waiting {
@@ -40,7 +40,7 @@ pub struct Shown {
     pub ready: bool,
 }
 
-/// The base-2 logarithm of the height of a block of an image that is shown. The present record does not have it. Lichii
+/// The base-2 logarithm of the height of a block of an image that is shown. The present record does not have it. the upstream reference
 /// takes the image that was drawn at the address, and 4 when there is none, which is a guess there too.
 const BLOCK_HEIGHT: u32 = 4;
 

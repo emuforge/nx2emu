@@ -1,10 +1,10 @@
-//! The Vulkan Memory Allocator, as far as Lichii uses it.
+//! The Vulkan Memory Allocator, as far as the upstream reference uses it.
 //!
 //! SPDX-License-Identifier: MIT
 //!
 //! Source: Vulkan Memory Allocator 3.3.0, `vk_mem_alloc.h`
-//! (<https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator>), which Lichii links. All of this file is ported from
-//! there. Nothing in it is Lichii's: what Lichii builds on it is in `vulkan_memory_allocator.rs` (its
+//! (<https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator>), which the upstream reference links. All of this file is ported from
+//! there. Nothing in it is the reference: what the upstream reference builds on it is in `vulkan_memory_allocator.rs` (its
 //! `vulkan_memory_allocator.h` and `.cpp`). The license of the original, which goes for this port:
 //!
 //! ```text
@@ -29,8 +29,8 @@
 //! THE SOFTWARE.
 //! ```
 //!
-//! Names are the library's without `Vma` and `vma`. It is the library as Lichii builds it: Vulkan 1.1 or later with the default
-//! macros, so with no debug margin. Left out is what Lichii does not use: virtual blocks, the linear algorithm, defragmentation,
+//! Names are the library's without `Vma` and `vma`. It is the library as the upstream reference builds it: Vulkan 1.1 or later with the default
+//! macros, so with no debug margin. Left out is what the upstream reference does not use: virtual blocks, the linear algorithm, defragmentation,
 //! the strategies MIN_TIME and MIN_OFFSET, the usages that are not `UNKNOWN` or `AUTO_PREFER_*`, lazily allocated, external and
 //! aliased memory, priorities, host allocation callbacks, names, validation, corruption detection and the JSON dump.
 
@@ -2104,7 +2104,7 @@ impl Allocator {
         Ok(allocation.mapped_data())
     }
 
-    /// `vmaUnmapMemory`. The library asserts that `vmaMapMemory` was called before. Lichii's `MemoryCommit` also comes here for
+    /// `vmaUnmapMemory`. The library asserts that `vmaMapMemory` was called before. the reference `MemoryCommit` also comes here for
     /// memory that was only made mapped: it stays so until it is freed.
     pub fn unmap_memory(&self, allocation: &mut Allocation) {
         if allocation.map_count == 0 {
@@ -2216,7 +2216,7 @@ impl Allocator {
         size: vk::DeviceSize,
     ) {
         if let Some(range) = self.get_flush_or_invalidate_range(allocation, offset, size) {
-            // SAFETY: the memory is mapped, and the range lies in it. Lichii does not look at the result.
+            // SAFETY: the memory is mapped, and the range lies in it. the upstream reference does not look at the result.
             let _ = unsafe { self.dld.device.flush_mapped_memory_ranges(&[range]) };
         }
     }

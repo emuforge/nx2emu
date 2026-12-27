@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `video_core/renderer_vulkan/framebuffer_limits.h` of Lichii.
+//! `video_core/renderer_vulkan/framebuffer_limits.h` (upstream reference).
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FramebufferSize {

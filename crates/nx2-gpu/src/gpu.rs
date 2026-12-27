@@ -294,7 +294,7 @@ pub struct Shared {
     pub stopped: Option<String>,
     /// Semaphores that are kept twice, and the channels that wait for one.
     pub semaphores: Arc<Semaphores>,
-    /// Compute launches that wait for others, for a renderer that is written after Lichii's.
+    /// Compute launches that wait for others, for a renderer that is written after the reference's.
     pub(crate) native_qmd: NativeQmdScheduler,
     /// The macros of the 3D class and of the compute class.
     pub(crate) macros: [Macros; 2],
@@ -376,7 +376,7 @@ impl Shared {
         fill(page, at, out, |id| self.syncpoints.value(id))
     }
 
-    /// Reads memory once the renderer's work before is in it. For a renderer that is not written after Lichii's.
+    /// Reads memory once the renderer's work before is in it. For a renderer that is not written after the reference's.
     pub(crate) fn read(&mut self, number: u32, at: u64, out: &mut [u8]) -> bool {
         let is_mapped = self.read_now(number, at, out);
         let Some(space) = self.spaces.get(&number).filter(|_| self.busy) else { return is_mapped };
@@ -778,7 +778,7 @@ impl Gpu {
         channels.filter_map(front).min()
     }
 
-    /// Puts a part of a recorded state back. The kinds and their contents are Lichii's (`docs/hw/graphics.md`).
+    /// Puts a part of a recorded state back. The kinds and their contents are the reference (`docs/hw/graphics.md`).
     ///
     /// # Errors
     /// When it does not have the size or the channel that it has to have.
@@ -806,7 +806,7 @@ impl Gpu {
                 to.engines.maxwell_dma.regs.sync_legacy_origins();
                 to.engines.kepler_memory.regs[..0x7f].copy_from_slice(&all[19 + 0x800..][..0x7f]);
                 to.engines.puller[..0x40].copy_from_slice(&all[host..][..0x40]);
-                // Lichii has the numbers of older classes for some, with the same uses.
+                // The upstream reference has the numbers of older classes for some, with the same uses.
                 for (bound, class) in to.dma_pusher.subchannels.iter_mut().zip(&all[host + 0x105..])
                 {
                     *bound = Subchannel::of(*class).unwrap_or_default();
@@ -842,7 +842,7 @@ impl Gpu {
                 maxwell_3d.dirty.flags.fill(true);
                 nx2_fast_draw::break_(Reason::TickWork, 0);
                 maxwell_3d.execute_on = all[45196 / 4 - 1] & 0xff != 0;
-                // The groups of constant buffers are all 0 in a recording of Lichii's.
+                // The groups of constant buffers are all 0 in a recording (upstream reference)'s.
                 let registers = maxwell_3d.regs.reg_array_mut();
                 if (0..6).all(|pipeline| registers[0x804 + pipeline * 16] == 0) {
                     bind_stages(registers);
@@ -1063,7 +1063,7 @@ impl Context<'_> {
         }
     }
 
-    /// Says so when a method is not in the class's header, or is one that Lichii only stores.
+    /// Says so when a method is not in the class's header, or is one that the upstream reference only stores.
     pub(crate) fn named(&mut self, class: Class, method: usize) {
         if method == REPORT_SEMAPHORE_EXECUTE && matches!(class, Class::Threed | Class::Compute) {
             self.shared.missing("semaphores that the methods 0x56 to 0x5a release");
@@ -1436,7 +1436,7 @@ pub(crate) mod tests {
         let change = send(0, 0x646, &[1]);
         list(&mut gpu, 1, &[bind(), draw(0), draw(1), draw(1), change, draw(1), draw(0)]);
         let instances: Vec<_> = draws(&calls).iter().map(|it| (it.2, it.3, it.4)).collect();
-        // The first instance is drawn at once, and once more with those behind it, as in Lichii.
+        // The first instance is drawn at once, and once more with those behind it, as in the upstream reference.
         assert_eq!(
             instances,
             [(0, 1, Dirty::ALL), (0, 3, Dirty(0)), (3, 1, Dirty::RASTERIZER), (0, 1, Dirty(0))]

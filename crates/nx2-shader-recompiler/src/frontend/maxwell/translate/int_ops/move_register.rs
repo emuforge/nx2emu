@@ -1,6 +1,6 @@
 //! Maxwell `MOV` and `MOV32I` (move register) instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/move_register.cpp`,
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/move_register.cpp`,
 //! including Switch 2 native high-register bank copy encoding in `MOV_reg`.
 
 use crate::environment::Environment;
@@ -17,7 +17,7 @@ fn mov<E: Environment + ?Sized>(
     let dest_reg = Reg::from_u32(bits(insn, 0, 8) as u32);
     let mask = if is_mov32i { bits(insn, 12, 4) } else { bits(insn, 39, 4) };
     if mask != 0xf && mask != 0x1 {
-        // Masked MOV is stubbed matching Lichii's warning and early return.
+        // Masked MOV is stubbed matching upstream warning and early return.
         return;
     }
     v.set_x(dest_reg, src);

@@ -1,5 +1,5 @@
 //! `bsd:u`: offline sockets, eventfds with blocking `Poll`, and Switch 2 `CreateNoSfEventFdPair`
-//! (after Lichii `service/sockets/bsd.cpp`).
+//! (after the reference `service/sockets/bsd.cpp`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex};

@@ -1,4 +1,4 @@
-//! `video_core/textures/bcn` (.h and .cpp) of Lichii, with the part of `externals/stb/stb_dxt` (.h and .cpp) that it
+//! `video_core/textures/bcn` (.h and.cpp) (upstream reference), with the part of `externals/stb/stb_dxt` (.h and.cpp) that it
 //! calls.
 //!
 //! SPDX-FileCopyrightText: fabian "ryg" giesen

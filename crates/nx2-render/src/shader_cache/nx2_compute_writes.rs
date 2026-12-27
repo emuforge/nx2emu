@@ -1,4 +1,4 @@
-//! `video_core/nx2_compute_writes.h` of Lichii: which storage buffers a compute program writes, for the compute engine
+//! `video_core/nx2_compute_writes.h` (upstream reference): which storage buffers a compute program writes, for the compute engine
 //! (`engines/kepler_compute.cpp:2748`), which places a dispatch by them before its pipeline is looked up.
 //!
 //! C++ writes a slot under a sequence number, as the split's threads share the table. A lock for each set does it here.

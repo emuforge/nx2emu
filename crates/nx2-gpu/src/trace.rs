@@ -1,4 +1,4 @@
-//! Reads Lichii's recordings of graphics work (`.lxtrace`, versions 1 and 2): what its graphics processor took in, in
+//! Reads the reference recordings of graphics work (`.lxtrace`, versions 1 and 2): what its graphics processor took in, in
 //! order, after a snapshot. `docs/hw/graphics.md` has the format.
 
 use std::fmt;
@@ -78,7 +78,7 @@ pub struct Submit {
 
 /// An image of a present. Its address is one of the device, not of a graphics address space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(missing_docs, reason = "the names are Lichii's")]
+#[expect(missing_docs, reason = "the names are the reference")]
 pub struct TraceLayer {
     pub address: u64,
     pub offset: u32,

@@ -1,4 +1,4 @@
-//! `video_core/shader_cache_v2/payload_io.h` of Lichii: record payloads, values in little endian order, back to back.
+//! `video_core/shader_cache_v2/payload_io.h` (upstream reference): record payloads, values in little endian order, back to back.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

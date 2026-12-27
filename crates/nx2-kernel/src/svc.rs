@@ -349,7 +349,7 @@ impl Machine {
             x[4] as i32,
             core,
         )?;
-        // It takes over how numbers are rounded, and the flags (Lichii, `KThread::CloneFpuStatus`).
+        // It takes over how numbers are rounded, and the flags (upstream `KThread::CloneFpuStatus`).
         let parent = self.threads.get(current).context.as_ref().expect("it is off its core");
         let (fpcr, fpsr) = (parent.fpcr, parent.fpsr);
         let context = self.threads.get_mut(id).context.as_mut().expect("it does not run");

@@ -1,5 +1,5 @@
 //! Top-level SPIR-V module emission, opcode dispatch, entry points, and capabilities
-//! (ported from Lichii `emit_spirv.{h,cpp}`).
+//! (ported from upstream `emit_spirv.{h,cpp}`).
 
 use std::mem::{offset_of, size_of};
 

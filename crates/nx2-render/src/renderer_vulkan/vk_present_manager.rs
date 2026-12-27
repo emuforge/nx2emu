@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_present_manager` (.h, .cpp) of Lichii: the frames that pictures are put together in.
+//! `video_core/renderer_vulkan/vk_present_manager` (.h,.cpp) (upstream reference): the frames that pictures are put together in.
 //!
 //! There is no swapchain: a front end takes the picture out of the frame, as pixels or through [`crate::share`]. A frame is
 //! shown until the next one is presented, and is free then. What the scheduler's ticks say stands for the `present_done`

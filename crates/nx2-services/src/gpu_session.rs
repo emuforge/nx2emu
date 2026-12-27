@@ -1,6 +1,6 @@
 //! The graphics server's session for the graphics processor: 497 of the server gives it.
 //!
-//! Its numbers and meanings are Lichii's, mostly guesses.
+//! Its numbers and meanings are the reference, mostly guesses.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -154,7 +154,7 @@ impl GpuSession {
     /// A region of a space, for memory that the game puts there with 216. What it leaves out reads as zero: a texture of
     /// which only a part is there.
     ///
-    /// Word 5 has flags that differ between regions. As in Lichii, one with 0x200 takes 216, and one without keeps memory of
+    /// Word 5 has flags that differ between regions. As in the upstream reference, one with 0x200 takes 216, and one without keeps memory of
     /// its own, where 216 does nothing but for a map of a whole region ([`crate::sparse`]). A region has a range of device
     /// addresses from here to 215, and gets memory behind it, block by block, for what the graphics processor writes there
     /// before the first tile.
@@ -244,7 +244,7 @@ impl GpuSession {
     fn addresses(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u64(1).u64(FIRST).u64(END - FIRST).reply()
     }
-    /// Firmware commands without a known meaning: logged once and answered with zeros (Lichii `StubReplyZeroed`).
+    /// Firmware commands without a known meaning: logged once and answered with zeros (upstream `StubReplyZeroed`).
     fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
         let command = call.request.command;
         call.journal

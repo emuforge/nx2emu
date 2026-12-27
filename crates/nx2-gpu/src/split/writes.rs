@@ -1,5 +1,5 @@
 //! What the work that the back has still to do writes to memory, so that the front waits for this work alone before it reads
-//! (`GpuSplit::NoteWrite`, `WaitForWrites`, `NoteSemaphoreWrite`, `NotePlacedWriter` in `video_core/gpu_split` of Lichii).
+//! (`GpuSplit::NoteWrite`, `WaitForWrites`, `NoteSemaphoreWrite`, `NotePlacedWriter` in `video_core/gpu_split` (upstream reference)).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -630,7 +630,7 @@ impl Writes {
     ) {
         let word = at & !3;
         if map.len() >= *limit {
-            // Adaptive threshold (Lichii `gpu_split.cpp:731-741`): avoids O(N^2) full-map scans
+            // Adaptive threshold (upstream `gpu_split.cpp:731-741`): avoids O(N^2) full-map scans
             // on every insert when more than `SEMAPHORES` fenced writes remain in flight.
             map.retain(|_, w| !Self::in_memory(*w, ran, fenced_landed));
             *limit = SEMAPHORES.max(map.len().saturating_mul(2));
@@ -642,7 +642,7 @@ impl Writes {
         };
         if !write.fenced && (has_pending_fenced(map) || has_pending_fenced(other)) {
             // An earlier fenced release (direct or mirrored) may land after an immediate write:
-            // mark unknown and fenced (Lichii `gpu_split.cpp:723-786`).
+            // mark unknown and fenced (upstream `gpu_split.cpp:723-786`).
             map.insert(
                 word,
                 SemaphoreWrite {
@@ -837,7 +837,7 @@ mod tests {
             (7, 7)
         );
         // NoteWrite > 16 MiB notes unplaced memory writes; NotePlacedWriter tracks command-list
-        // writers separately (Lichii `gpu_split.cpp:1089`).
+        // writers separately (upstream `gpu_split.cpp:1089`).
         let mut writes = Writes::default();
         writes.note(0, 0x1000_0000, 6);
         writes.note_place(0, 0x1000_0000, 6, 0);
@@ -853,7 +853,7 @@ mod tests {
         let mut writes = Writes::default();
         writes.note_place(0x1000, 0x100, 3, 0);
         writes.note_sync(4);
-        // Placed writers are 4 KiB page-aligned (Lichii `gpu_split.cpp:1205, 1273`), so any
+        // Placed writers are 4 KiB page-aligned (upstream `gpu_split.cpp:1205, 1273`), so any
         // offset on page 0x1000 overlaps while page 0x2000 does not.
         assert_eq!((writes.list_target(0x10f0, 0x20, 0), writes.list_target(0x2000, 4, 0)), (3, 0));
         assert_eq!(writes.list_target(0x1100, 4, 0), 3);

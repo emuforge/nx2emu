@@ -1,4 +1,4 @@
-//! Dead code elimination pass (ported from Lichii `ir_opt/dead_code_elimination_pass.cpp`).
+//! Dead code elimination pass (ported from upstream `ir_opt/dead_code_elimination_pass.cpp`).
 
 use crate::frontend::ir::program::Program;
 

@@ -1,7 +1,7 @@
 //! Maxwell single-precision (`F32`) comparison and predicate translators:
 //! `FCMP`, `FSET`, and `FSETP`.
 //!
-//! Ported 1:1 from Lichii `floating_point_compare.cpp`,
+//! Ported 1:1 from the upstream reference `floating_point_compare.cpp`,
 //! `floating_point_compare_and_set.cpp`, and `floating_point_set_predicate.cpp`.
 
 use crate::environment::Environment;

@@ -1,4 +1,4 @@
-//! SSA IR optimization and lowering passes (ported 1:1 from Lichii `ir_opt/`).
+//! SSA IR optimization and lowering passes (ported 1:1 from the upstream reference `ir_opt/`).
 
 pub mod collect_shader_info_pass;
 pub mod conditional_barrier_pass;

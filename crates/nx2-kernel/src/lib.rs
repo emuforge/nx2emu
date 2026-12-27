@@ -45,7 +45,7 @@ use threads::Threads;
 /// The console's cores, and the threads of the host that run them.
 pub const CORES: usize = 6;
 
-/// How much main memory to give a kernel. The console has 12 GiB. Lichii adds 8 GiB for what the console keeps in a
+/// How much main memory to give a kernel. The console has 12 GiB. the upstream reference adds 8 GiB for what the console keeps in a
 /// graphics server's part (row N80). A page takes no memory of the host before it is written.
 pub const MEMORY_SIZE: u64 = 20 << 30;
 

@@ -1,4 +1,4 @@
-//! `DECLARE_ENUM_FLAG_OPERATORS` of `common/common_funcs.h` of Lichii.
+//! `DECLARE_ENUM_FLAG_OPERATORS` of `common/common_funcs.h` (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-FileCopyrightText: 2013 Dolphin Emulator Project

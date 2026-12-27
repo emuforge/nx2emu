@@ -1,4 +1,4 @@
-//! TrueType glyph merger for Switch 2 built-in fonts (after Lichii `font_merge.cpp`).
+//! TrueType glyph merger for Switch 2 built-in fonts (after the reference `font_merge.cpp`).
 //!
 //! Switch 2 titles look up controller button icons (`0xE0A0..=0xE0F0`) in the standard font
 //! (type 0), whereas Switch 1 places them in the extension font (type 5). This merges simple

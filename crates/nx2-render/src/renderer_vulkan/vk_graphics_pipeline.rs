@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_graphics_pipeline` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_graphics_pipeline` (.h and.cpp) (upstream reference).
 //!
 //! What the build job or a recorded command uses of the pipeline lies in [`Shared`], as they may outlive the call that made
 //! them. `Configure` gets what the C++ class refers to with each call, and the engines with it. The descriptor allocators are
@@ -1714,7 +1714,7 @@ struct ComputedHandles {
 }
 
 /// One constant-buffer slice snapshotted into `RenderInlineRing` on `GPUBack` for deferred handle
-/// reading on `GPURender` (`BackHalf::InlineCbufSlice` in Lichii).
+/// reading on `GPURender` (`BackHalf::InlineCbufSlice` in the upstream reference).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InlineCbufSlice {
     pub gpu_begin: GPUVAddr,

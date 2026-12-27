@@ -1,7 +1,7 @@
 //! The macro engine of Turing and later: small programs that turn a few parameters into many methods.
 //!
 //! An instruction has 96 bits: two operations on 24 registers, and two outputs. What they do is from Mesa's simulator
-//! (`mme_tu104_sim.c`, MIT), as Lichii has it (`macro_turing.h`). [`nx2_jit::macros`] takes them apart and compiles them;
+//! (`mme_tu104_sim.c`, MIT), as the upstream reference has it (`macro_turing.h`). [`nx2_jit::macros`] takes them apart and compiles them;
 //! this is the interpreter, for hosts that nothing is compiled for, and for tests. As in compiled code, a register that a
 //! macro did not write is 0.
 
@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
 
     #[test]
     fn loads_go_on_behind_what_a_read_of_memory_added() {
-        // From native_macro_fifo.cpp of Lichii: the first parameter goes to 0x158, which adds one, and the next two out.
+        // From native_macro_fifo.cpp (upstream reference): the first parameter goes to 0x158, which adds one, and the next two out.
         let send = |method, end| Make {
             end,
             lanes: [(0, 24, 24, 24, method), IDLE.lanes[1]],

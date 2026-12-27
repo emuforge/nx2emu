@@ -1,6 +1,6 @@
 //! Maxwell `CSET` and `CSETP` (condition code set) instruction translators.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/condition_code_set.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/condition_code_set.cpp`.
 
 use crate::environment::Environment;
 use crate::frontend::ir::{FlowTest, Pred, Reg};

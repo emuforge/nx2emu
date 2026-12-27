@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Makes the .spv files beside the sources, with glslangValidator and the flags of Lichii's host_shaders/CMakeLists.txt.
+# Makes the.spv files beside the sources, with glslangValidator and the flags (upstream reference)'s host_shaders/CMakeLists.txt.
 # With --check it only compares them.
 set -euo pipefail
 cd "$(dirname "$0")"

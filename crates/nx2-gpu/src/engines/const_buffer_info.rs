@@ -1,4 +1,4 @@
-//! `video_core/engines/const_buffer_info.h` of Lichii.
+//! `video_core/engines/const_buffer_info.h` (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later

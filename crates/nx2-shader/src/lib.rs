@@ -150,7 +150,7 @@ pub trait Environment {
     fn attribute(&mut self, _location: u32) -> TexelKind {
         TexelKind::Float
     }
-    /// Whether the vertex attribute at a location is read from a buffer. One that is not is 0, 0, 0 and 1. After Lichii.
+    /// Whether the vertex attribute at a location is read from a buffer. One that is not is 0, 0, 0 and 1. after the reference.
     fn has_attribute(&mut self, _location: u32) -> bool {
         true
     }
@@ -160,7 +160,7 @@ pub trait Environment {
     }
     /// For a vertex program: the generic outputs that the pixel program has interpolated in proportion on the screen, a bit for
     /// each location. They are written times the position's w. That needs a pixel program with
-    /// [`Environment::undoes_w`]. A corner behind the camera is then cut off without an error, as in Lichii.
+    /// [`Environment::undoes_w`]. A corner behind the camera is then cut off without an error, as in the upstream reference.
     fn times_w(&self) -> u32 {
         0
     }
@@ -247,7 +247,7 @@ pub struct HostProfile {
     pub special_floats_kept: bool,
     /// Small numbers, and roundings other than to the nearest, are those of the console in every bit. That takes many
     /// operations for each of the console's. Without it, a sum or a product is one operation of the host, roundings are to
-    /// the nearest (as in Lichii), and small numbers are zero in the whole program when any instruction says so (Lichii
+    /// the nearest, and small numbers are zero in the whole program when any instruction says so (the upstream reference
     /// leaves that case to the host).
     pub exact_floats: bool,
     /// What a storage buffer's start has to be a multiple of, a power of two. 0 is 1.
@@ -353,7 +353,7 @@ pub struct Translation {
     pub reads_rescaling: bool,
     /// The program reads the size of the render area: four floats at
     /// [`HostProfile::push_constants_at`], its width, its height, 0 and
-    /// 0. The words of [`Rescaling`] are at the same place, as in Lichii, so a program with both has wrong bits for its textures.
+    /// 0. The words of [`Rescaling`] are at the same place, as in the upstream reference, so a program with both has wrong bits for its textures.
     pub reads_render_area: bool,
     /// Blocks that run in a loop with a switch, as their control flow has no structure. 0 when it has one.
     pub unstructured_blocks: u32,

@@ -1,7 +1,7 @@
 //! Maxwell floating-point and integer conversion instruction translators:
 //! `F2F`, `F2I`, and `I2F`.
 //!
-//! Ported 1:1 from Lichii `floating_point_conversion_floating_point.cpp`,
+//! Ported 1:1 from the upstream reference `floating_point_conversion_floating_point.cpp`,
 //! `floating_point_conversion_integer.cpp`, and `integer_floating_point_conversion.cpp`.
 
 use crate::environment::Environment;

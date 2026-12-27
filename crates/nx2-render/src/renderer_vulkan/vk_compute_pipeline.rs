@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_compute_pipeline` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_compute_pipeline` (.h and.cpp) (upstream reference).
 //!
 //! What a job or a recorded command uses of the pipeline lies in [`Shared`], as they may outlive the call that made them.
 //! `Configure` gets what the C++ class refers to with each call. The descriptor allocator is made at the first dispatch that

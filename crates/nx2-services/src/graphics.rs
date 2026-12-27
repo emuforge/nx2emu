@@ -1,6 +1,6 @@
 //! The Switch 2's graphics server, as far as its syncpoints. `ISelfController` 2000 gives a session with it.
 //!
-//! All of it rests on Lichii, whose own notes call most names and meanings guesses.
+//! All of it rests on the upstream reference, whose own notes call most names and meanings guesses.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -247,7 +247,7 @@ impl GraphicsServer {
     fn nothing(&mut self, _: &mut Call<'_>) -> Answer {
         done()
     }
-    /// Firmware commands without a known meaning: logged once and answered with zeros (Lichii `StubReplyZeroed`).
+    /// Firmware commands without a known meaning: logged once and answered with zeros (upstream `StubReplyZeroed`).
     fn unknown(&mut self, call: &mut Call<'_>) -> Answer {
         let command = call.request.command;
         call.journal.once(format!("graphics server {command}: not known, answered with zeros"));
@@ -264,7 +264,7 @@ impl GraphicsServer {
     fn features(&mut self, call: &mut Call<'_>) -> Answer {
         Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
     }
-    /// One bit of session state, clear (after Lichii `nx2_gsv.h`).
+    /// One bit of session state, clear (after the reference `nx2_gsv.h`).
     fn session_flag(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u32(0).reply()
     }
@@ -370,7 +370,7 @@ impl GraphicsServer {
         Out::new().u32(self.images.add_video(wish, count, memory)?).reply()
     }
     /// How the game's processor reads a decoder image (961): kind 0xa NV12 (two planes), 0x9 BGRA8,
-    /// or 0x8 RGBA8 (single plane), matching Lichii `GetCpuUserImageDescriptor`.
+    /// or 0x8 RGBA8 (single plane), matching upstream `GetCpuUserImageDescriptor`.
     fn video_descriptor_words(image: &crate::images::VideoImage) -> [u32; 32] {
         let pitch = image.shape.pitch as u32;
         let mut words = [0u32; 32];
@@ -387,7 +387,7 @@ impl GraphicsServer {
         let image = self.images.video(call.params().u32()?)?;
         Self::video_descriptor_words(&image).into_iter().fold(Out::new(), Out::u32).reply()
     }
-    /// Feature CPU image descriptor (361, 861): decoder descriptor if video image, else 32 zeroed words (Lichii `GetCpuImageDescriptor`).
+    /// Feature CPU image descriptor (361, 861): decoder descriptor if video image, else 32 zeroed words (upstream `GetCpuImageDescriptor`).
     fn describe_feature_image(&mut self, call: &mut Call<'_>) -> Answer {
         let id = call.params().u32()?;
         let words = self
@@ -442,7 +442,7 @@ impl GraphicsServer {
     }
 
     /// Descriptor reply for a decoder image (911) in `MapNativeImage` (426) and `QueryNativeImage`
-    /// (428), matching Lichii `Nx2NativeObjects::QueryMappedImage`.
+    /// (428), matching upstream `Nx2NativeObjects::QueryMappedImage`.
     fn describe_video_mapped(
         image: &crate::images::VideoImage,
         address: u64,
@@ -674,7 +674,7 @@ impl Interface for GraphicsServer {
     }
 }
 
-/// `nx2:gpu_time`, handed out by `gsv` 1121 (Lichii `INx2GpuTimeSession`).
+/// `nx2:gpu_time`, handed out by `gsv` 1121 (upstream `INx2GpuTimeSession`).
 pub struct GpuTimeSession;
 
 impl GpuTimeSession {
@@ -695,7 +695,7 @@ impl Interface for GpuTimeSession {
     ];
 }
 
-/// `nx2:camera`, handed out by `gsv` 602 (Lichii `INx2CameraSession`, speaks CMIF).
+/// `nx2:camera`, handed out by `gsv` 602 (upstream `INx2CameraSession`, speaks CMIF).
 #[derive(Default)]
 pub struct CameraSession {
     event: Option<EventId>,
@@ -730,7 +730,7 @@ impl Interface for CameraSession {
     }
 }
 
-/// `nx2:chat:gsv`, handed out by `gsv` 1202 (Lichii `INx2ChatGsvSession`).
+/// `nx2:chat:gsv`, handed out by `gsv` 1202 (upstream `INx2ChatGsvSession`).
 #[derive(Default)]
 pub struct ChatGsvSession {
     events: Events<u32>,
@@ -779,7 +779,7 @@ impl SyncpointSession {
     fn handshake(&mut self, call: &mut Call<'_>) -> Answer {
         Out::new().bytes(8, &call.params().bytes::<8>(8)?).reply()
     }
-    /// The driver takes only a number below 0x400. 32 is Lichii's.
+    /// The driver takes only a number below 0x400. 32 is the reference.
     fn count(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u32(32).reply()
     }

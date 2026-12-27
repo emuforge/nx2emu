@@ -235,7 +235,7 @@ fn effect(n: &[u32], sum: &mut Sum) {
     }
 }
 
-/// `tests/reference/reference.sh` made the file, by running Lichii's own files on the same made-up data.
+/// `tests/reference/reference.sh` made the file, by running the reference's own files on the same made-up data.
 #[test]
 fn the_samples_are_those_of_the_base() {
     let mut wrong = String::new();

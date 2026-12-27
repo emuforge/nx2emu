@@ -1,4 +1,4 @@
-//! `video_core/shader_environment` (.h and .cpp) of Lichii, with `shader_recompiler/{environment.h, program_header.h}`.
+//! `video_core/shader_environment` (.h and.cpp) (upstream reference), with `shader_recompiler/{environment.h, program_header.h}`.
 //!
 //! Every program is one of the console's own, so what only Maxwell code needs is not here: `TryFindSize`, `CalculateHash`,
 //! instructions outside of the captured code, and `TranslateProgramAddress`, as nx2-shader finds indirect branches itself.
@@ -184,7 +184,7 @@ impl OutputTopology {
     pub const TriangleStrip: Self = Self(7);
 }
 
-/// `Shader::ProgramHeader`. The console's has 32 words, of which Lichii keeps the 20 that Maxwell code has too.
+/// `Shader::ProgramHeader`. The console's has 32 words, of which the upstream reference keeps the 20 that Maxwell code has too.
 ///
 /// Documentation in:
 /// <http://download.nvidia.com/open-gpu-doc/Shader-Program-Header/1/Shader-Program-Header.html>
@@ -263,7 +263,7 @@ pub trait Environment {
     fn read_instruction(&mut self, address: u32) -> ShaderResult<u64>;
 
     /// Translates a native Ampere branch target byte offset into its lowered Maxwell code offset
-    /// via the appended native address map (Lichii `Environment::TranslateProgramAddress`).
+    /// via the appended native address map (upstream `Environment::TranslateProgramAddress`).
     fn translate_program_address(&self, address: u32) -> ShaderResult<u32> {
         Ok(address)
     }
@@ -1629,7 +1629,7 @@ impl ComputeEnvironment {
                 read_native_guard_constant(kepler_compute, gpu_memory, bank, offset)
             },
         )?;
-        // Match Lichii ComputeEnvironment: lowered native code begins with the 80-byte Maxwell SPH.
+        // Match the upstream reference ComputeEnvironment: lowered native code begins with the 80-byte Maxwell SPH.
         generic.base.start_address =
             nx2_shader_recompiler::program_header::ProgramHeader::SIZE_BYTES as u32;
         Ok(Self { generic, kepler_compute })

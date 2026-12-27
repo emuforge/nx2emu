@@ -1,4 +1,4 @@
-//! `video_core/engines` of Lichii: the classes that command lists are for.
+//! `video_core/engines` (upstream reference): the classes that command lists are for.
 
 pub mod const_buffer_info;
 pub mod draw_manager;

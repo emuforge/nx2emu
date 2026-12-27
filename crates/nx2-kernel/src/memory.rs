@@ -1,6 +1,6 @@
 //! A process's memory: its regions, what is mapped, and the system calls that change it.
 //!
-//! The regions' sizes and the checks are Lichii's (`k_address_space_info.cpp`, `k_page_table_base.cpp`). Where the
+//! The regions' sizes and the checks are the reference (`k_address_space_info.cpp`, `k_page_table_base.cpp`). Where the
 //! regions are is random on the console. Here it is always the same, so that a run can be repeated.
 
 use std::ops::Range;
@@ -20,11 +20,11 @@ const GIB: u64 = 1 << 30;
 pub const BITS: u32 = 39;
 /// Application pool reported via `GetInfo(6)`/`GetInfo(21)` (9809 MiB base + 1152 MiB headroom, game-agnostic).
 pub const APPLICATION_POOL: u64 = (9809 + 1152) * MIB;
-/// Switch 2 remote memory reported via `GetInfo(31)` (Lichii `Nx2RemoteMemorySize`, game-agnostic).
+/// Switch 2 remote memory reported via `GetInfo(31)` (upstream `Nx2RemoteMemorySize`, game-agnostic).
 pub const REMOTE_MEMORY_SIZE: u64 = 512 * MIB;
 /// Total physical pool backing both the application and its Switch 2 remote memory.
 pub const TOTAL_APPLICATION_POOL: u64 = APPLICATION_POOL + REMOTE_MEMORY_SIZE;
-/// Where the first module goes. The addresses from 128 MiB on are allowed, and Lichii leaves some free before it.
+/// Where the first module goes. The addresses from 128 MiB on are allowed, and the upstream reference leaves some free before it.
 pub const CODE_START: u64 = 2 * GIB;
 /// The heap grows and shrinks by this.
 const HEAP_STEP: u64 = 2 * MIB;

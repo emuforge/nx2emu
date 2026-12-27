@@ -1,4 +1,4 @@
-//! `video_core/rasterizer_interface.h` of Lichii.
+//! `video_core/rasterizer_interface.h` (upstream reference).
 //!
 //! There is one rasterizer, so its functions are those of `RasterizerVulkan` itself and not of a trait: what is here are the
 //! types of the interface.

@@ -1,4 +1,4 @@
-//! Symbolic upper bound on storage buffer writes (ported from Lichii `storage_write_extent.h`).
+//! Symbolic upper bound on storage buffer writes (ported from upstream `storage_write_extent.h`).
 
 /// How far a program's stores and atomics to one storage buffer can reach, in bytes past the
 /// pointer read from its constant buffer.

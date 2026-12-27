@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/present/layer` (.h, .cpp) of Lichii.
+//! `video_core/renderer_vulkan/present/layer` (.h,.cpp) (upstream reference).
 //!
 //! Left out: the upscalers (layer.cpp:74-85, 197-216), anti-aliasing (137-139, 176-185, 282-304), post-processing (141,
 //! 186-196, 307-344), HDR output (`PrepareDirectSource` 91-117, 155-172), and `is_applet` (132-135), which only those read.

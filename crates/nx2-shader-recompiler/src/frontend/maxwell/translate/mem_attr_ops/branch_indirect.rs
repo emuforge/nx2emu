@@ -1,6 +1,6 @@
 //! Maxwell indirect branch translators (`BRX`, `JMX`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/branch_indirect.cpp`.
 
 use crate::environment::Environment;

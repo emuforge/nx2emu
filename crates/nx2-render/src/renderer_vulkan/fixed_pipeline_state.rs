@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/fixed_pipeline_state` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/fixed_pipeline_state` (.h and.cpp) (upstream reference).
 //!
 //! The state is hashed, compared and saved as bytes, so it has the layout of C++. A bit field is a pair of functions, to
 //! read and to set it.

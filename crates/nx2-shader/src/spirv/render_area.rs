@@ -1,5 +1,5 @@
 //! What programs learn from the size of the render area, which a draw pushes as four floats: width, height, 0 and 0. After
-//! Lichii's `PositionPass` and `BlitConstantsPass` (`shader_recompiler/ir_opt/position_pass.cpp`).
+//! The reference `PositionPass` and `BlitConstantsPass` (`shader_recompiler/ir_opt/position_pass.cpp`).
 
 use super::{Id, PUSHED, Writer, op, put};
 use crate::ir::{Op, Output, Program, Value};

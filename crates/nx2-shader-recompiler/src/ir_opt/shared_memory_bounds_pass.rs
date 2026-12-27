@@ -1,5 +1,5 @@
 //! Shared memory bounds clamping pass
-//! (ported from Lichii `ir_opt/shared_memory_bounds_pass.cpp`).
+//! (ported from upstream `ir_opt/shared_memory_bounds_pass.cpp`).
 
 use crate::frontend::ir::ir_emitter::IREmitter;
 use crate::frontend::ir::opcodes::Opcode;

@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_fence_manager` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_fence_manager` (.h and.cpp) (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-2.0-or-later
 //!

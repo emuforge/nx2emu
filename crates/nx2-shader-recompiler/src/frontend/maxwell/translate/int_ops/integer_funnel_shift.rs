@@ -1,6 +1,6 @@
 //! Maxwell `SHF` (integer funnel shift) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

@@ -1,6 +1,6 @@
 //! The compute launches that the back will start, so that the front knows where they write and
 //! what semaphore values they release before the back comes to them (`FrontQmdView` in
-//! `video_core/front_qmd.h` and `FrontNoteUpload` in `engines/kepler_compute.cpp` of Lichii).
+//! `video_core/front_qmd.h` and `FrontNoteUpload` in `engines/kepler_compute.cpp` (upstream reference)).
 //!
 //! Includes `BeginAttempt`/`RollbackAttempt`/`CommitAttempt`, a `waiting`/`ValuedLate` retry
 //! queue, chained `ReadPatched` (up to 8 queued inline uploads over a QMD), and full QMD release
@@ -259,7 +259,7 @@ impl Launches {
             if upload.space != eye.space {
                 return Err(Some(target));
             }
-            // Lichii `front_qmd.h:174-184, 578`: a queued upload that covers `[at, at + size)`
+            // The upstream reference `front_qmd.h:174-184, 578`: a queued upload that covers `[at, at + size)`
             // completely determines all requested bytes without walking older writes (or requiring
             // `[at, at + size)` to stay within one 256-byte granule).
             if upload.at <= at && upload.at + upload.bytes.len() as u64 >= at + size as u64 {
@@ -482,7 +482,7 @@ pub(super) fn note_release(ctx: &mut ReleaseContext<'_>, release: Release) {
     let maximum = !reduction && !four_words && (flags & (1 << 19)) != 0;
     let size = if four_words { 16 } else { 4 };
     let device = ctx.memory.gpu_to_cpu_address(release.address);
-    // Lichii `front_qmd.h:650` + `gpu_split.cpp:671`: plain and 4-word QMD releases are
+    // The upstream reference `front_qmd.h:650` + `gpu_split.cpp:671`: plain and 4-word QMD releases are
     // fence-flagged reports (`Landing::Fenced`); reductions and maxima run in `SignalFence`
     // operations (`FenceLanding() == Landing::Back` at Normal GPU accuracy).
     let landing = if reduction || maximum { Landing::Back } else { Landing::Fenced };
@@ -560,7 +560,7 @@ fn word_at(ctx: &ReleaseContext<'_>, address: GPUVAddr, device: DAddr, fenced: b
     {
         return Base { value: 0, kind: BaseKind::Diverted };
     }
-    // Lichii `puller.cpp:593`: a queued non-diverted mirror release writes guest memory at
+    // The upstream reference `puller.cpp:593`: a queued non-diverted mirror release writes guest memory at
     // `device`, so QMD reductions cannot take stale guest memory as their base until it lands.
     if ctx.writes.mirror_semaphore(device, ctx.ran, ctx.fenced_landed).is_some() {
         return Base { value: 0, kind: BaseKind::Unknown };

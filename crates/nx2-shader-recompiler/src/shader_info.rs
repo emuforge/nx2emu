@@ -1,5 +1,5 @@
 //! Shader metadata, descriptors, and handle-program evaluator
-//! (ported from Lichii `shader_info.h`).
+//! (ported from upstream `shader_info.h`).
 
 use std::collections::BTreeMap;
 

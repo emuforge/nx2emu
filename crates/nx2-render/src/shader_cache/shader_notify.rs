@@ -1,4 +1,4 @@
-//! `video_core/shader_notify` (.h and .cpp) of Lichii.
+//! `video_core/shader_notify` (.h and.cpp) (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later

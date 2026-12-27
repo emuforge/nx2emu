@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `video_core/renderer_vulkan/blit_image` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/blit_image` (.h and.cpp) (upstream reference).
 //!
 //! The scheduler and the state tracker, which C++ stores references to, are arguments. A recorded command commits its
 //! descriptor set when the scheduler's worker runs it, so the allocators are shared with the commands.

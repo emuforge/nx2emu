@@ -1,4 +1,4 @@
-//! `video_core/pipeline_cache_files.h` of Lichii, with `common/fs/file_lock`.
+//! `video_core/pipeline_cache_files.h` (upstream reference), with `common/fs/file_lock`.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -70,7 +70,7 @@ impl FileLock {
 // The Vulkan disk cache holds guest environments (the guest code and the values its translation
 // read), not SPIR-V: whatever is built from it is translated and emitted by the running build, so
 // an emitter change needs no new version. Bump the version when the record layout or lowered code
-// representation changes (v2 uses Lichii's 1:1 lowered Maxwell code and SPIR-V ABI).
+// representation changes (v2 uses the reference 1:1 lowered Maxwell code and SPIR-V ABI).
 pub const VULKAN_PIPELINE_CACHE_VERSION: u32 = 2;
 
 /// Older Vulkan cache versions with this version's record layout, newest first. A build that

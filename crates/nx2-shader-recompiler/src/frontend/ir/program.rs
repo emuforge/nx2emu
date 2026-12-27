@@ -1,4 +1,4 @@
-//! Top-level IR shader program structure (ported from Lichii `frontend/ir/program.{h,cpp}`).
+//! Top-level IR shader program structure (ported from upstream `frontend/ir/program.{h,cpp}`).
 
 use std::collections::HashMap;
 

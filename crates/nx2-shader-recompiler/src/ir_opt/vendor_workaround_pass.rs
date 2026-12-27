@@ -1,4 +1,4 @@
-//! Driver workaround IR transformations (ported from Lichii `ir_opt/vendor_workaround_pass.cpp`).
+//! Driver workaround IR transformations (ported from upstream `ir_opt/vendor_workaround_pass.cpp`).
 
 use crate::frontend::ir::attribute::Attribute;
 use crate::frontend::ir::ir_emitter::IREmitter;

@@ -1,4 +1,4 @@
-//! `video_core/engines/sw_blitter/converter` (.h, .cpp) of Lichii: pixels of each format of a render target to four floats and
+//! `video_core/engines/sw_blitter/converter` (.h,.cpp) (upstream reference): pixels of each format of a render target to four floats and
 //! back.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -235,7 +235,7 @@ impl Component {
             UNORM => unorm,
             SINT | UINT => sign_extend(value, size) as f32,
             FLOAT if size == 32 => f32::from_bits(value),
-            // The mask of the mantissa is the one that Lichii has.
+            // The mask of the mantissa is the one that the upstream reference has.
             FLOAT if size == 16 => f32::from_bits(
                 ((value & 0x8000) << 16)
                     | (((value & 0x7c00) + 0x1c000) << 13)

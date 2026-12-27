@@ -1,4 +1,4 @@
-//! What reads memory in order with the work of a renderer that is not written after Lichii's: compute launches, whose words
+//! What reads memory in order with the work of a renderer that is not written after the reference's: compute launches, whose words
 //! can come from commands before them, and semaphores that count. It runs on the renderer's side, so that the front end does
 //! not wait for what is read.
 

@@ -1,4 +1,4 @@
-//! Dual-vertex merging helpers (ported from Lichii `ir_opt/dual_vertex_pass.cpp`).
+//! Dual-vertex merging helpers (ported from upstream `ir_opt/dual_vertex_pass.cpp`).
 
 use crate::frontend::ir::opcodes::Opcode;
 use crate::frontend::ir::program::Program;

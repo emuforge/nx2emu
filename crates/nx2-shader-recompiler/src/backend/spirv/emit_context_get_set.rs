@@ -1,5 +1,5 @@
 //! SPIR-V constant buffer, attribute, patch, fragment output, and system-value emitters
-//! (ported from Lichii `emit_spirv_context_get_set.cpp`).
+//! (ported from upstream `emit_spirv_context_get_set.cpp`).
 
 use crate::backend::sirit::{Id, spv, valid_id};
 use crate::backend::spirv::emit_context::{EmitContext, InputGenericLoadOp, UniformDefinitions};

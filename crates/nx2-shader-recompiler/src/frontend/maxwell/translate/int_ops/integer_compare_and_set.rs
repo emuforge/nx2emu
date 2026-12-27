@@ -1,6 +1,6 @@
 //! Maxwell `ISET` (integer compare and set register) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_compare_and_set.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_compare_and_set.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

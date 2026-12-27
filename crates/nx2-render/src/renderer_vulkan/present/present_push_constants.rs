@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/present/present_push_constants.h` of Lichii.
+//! `video_core/renderer_vulkan/present/present_push_constants.h` (upstream reference).
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 

@@ -1,4 +1,4 @@
-//! `video_core/dma_pusher.h` and `dma_pusher.cpp` of Lichii: reads command lists, and hands their methods to the engines.
+//! `video_core/dma_pusher.h` and `dma_pusher.cpp` (upstream reference): reads command lists, and hands their methods to the engines.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -107,7 +107,7 @@ struct SnapshotJob {
     reply: Sender<SnapshotResult>,
 }
 
-/// Capacity of `SnapshotCopier`'s job ring (matches Lichii `dma_pusher.h:291`).
+/// Capacity of `SnapshotCopier`'s job ring (matches upstream `dma_pusher.h:291`).
 const SNAPSHOT_COPIER_CAPACITY: usize = 256;
 
 struct SnapshotQueue {
@@ -170,7 +170,7 @@ impl SnapshotCopier {
             let handle = std::thread::Builder::new()
                 .name("GPUSnapshot".to_owned())
                 .spawn(move || {
-                    // Lichii `dma_pusher.cpp:219`: keep GPUSnapshot on CCD0 guest cores so it
+                    // The upstream reference `dma_pusher.cpp:219`: keep GPUSnapshot on CCD0 guest cores so it
                     // never inherits or preempts `graphics`'s dedicated physical core.
                     nx2_types::affinity::pin_cpu_core(0);
                     loop {
@@ -200,7 +200,7 @@ impl SnapshotCopier {
     }
 
     /// Offloads a command-list re-snapshot job to the background thread. If the 256-entry ring is
-    /// full, runs the copy synchronously on the caller thread (matching Lichii `dma_pusher.cpp:210`).
+    /// full, runs the copy synchronously on the caller thread (matching upstream `dma_pusher.cpp:210`).
     fn submit(&mut self, job: SnapshotJob) {
         let inner = self.ensure_started();
         let mut q = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
@@ -336,7 +336,7 @@ pub(crate) struct DmaPusher {
     pub split_method_end: GPUVAddr,
     /// What each subchannel is bound to.
     pub subchannels: [Subchannel; 8],
-    /// For a renderer that is not written after Lichii's: where memory did not have its work yet when the lists last waited
+    /// For a renderer that is not written after the reference's: where memory did not have its work yet when the lists last waited
     /// for it, as [`crate::Renderer::newer`] gave it.
     pub newer: Vec<Range<u64>>,
 }
@@ -513,7 +513,7 @@ impl Context<'_> {
         }
     }
 
-    /// Whether the front list's syncpoints are reached. The channel is held until they are. Lichii does not wait here: this
+    /// Whether the front list's syncpoints are reached. The channel is held until they are. the upstream reference does not wait here: this
     /// is what [`crate::GpuPort::submit`] promises for its `wait`.
     fn has_reached_syncpoints(&mut self) -> bool {
         let Self { shared, channel } = self;
@@ -733,7 +733,7 @@ impl Context<'_> {
             })
     }
 
-    /// `IsMemoryDirty` of an entry, for a renderer that is not written after Lichii's: it was asked for all of it when the
+    /// `IsMemoryDirty` of an entry, for a renderer that is not written after the reference's: it was asked for all of it when the
     /// lists waited.
     fn is_entry_dirty(&mut self, address: GPUVAddr, size: usize) -> bool {
         self.shared.is_in(self.channel.space, address, size, &self.channel.dma_pusher.newer)
@@ -1011,7 +1011,7 @@ impl Context<'_> {
                             }
                         }
                     }
-                    // Lichii passes over the others. A word of zero is one, and does nothing.
+                    // The upstream reference passes over the others. A word of zero is one, and does nothing.
                     _ if command_header == 0 => {
                         index += 1;
                     }
@@ -1252,7 +1252,7 @@ impl Context<'_> {
 mod tests {
     use super::*;
 
-    /// Lichii's rule for a method whose arguments lie in an entry that is not the next one.
+    /// The reference rule for a method whose arguments lie in an entry that is not the next one.
     #[test]
     fn a_method_waits_for_the_entry_that_goes_on_with_it() {
         let mut pusher = DmaPusher::default();

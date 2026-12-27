@@ -1,4 +1,4 @@
-//! `video_core/shader_cache_v2/*` of Lichii: one append-only log of framed records per title, and what the driver
+//! `video_core/shader_cache_v2/*` (upstream reference): one append-only log of framed records per title, and what the driver
 //! compiled beside it.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

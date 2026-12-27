@@ -1,6 +1,6 @@
 //! The front of the split: what methods, macros' memory, semaphores and command lists are for it (`FrontState`, `FrontWrite`,
 //! `FrontNoteWrites` and `FrontDma...` in `engines/maxwell_3d.cpp` and `engines/kepler_compute.cpp`, `CheckWithoutDrain` in
-//! `engines/puller.cpp` of Lichii).
+//! `engines/puller.cpp` (upstream reference)).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -178,7 +178,7 @@ pub(crate) struct ChannelFront {
     memory_upload: UploadKeeper,
     /// Single-entry GPU-page -> device-page cache for front `CONST_BUFFER_DATA` `Wrote::At` notes.
     last_cb_page: (u32, u64, GPUVAddr, DAddr),
-    /// Set when resuming from a direct front `Hold::List { tick }` (`resumed_list_read` in Lichii
+    /// Set when resuming from a direct front `Hold::List { tick }` (`resumed_list_read` in the upstream reference
     /// `dma_pusher.h:396`) so `front_list` does not re-wait on other channels' writers.
     pub(crate) resumed_list_read: bool,
 }
@@ -604,7 +604,7 @@ impl Context<'_> {
         let has_back_owned = self.channel.front.has_any_back_owned();
         let method_back_owned = has_back_owned && self.channel.front.is_back_owned(method);
         // Ultra-fast path for known non-executable 3D state writes in Track / TrackWithFilter /
-        // Passthrough mode (90%+ of all 3D methods, matching Lichii `maxwell_3d.cpp:2362-2381`).
+        // Passthrough mode (90%+ of all 3D methods, matching upstream `maxwell_3d.cpp:2362-2381`).
         // Check per-method ownership so a single back-macro register never demotes all 3,584 regs.
         if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN && !method_back_owned {
             let maxwell_3d = &mut self.channel.engines.maxwell_3d;
@@ -1070,7 +1070,7 @@ impl Context<'_> {
             }
             reg_index::INLINE_DATA => wrote = Some(uploaded(regs.reg_array())),
             maxwell_3d::RENDER_ENABLE_MODE => {
-                // Lichii `FrontNoteWrites` (`maxwell_3d.cpp:3297-3309`): conditional rendering
+                // The upstream reference `FrontNoteWrites` (`maxwell_3d.cpp:3297-3309`): conditional rendering
                 // reads from memory flush caches over the condition when active or when override
                 // may have been set by a back-executed macro.
                 let ov_back = front.is_back_owned(reg_index::RENDER_ENABLE_OVERRIDE);
@@ -1299,7 +1299,7 @@ impl Context<'_> {
             {
                 self.front_flush_instances();
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
-                // Lichii `FrontCallMultiMethod` (`maxwell_3d.cpp:2652-2690`): batch inline index
+                // The upstream reference `FrontCallMultiMethod` (`maxwell_3d.cpp:2652-2690`): batch inline index
                 // words into a single MultiMethod entry.
                 if let Some(&last) = words.last() {
                     if tracked {
@@ -1360,7 +1360,7 @@ impl Context<'_> {
                     let is_short = is_reduction || argument >> 28 & 1 != 0;
                     let size = if is_short { 4 } else { 16 };
                     let payload = (!is_reduction).then_some(registers[0x6c2]);
-                    // Lichii `kepler_compute.cpp:2992`: reductions run in `SignalFence`
+                    // The upstream reference `kepler_compute.cpp:2992`: reductions run in `SignalFence`
                     // (`FenceLanding() == Landing::Back` at Normal accuracy); only non-reduction
                     // 1-word reports are fence-flagged (`Landing::Fenced`).
                     let landing =
@@ -1474,7 +1474,7 @@ impl Context<'_> {
             if !memory.is_fully_mapped_range(inline.address, 256) {
                 split.ring.method(Class::Compute, method, argument, is_last_call);
                 // If a mapping change is still queued on the back, the address may become mapped
-                // by the time the back runs this inline QMD (Lichii `kepler_compute.cpp:3070`).
+                // by the time the back runs this inline QMD (upstream `kepler_compute.cpp:3070`).
                 if !split.ring.ran(split.writes.last_mapping_change()) {
                     let pos = split.ring.position();
                     split.lose_launches();
@@ -1705,23 +1705,23 @@ impl Context<'_> {
             }
             match method {
                 method::SYNCPOINT_OPERATION if argument & 1 == 0 => {
-                    // Lichii `puller.cpp:536`: syncpoint Acquire notes sync and fast-draw sync.
+                    // The upstream reference `puller.cpp:536`: syncpoint Acquire notes sync and fast-draw sync.
                     split.writes.note_sync(pos);
                     split.ring.fast_draw_sync();
                 }
                 method::SYNCPOINT_OPERATION => {
-                    // Lichii `puller.cpp:544`: syncpoint Increment updates shim and syncpoint table.
+                    // The upstream reference `puller.cpp:544`: syncpoint Increment updates shim and syncpoint table.
                     split.writes.note_shim_write(pos);
                     split.writes.note_syncpoint_increment(argument >> 8, pos);
                     should_publish = true;
                 }
                 method::WAIT_FOR_IDLE => {
-                    // Lichii `puller.cpp:814-816`: WaitForIdle flushes caches and notes sync.
+                    // The upstream reference `puller.cpp:814-816`: WaitForIdle flushes caches and notes sync.
                     split.writes.note_caches(pos);
                     split.writes.note_sync(pos);
                 }
                 method::MEM_OP_B => {
-                    // Lichii `puller.cpp:829`: MemOpB invalidates GPU caches.
+                    // The upstream reference `puller.cpp:829`: MemOpB invalidates GPU caches.
                     split.writes.note_caches(pos);
                 }
                 _ => {}
@@ -1791,7 +1791,7 @@ impl Context<'_> {
         }
         let other_target = split.writes.other_target(device, 4);
         let queue_semaphore_page = self.shared.semaphores.in_semaphore_first_page(address);
-        // Lichii `gpu_split.cpp:891-893`: outside queue semaphore first pages, 3D shader stores
+        // The upstream reference `gpu_split.cpp:891-893`: outside queue semaphore first pages, 3D shader stores
         // (`last_any_write`) can also write the word through caches.
         let any_target = if queue_semaphore_page {
             other_target
@@ -1810,7 +1810,7 @@ impl Context<'_> {
             !split.ring.ran(any_target) && queued.is_none_or(|q| q.position < any_target);
         let gpu_written = split.view.may_be_gpu_written(device, 4);
         if other_unsettled || any_unsettled || gpu_written {
-            // Lichii `gpu_split.cpp:877-904`: expose both `cache_only` (so a non-matching word
+            // The upstream reference `gpu_split.cpp:877-904`: expose both `cache_only` (so a non-matching word
             // returns `NotMet` immediately) AND `unsettled_target` (covering both `other_target`
             // and `any_target` so `WaitUntilOnEngine` waits on GPUBack without a full drain!).
             let unsettled_target = if gpu_written {
@@ -1973,7 +1973,7 @@ impl Context<'_> {
                             AcquireCheck::MetByQueued(position)
                         }
                     } else if resumed_poll {
-                        // Lichii `puller.cpp:181-188`: on a resumed poll for a pending fenced
+                        // The upstream reference `puller.cpp:181-188`: on a resumed poll for a pending fenced
                         // release, publish and wait via the 1 ms valve / `Latched` without
                         // draining newer work.
                         if !ran && let Some(split) = self.shared.split() {
@@ -1993,7 +1993,7 @@ impl Context<'_> {
                     if cache_only.is_some_and(|w| !matches(operation, value, w)) {
                         return AcquireCheck::NotMet;
                     }
-                    // Lichii `puller.cpp:200-220`: wait only for the unsettled write target on
+                    // The upstream reference `puller.cpp:200-220`: wait only for the unsettled write target on
                     // GPUBack (no GPURender drain, no fence release) and re-check once.
                     if unsettled_target != 0 {
                         if let Some(split) = self.shared.split() {
@@ -2045,7 +2045,7 @@ impl Context<'_> {
             };
         }
         // ACQUIRE_GEQUAL: values only advance, check queued write, promises, then memory
-        // (Lichii `puller.cpp:240-277`: direct-release words suppress mirrors upfront, so once the
+        // (the upstream reference `puller.cpp:240-277`: direct-release words suppress mirrors upfront, so once the
         // back has run a queued release we fall straight through to memory without draining).
         let queued =
             self.shared.split.as_deref().and_then(|split| Self::merged_queued_write(split, device));
@@ -2194,7 +2194,7 @@ impl Context<'_> {
     }
 
     /// Attempts to read a GPU-written command list directly on the front thread via
-    /// [`crate::renderer::View::try_read_gpu_written_command_list`] (matching Lichii
+    /// [`crate::renderer::View::try_read_gpu_written_command_list`] (matching the upstream reference
     /// `dma_pusher.cpp:1492-1565`) without suspending the channel or interrupting the back.
     fn try_read_front_gpu_written_list(&mut self, at: GPUVAddr, size: usize) -> FrontReadList {
         use crate::renderer::GpuWrittenList;
@@ -2342,7 +2342,7 @@ impl Context<'_> {
         {
             return FrontList::Words(words);
         }
-        // Lichii `dma_pusher.cpp:620-629` (`WaitForSyncedListWrites`): when a page is not yet
+        // The upstream reference `dma_pusher.cpp:620-629` (`WaitForSyncedListWrites`): when a page is not yet
         // marked GPU-written (`!is_written`) but synced compute/copy writers overlap it, wait
         // inline for `target` and re-check the cache view.
         let Some(split) = self.shared.split() else { return FrontList::Unmapped };
@@ -2366,12 +2366,12 @@ impl Context<'_> {
             }
         }
         if is_newer {
-            // Lichii `dma_pusher.cpp:722`: try GPU list-word slot placeholders BEFORE waiting on
+            // The upstream reference `dma_pusher.cpp:722`: try GPU list-word slot placeholders BEFORE waiting on
             // `WaitForListCopyWriters`, so culled/indirect dispatches never stall on `draws`.
             if is_new && let Some(words) = self.take_list_words(at, size) {
                 return FrontList::Words(words);
             }
-            // Lichii `dma_pusher.cpp:1496`: mark GPU-written command list pages directly on front.
+            // The upstream reference `dma_pusher.cpp:1496`: mark GPU-written command list pages directly on front.
             if let Some(split) = self.shared.split() {
                 for (run_place, part) in runs.iter() {
                     let mut page = run_place & !0xfff;
@@ -2384,7 +2384,7 @@ impl Context<'_> {
                     }
                 }
             }
-            // Lichii `dma_pusher.cpp:1507-1509` (`WaitForListCopyWriters`): skipped when resuming
+            // The upstream reference `dma_pusher.cpp:1507-1509` (`WaitForListCopyWriters`): skipped when resuming
             // after `PendingTick`, since this list's writer already ran before suspension.
             let copy_target = if resumed {
                 0

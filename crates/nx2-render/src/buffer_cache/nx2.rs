@@ -1,4 +1,4 @@
-//! The page bitmaps of `video_core/nx2` (.h) of Lichii: device pages the GPU has written, and those
+//! The page bitmaps of `video_core/nx2` (.h) (upstream reference): device pages the GPU has written, and those
 //! of them that command lists were read from. `g_nx2_ampere` is always set here, so it is not asked.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

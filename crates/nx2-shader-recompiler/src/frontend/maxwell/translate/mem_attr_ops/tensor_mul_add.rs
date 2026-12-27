@@ -1,6 +1,6 @@
 //! Switch 2 software-emulated tensor multiply-accumulate translator (`TENSOR_MUL_ADD`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/tensor_mul_add.cpp`.
 
 use crate::environment::Environment;

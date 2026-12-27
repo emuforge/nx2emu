@@ -1,6 +1,6 @@
 //! Maxwell special register read translator (`S2R`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/move_special_register.cpp`.
 
 use crate::environment::Environment;

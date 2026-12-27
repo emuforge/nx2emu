@@ -1,4 +1,4 @@
-//! Draw-time texture/image handle program compiler (matching Lichii's `HandleOp` stack VM in
+//! Draw-time texture/image handle program compiler (matching upstream `HandleOp` stack VM in
 //! `shader_environment/shader_info.rs`).
 //!
 //! When a shader loads a texture or image handle from a storage buffer (or computes it from
@@ -371,7 +371,7 @@ pub fn patch_storage_bindings(program: &HandleProgram, sorted_ssbos: &[Pointer])
     out
 }
 
-/// BFS fallback matching Lichii `texture_pass.cpp:1656-1686`: when a texture handle changes per
+/// BFS fallback matching upstream `texture_pass.cpp:1656-1686`: when a texture handle changes per
 /// invocation (for example, loaded inside a per-pixel clustered light loop) and cannot be
 /// compiled into a draw-uniform `HandleProgram`, find the storage-buffer pointer word in a
 /// constant buffer that the load reads through. `nx2-render::shader_info::handle_is_storage_pointer`

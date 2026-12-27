@@ -1,4 +1,4 @@
-//! `video_core/textures/decoders` (.h, .cpp) of Lichii: `SwizzleSubrect`, `UnswizzleSubrect` and `CalculateSize`, which the
+//! `video_core/textures/decoders` (.h,.cpp) (upstream reference): `SwizzleSubrect`, `UnswizzleSubrect` and `CalculateSize`, which the
 //! engines use. Whole textures are the renderer's.
 //
 // SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project

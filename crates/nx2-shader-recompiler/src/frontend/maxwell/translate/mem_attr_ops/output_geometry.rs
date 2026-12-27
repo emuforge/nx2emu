@@ -1,6 +1,6 @@
 //! Maxwell geometry shader output translators (`OUT_reg`, `OUT_cbuf`, `OUT_imm`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/output_geometry.cpp`.
 
 use crate::environment::Environment;

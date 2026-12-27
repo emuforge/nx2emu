@@ -1,6 +1,6 @@
 //! Maxwell `SHR` (integer shift right) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/integer_shift_right.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/integer_shift_right.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

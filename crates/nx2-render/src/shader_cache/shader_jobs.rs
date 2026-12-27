@@ -1,4 +1,4 @@
-//! `video_core/shader_jobs` (.h and .cpp) of Lichii. The large stack for Apple's threads (shader_jobs.cpp:25-88) is the
+//! `video_core/shader_jobs` (.h and.cpp) (upstream reference). The large stack for Apple's threads (shader_jobs.cpp:25-88) is the
 //! stack size of every worker here.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

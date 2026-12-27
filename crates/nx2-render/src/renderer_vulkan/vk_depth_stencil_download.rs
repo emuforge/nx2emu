@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `video_core/renderer_vulkan/vk_depth_stencil_download.h` of Lichii.
+//! `video_core/renderer_vulkan/vk_depth_stencil_download.h` (upstream reference).
 
 use ash::vk;
 

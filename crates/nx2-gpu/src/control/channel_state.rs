@@ -1,4 +1,4 @@
-//! `video_core/control/channel_state` (.h, .cpp) of Lichii: one channel.
+//! `video_core/control/channel_state` (.h,.cpp) (upstream reference): one channel.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

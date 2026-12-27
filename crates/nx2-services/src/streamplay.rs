@@ -1,10 +1,10 @@
-//! `stpl:u`: Switch 2 StreamPlay user service (after Lichii `nx2_streamplay.h` and `ngc/guest_hid.h`).
+//! `stpl:u`: Switch 2 StreamPlay user service (after the reference `nx2_streamplay.h` and `ngc/guest_hid.h`).
 
 use nx2_kernel::ipc::{Give, KernelCalls, MemoryId, Reply};
 
 use crate::framework::{Answer, Call, Command, Interface, Out, fixed, real};
 
-/// Size of the guest HID shared memory region (`0x9b000` bytes in Lichii `ngc/guest_hid.h`).
+/// Size of the guest HID shared memory region (`0x9b000` bytes in the upstream reference `ngc/guest_hid.h`).
 const GUEST_HID_MEMORY_SIZE: u64 = 0x9_b000;
 
 /// `stpl:u`.

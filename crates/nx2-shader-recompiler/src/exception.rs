@@ -1,4 +1,4 @@
-//! Error and exception types for the shader recompiler (ported from Lichii `exception.h`).
+//! Error and exception types for the shader recompiler (ported from upstream `exception.h`).
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};

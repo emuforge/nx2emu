@@ -1,5 +1,5 @@
 //! Texture and storage image descriptor resolution, handle-program emission, and array limiting
-//! (ported 1:1 from Lichii `ir_opt/texture_pass.cpp`).
+//! (ported 1:1 from the upstream reference `ir_opt/texture_pass.cpp`).
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};

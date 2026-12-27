@@ -1,6 +1,6 @@
 //! Maxwell control-flow graph (CFG) builder.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/control_flow.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/control_flow.{h,cpp}`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

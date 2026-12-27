@@ -39,7 +39,7 @@ enum Device {
     Channel(Box<Channel>),
     /// `/dev/nvhost-ctrl`: syncpoints and their events.
     Control,
-    /// Unknown Switch 2 `/dev/*` device stubbed in non-strict mode (Lichii `nx2_stub_device`).
+    /// Unknown Switch 2 `/dev/*` device stubbed in non-strict mode (upstream `nx2_stub_device`).
     Stub(String),
 }
 
@@ -108,7 +108,7 @@ impl Data {
 }
 
 /// What a Switch 2 driver is told about the processor, in words. The chip and the classes are what the driver accepts. The
-/// rest is Lichii's: partly from the first Switch, and partly guessed.
+/// rest is the reference: partly from the first Switch, and partly guessed.
 fn characteristics() -> [u32; 0x34] {
     let mut words = [0; 0x34];
     let flags: u64 = 0x55
@@ -139,7 +139,7 @@ fn characteristics() -> [u32; 0x34] {
 
 /// Where the largest address space ends that a game can ask for, in bits.
 const MOST_BITS: u32 = 48;
-/// Bytes for big pages, when the game gives no place for them. As in Lichii.
+/// Bytes for big pages, when the game gives no place for them. As in the upstream reference.
 const BIG_PART: u64 = 4 << 30;
 
 impl DriverSession {
@@ -200,7 +200,7 @@ impl DriverSession {
             // Errors of the processor (1), and one that is not known. Neither comes yet.
             Some(Device::Processor) => matches!(which, 1 | 2),
             // Two for debuggers, an error of the channel, or any Switch 2 channel event on demand
-            // (Lichii `nvhost_gpu.cpp:693-701`).
+            // (upstream `nvhost_gpu.cpp:693-701`).
             Some(Device::Channel(_)) if matches!(which, 1..=3) => true,
             Some(Device::Channel(_)) => {
                 call.journal
@@ -252,7 +252,7 @@ impl DriverSession {
         let result = match result {
             Some(result) => result,
             None => {
-                // Lichii `nx2_stub_device.h`, `nvhost_gpu.cpp`, `nvhost_ctrl_gpu.cpp`: log unknown
+                // The upstream reference `nx2_stub_device.h`, `nvhost_gpu.cpp`, `nvhost_ctrl_gpu.cpp`: log unknown
                 // Switch 2 ioctls once (stopping in strict mode) and reply OK with zeroed outputs.
                 let (group, cmd) = (char::from((ioctl >> 8) as u8), ioctl & 0xff);
                 call.journal.missing(format!("driver call {group:?} {cmd:#x} ({ioctl:#010x})"))?;
@@ -313,7 +313,7 @@ impl DriverSession {
     }
 }
 
-/// The bytes of the parameters that are known, for calls that give something back. Zeros are behind them, as in Lichii.
+/// The bytes of the parameters that are known, for calls that give something back. Zeros are behind them, as in the upstream reference.
 fn known_size(ioctl: u16) -> Option<usize> {
     Some(match ioctl.to_be_bytes() {
         [b'G', 0x1] => 4,
@@ -355,7 +355,7 @@ fn processor(gpu: &dyn GpuPort, ioctl: u16, data: &mut Data) -> Said {
         CHARACTERISTICS => {
             let words = characteristics();
             data.put_extra(&words);
-            // Its size, and an address that must not be 0. A game leaves room for the block behind them, too. Lichii puts only
+            // Its size, and an address that must not be 0. A game leaves room for the block behind them, too. the upstream reference puts only
             // the older console's part there, and zeros.
             let mut all = vec![words.len() as u32 * 4, 0, 1, 0];
             all.extend(&words[..0x28]);
@@ -576,7 +576,7 @@ mod tests {
         let short = send(d, kernel, (1, 0x8028_4702), &[0; 9], 0);
         assert_eq!(short, (codes::BAD_PARAMETER, vec![0xeeee_eeee; 9], vec![]));
         assert_eq!(send(d, kernel, (9, 0x8008_4714), &[0; 2], 0).0, codes::NOT_IMPLEMENTED);
-        // Unknown Switch 2 ioctls succeed with zeroed output and log once (Lichii parity).
+        // Unknown Switch 2 ioctls succeed with zeroed output and log once (upstream parity).
         for _ in 0..2 {
             let unknown = send(d, kernel, (1, 0xc004_47aa), &[5], 0);
             assert_eq!(unknown, (codes::OK, vec![0], vec![]));
@@ -789,7 +789,7 @@ mod tests {
     fn devices_and_events() {
         let kernel = &mut FakeKernel::new();
         let mut driver = session();
-        // Unknown Switch 2 devices open as logged stubs in non-strict mode (Lichii `nx2_stub_device`).
+        // Unknown Switch 2 devices open as logged stubs in non-strict mode (upstream `nx2_stub_device`).
         let stub = device(&mut driver, kernel, "/dev/none");
         assert_eq!(stub, [1, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(

@@ -1,4 +1,4 @@
-//! `video_core/cache_types` (.h) of Lichii, as nx2-gpu has it, with the address types of `common/common_types.h`.
+//! `video_core/cache_types` (.h) (upstream reference), as nx2-gpu has it, with the address types of `common/common_types.h`.
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
 

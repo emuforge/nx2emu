@@ -1,6 +1,6 @@
 //! The compressor: loud sound becomes less loud, by the power of all channels together.
 //!
-//! What it does is Lichii's formula, whose own names for most of these numbers are only their offsets.
+//! What it does is the reference formula, whose own names for most of these numbers are only their offsets.
 
 use crate::fixed::Fixed;
 use crate::lines::Line;

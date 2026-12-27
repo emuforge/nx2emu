@@ -518,7 +518,7 @@ impl Inner {
     }
 
     /// Drops images that were not used for some time when the card's memory gets scarce, or when it `is_full`. The base is
-    /// Lichii's `RunGarbageCollector`, with its numbers of pictures. No [`targets::Index`] may be kept over this.
+    /// The reference `RunGarbageCollector`, with its numbers of pictures. No [`targets::Index`] may be kept over this.
     fn collect(&mut self, is_full: bool) -> Result<(), Error> {
         if is_full {
             self.recorder.drop_spare();
@@ -950,7 +950,7 @@ impl Inner {
         if flags.target() > 7 {
             return Ok(());
         }
-        // That the number names the target itself, and not an entry of SET_CT_SELECT, is Lichii's reading.
+        // That the number names the target itself, and not an entry of SET_CT_SELECT, is the reference reading.
         let Some(surface) = regs.colour(flags.target()) else { return Ok(()) };
         let Some(format) = self.colour_format(surface.format) else { return Ok(()) };
         let all = |shape: &Shape| flags.channels() == 0xf && covers(regs, surface, shape, clear);
@@ -1639,7 +1639,7 @@ impl Inner {
     }
 
     /// The image that a handle names, as a program sees it: `kind` is the program's. `None` when there is none that it can
-    /// see. That reads as zeros, and what is written there is lost, as in Lichii.
+    /// see. That reads as zeros, and what is written there is lost, as in the upstream reference.
     fn seen(
         &mut self,
         state: &dyn EngineState,

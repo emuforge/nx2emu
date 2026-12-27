@@ -1,4 +1,4 @@
-//! `common/alignment.h` of Lichii.
+//! `common/alignment.h` (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-FileCopyrightText: 2014 Jannik Vogel <email@jannikvogel.de>

@@ -1,7 +1,7 @@
 //! How the pixels of an image lie in memory in blocks.
 //!
 //! A GOB is 512 bytes: 8 rows of 64 bytes, in pieces of 16. A block is a column of GOBs, and in a volume also of slices.
-//! Blocks lie one after another from left to right, and then from top to bottom. The base is Lichii's
+//! Blocks lie one after another from left to right, and then from top to bottom. The base is the reference
 //! `video_core/textures/decoders.cpp`, with the order inside of a GOB that it calls native, that of the Switch 2.
 
 use std::ops::Range;

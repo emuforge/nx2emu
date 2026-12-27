@@ -1,9 +1,9 @@
-//! `video_core/texture_cache/writeback_switches.h` of Lichii.
+//! `video_core/texture_cache/writeback_switches.h` (upstream reference).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //!
-//! Collector/join write-backs and stale-page uploads default to `false` to match Lichii's
+//! Collector/join write-backs and stale-page uploads default to `false` to match the reference
 //! default behavior (downloading and CPU-swizzling every evicted or overlapped `BadOverlap`
 //! render target costs >50% of `GPURender` CPU time on titles with rotating render targets).
 //! `NX2EMU_WRITEBACK=1` enables them explicitly.

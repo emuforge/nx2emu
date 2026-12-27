@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ASTC blocks as rows of pixels with 8 bits for each part. The decoder is Lichii's astc_decode.glsl with changes to the
+// ASTC blocks as rows of pixels with 8 bits for each part. The decoder is the reference astc_decode.glsl with changes to the
 // weights and to the end of the colours. What reads the blocks and writes the pixels is ours.
 
 #version 450
@@ -955,7 +955,7 @@ void ComputeEndpoints(out uvec4 ep1, out uvec4 ep2, uint color_endpoint_mode, ui
 uint UnquantizeTexelWeight(EncodingData val) {
     uint encoding = Encoding(val), bitlen = NumBits(val), bitval = BitValue(val);
     if (encoding == JUST_BITS) {
-        // As the format's specification has it. Lichii scales the value by a float instead, which is off for 4 and 5 bits.
+        // As the format's specification has it. the upstream reference scales the value by a float instead, which is off for 4 and 5 bits.
         const uint weight = FastReplicateTo6(bitval, bitlen);
         return weight + (weight > 32 ? 1 : 0);
     } else if (encoding == TRIT || encoding == QUINT) {

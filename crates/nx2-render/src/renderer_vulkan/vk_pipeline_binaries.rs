@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_pipeline_binaries` (.h and .cpp) of Lichii, without the counts for its stutter trace
+//! `video_core/renderer_vulkan/vk_pipeline_binaries` (.h and.cpp) (upstream reference), without the counts for its stutter trace
 //! (vk_pipeline_binaries.cpp:271, 277, 303).
 //!
 //! `ash` 0.38 lacks VK_KHR_pipeline_binary, so [`khr`] has what is used of it, as the Vulkan headers do.

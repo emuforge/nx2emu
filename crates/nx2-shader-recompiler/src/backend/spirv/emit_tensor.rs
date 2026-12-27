@@ -1,5 +1,5 @@
 //! SPIR-V HMMA / cooperative-matrix and software matrix multiply-add emitters
-//! (ported from Lichii `emit_spirv_tensor.cpp`).
+//! (ported from upstream `emit_spirv_tensor.cpp`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 

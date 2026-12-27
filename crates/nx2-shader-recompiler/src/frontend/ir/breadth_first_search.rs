@@ -1,5 +1,5 @@
 //! SSA def-use breadth-first search helpers
-//! (ported from Lichii `frontend/ir/breadth_first_search.h`).
+//! (ported from upstream `frontend/ir/breadth_first_search.h`).
 
 use std::collections::{HashSet, VecDeque};
 
@@ -7,7 +7,7 @@ use crate::frontend::ir::basic_block::IrArena;
 use crate::frontend::ir::value::{InstRef, Value};
 
 /// Performs a breadth-first search over the SSA definition tree of `value`,
-/// visiting the right-most arguments first, matching Lichii's exact visit order.
+/// visiting the right-most arguments first, matching upstream exact visit order.
 pub fn breadth_first_search<R, Pred, Resolve>(
     arena: &IrArena,
     value: Value,

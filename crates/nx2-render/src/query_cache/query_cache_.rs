@@ -1,4 +1,4 @@
-//! `video_core/query_cache/query_cache` (.h) of Lichii.
+//! `video_core/query_cache/query_cache` (.h) (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -383,7 +383,7 @@ impl QueryCacheBase {
             );
         }
         let Some(cpu_addr) = cpu_addr_opt else { return };
-        // Match Lichii's default High GPU accuracy (settings.h:621): non-fence Payload reports
+        // Match the reference default High GPU accuracy (settings.h:621): non-fence Payload reports
         // queue behind `sync_operation` so guest CPU threads never see frame-completion semaphores
         // land before the host GPU finishes reading dynamic per-frame actor buffers.
         let sync_timestamp;
@@ -581,7 +581,7 @@ impl QueryCacheBase {
         }
         let semaphores = context.gpu.semaphores();
         if mirrored && semaphores.is_direct_release_word(addr) {
-            // The word got a direct release since the puller sent this one (Lichii `query_cache.h:521`).
+            // The word got a direct release since the puller sent this one (upstream `query_cache.h:521`).
             return;
         }
         if context.device_memory.get_pointer(cpu_addr).is_none() {
@@ -969,7 +969,7 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
         }
         let semaphores = context.gpu.semaphores();
         if op.mirrored && semaphores.is_direct_release_word(op.addr) {
-            // The word got a direct release since the puller sent this one (Lichii `query_cache.h:429`).
+            // The word got a direct release since the puller sent this one (upstream `query_cache.h:429`).
         } else {
             if context.device_memory.get_pointer(op_cpu_addr).is_none() {
                 // Unmapped since the report: nothing to write.

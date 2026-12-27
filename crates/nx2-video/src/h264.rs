@@ -1,5 +1,5 @@
 //! H.264 / AVC, by the `rusty_h264-decoder` crate, with Annex-B / AVCC / length-prefixed NALU
-//! conversion matching Lichii's `video_core/host1x/h264_packet.h` and `nx2_gsv.h`.
+//! conversion matching upstream `video_core/host1x/h264_packet.h` and `nx2_gsv.h`.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

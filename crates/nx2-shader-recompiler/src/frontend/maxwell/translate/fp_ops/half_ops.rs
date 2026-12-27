@@ -1,7 +1,7 @@
 //! Maxwell half-precision (`F16x2`) instruction translators:
 //! `HADD2`, `HFMA2`, `HMUL2`, `HSET2`, and `HSETP2`.
 //!
-//! Ported 1:1 from Lichii `half_floating_point_add.cpp`,
+//! Ported 1:1 from the upstream reference `half_floating_point_add.cpp`,
 //! `half_floating_point_fused_multiply_add.cpp`, `half_floating_point_multiply.cpp`,
 //! `half_floating_point_set.cpp`, and `half_floating_point_set_predicate.cpp`.
 
@@ -705,7 +705,7 @@ impl<'a, 'b, E: Environment + ?Sized> TranslatorVisitor<'a, 'b, E> {
     pub fn HSETP2_imm(&mut self, insn: u64) {
         let compare_op = FPCompareOp::from_u64(bits(insn, 49, 4));
         let h_and = bit(insn, 53);
-        // Bit 54 is decoded as ftz in Lichii's HSETP2_imm union, while hsetp2 reads bit 6.
+        // Bit 54 is decoded as ftz in the upstream reference's HSETP2_imm union, while hsetp2 reads bit 6.
         let _ftz = bit(insn, 54);
         let imm = self.ir.imm32(decode_half_imm(insn));
 

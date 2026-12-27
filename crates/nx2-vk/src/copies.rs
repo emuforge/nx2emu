@@ -8,7 +8,7 @@
 //! `SET_PIXELS_FROM_MEMORY_SRC_X0` says where in the source the first pixel is taken from, and `DU_DX` how far the next one
 //! is from there. With the origin in the corner, 0 is the left edge of the first texel: Mesa's `nv50_blit_eng2d` adds half
 //! a pixel of the destination there to get the middle of the samples. With the origin in the centre the first pixel begins
-//! at that place, which is Lichii's reading.
+//! at that place, which is the reference reading.
 
 use std::sync::Arc;
 

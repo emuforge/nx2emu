@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/nx2_list_slots` (.h, .cpp) of Lichii.
+//! `video_core/renderer_vulkan/nx2_list_slots` (.h,.cpp) (upstream reference).
 //!
 //! `BufferArena::Collecting()` is false without the split, so the copies are recorded on the
 //! scheduler, which plays what the arena queued first, and an owed word waits for a tick. The

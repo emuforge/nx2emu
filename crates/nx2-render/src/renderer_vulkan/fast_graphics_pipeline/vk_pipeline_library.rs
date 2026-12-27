@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_pipeline_library` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_pipeline_library` (.h and.cpp) (upstream reference).
 //!
 //! Graphics pipeline libraries (VK_EXT_graphics_pipeline_library).
 //!
@@ -8,7 +8,7 @@
 //! uses them, while the cheap vertex input and fragment output libraries are linked in a fraction
 //! of a millisecond.
 //!
-//! Adapted there from Lichii PR #1177 (PantACRO4life) onto Lichii's shared PipelineLayoutCache and
+//! Adapted there from the upstream reference PR #1177 (PantACRO4life) onto the reference shared PipelineLayoutCache and
 //! fast-linked library builder.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

@@ -1,6 +1,6 @@
 //! Maxwell `LEA` (load effective address) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/load_effective_address.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/load_effective_address.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

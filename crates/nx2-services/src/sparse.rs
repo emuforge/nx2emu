@@ -1,13 +1,13 @@
-//! `core/hle/service/nx2_gsv.h` of Lichii, the memory of regions (`INx2GpuSession`): which blocks of a region have been
+//! `core/hle/service/nx2_gsv.h` (upstream reference), the memory of regions (`INx2GpuSession`): which blocks of a region have been
 //! written, and memory for those that the graphics processor writes before the game maps tiles there.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Lichii's thread that keeps memory ready (`FillReserve`, nx2_gsv.h:1291-1315, with `TakeBacking`, `BackDeferredBlocks` and
-// `KeepSparseWrites`) is not here: it is there because Lichii's allocation waits for the kernel, which the graphics
+// The reference thread that keeps memory ready (`FillReserve`, nx2_gsv.h:1291-1315, with `TakeBacking`, `BackDeferredBlocks` and
+// `KeepSparseWrites`) is not here: it is there because the reference allocation waits for the kernel, which the graphics
 // processor's thread must not. The system's memory has a lock of its own here, so a block takes its memory at once. What is
-// written to a block while there is no memory is lost, where Lichii keeps it; the next write asks again.
+// written to a block while there is no memory is lost, where the upstream reference keeps it; the next write asks again.
 //
 // Also left out: regions that are backed whole (NX2EMU_SPARSE_LAZY=0 and NX2EMU_GPU_ONLY_LAZY=0), what is there for
 // single titles (nx2_gsv.h:1129-1142), the statistics (`tile_pages`, 1626-1643) and the hints for memory that is
@@ -207,7 +207,7 @@ impl SparseMemory {
     /// nx2_gsv.h:1342-1351: a map over all of a region without the sparse flag, which has one block and no memory yet. It is
     /// cacheable, can be written, and wants a compressible kind. Such a region gets the game's memory.
     ///
-    /// This is a guess. Lichii does it for one title only, and here it is done wherever a request has this shape.
+    /// This is a guess. the upstream reference does it for one title only, and here it is done wherever a request has this shape.
     pub fn is_whole_map(&self, space: SpaceId, range: &Range<u64>, request: &TileRequest) -> bool {
         let size = range.end - range.start;
         let mut regions = lock(&self.sparse_regions);

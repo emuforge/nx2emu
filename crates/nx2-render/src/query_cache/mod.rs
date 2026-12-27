@@ -1,4 +1,4 @@
-//! `video_core/query_cache` of Lichii.
+//! `video_core/query_cache` (upstream reference).
 
 pub mod bank_base;
 pub mod frame_trace;

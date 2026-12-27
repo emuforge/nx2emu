@@ -1,4 +1,4 @@
-//! Post-order CFG traversal (ported from Lichii `frontend/ir/post_order.{h,cpp}`).
+//! Post-order CFG traversal (ported from upstream `frontend/ir/post_order.{h,cpp}`).
 
 use std::collections::HashSet;
 

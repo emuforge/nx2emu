@@ -23,7 +23,7 @@ pub struct Picture {
 }
 
 /// Ordered multiset of pending presentation timestamps for codecs with frame-pipeline delay or
-/// B-frame reordering (matching Lichii `nx2_video_decoder.cpp` `m_pending_pts`).
+/// B-frame reordering (matching upstream `nx2_video_decoder.cpp` `m_pending_pts`).
 #[derive(Default)]
 pub(crate) struct PendingPts {
     counts: std::collections::BTreeMap<u64, usize>,
@@ -156,14 +156,14 @@ pub fn nv12_to_rgba(picture: &Picture, width: u32, height: u32, bgra: bool) -> V
 }
 
 /// Checks whether `data` starts with an H.264 Annex-B start code, an `avcC` configuration record,
-/// or a valid MP4 4-byte length-prefixed NALU stream (matching Lichii `IsH264Stream`).
+/// or a valid MP4 4-byte length-prefixed NALU stream (matching upstream `IsH264Stream`).
 #[must_use]
 pub fn is_h264_stream(data: &[u8]) -> bool {
     h264::is_h264_stream(data)
 }
 
 /// Scans a raw configuration buffer for an embedded video MIME string or H.264 bitstream header
-/// (matching Lichii `INx2VideoSession::Configure`).
+/// (matching upstream `INx2VideoSession::Configure`).
 #[must_use]
 pub fn detect_mime(raw: &[u8]) -> Option<&'static str> {
     const CANDIDATES: &[(&[u8], &str)] = &[

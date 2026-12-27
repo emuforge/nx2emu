@@ -1,4 +1,4 @@
-//! The kernel's result codes, as Lichii's `svc_results.h` has them.
+//! The kernel's result codes, as the reference `svc_results.h` has them.
 
 use nx2_types::ResultCode;
 

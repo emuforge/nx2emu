@@ -1,5 +1,5 @@
 //! `video_core/renderer_vulkan/vk_buffer_cache` (.h, .cpp) and `vk_buffer_cache_base` (.cpp) of
-//! Lichii, with what it uses of `vertex_repack` (.h) and `vk_texel_buffer_range` (.h).
+//! The upstream reference, with what it uses of `vertex_repack` (.h) and `vk_texel_buffer_range` (.h).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
@@ -844,7 +844,7 @@ struct RetiredSparseSource {
 /// destroyed, so a view a draw still reads cannot be freed by a sweep that ran a tick early.
 const TEXEL_VIEW_TICKS_TO_DESTROY: usize = 8;
 
-/// Capacity of the zero-malloc SPSC inline snapshot ring (`RenderInlineRingBytes` in Lichii).
+/// Capacity of the zero-malloc SPSC inline snapshot ring (`RenderInlineRingBytes` in the upstream reference).
 pub const RENDER_INLINE_RING_BYTES: usize = 16 * 1024 * 1024;
 const _: () = assert!(RENDER_INLINE_RING_BYTES.is_power_of_two());
 
@@ -941,7 +941,7 @@ struct RenderLargeUniformSlot {
 }
 
 /// Consumer half of `RenderInlineRing` plus `GPURender`'s dedicated lock-free uniform stream pool
-/// and per-channel `UniformStreamReuse` caches (`render_uniform_pool` in Lichii).
+/// and per-channel `UniformStreamReuse` caches (`render_uniform_pool` in the upstream reference).
 ///
 /// Owned exclusively by `GPURender` inside `RasterizerVulkan` so `GPURender` resolves deferred
 /// uniform binds and deferred handle cbuf slices without ever touching `BufferCacheRuntime`.
@@ -1468,7 +1468,7 @@ impl RenderUniformResolver {
                 slot.bound_size = bound_size;
                 continue;
             }
-            // Non-inline small uniform (`BindSmallUniformReusing`, Lichii `vk_buffer_cache.cpp:992`).
+            // Non-inline small uniform (`BindSmallUniformReusing`, the upstream reference `vk_buffer_cache.cpp:992`).
             let stage = u.stage as usize;
             let slot_idx = u.slot as usize;
             if u.size > 0
@@ -1591,7 +1591,7 @@ impl RenderUniformResolver {
                 continue;
             }
             // Non-inline large fallback (uses direct guest-RAM pointer when contiguous, matching
-            // Lichii `vk_buffer_cache.cpp:998-1025`).
+            // The upstream reference `vk_buffer_cache.cpp:998-1025`).
             let src_ptr = if let Some(direct) = device_memory.get_direct_ptr(u.device_addr, bytes) {
                 direct
             } else {
@@ -2347,7 +2347,7 @@ impl Runtime<'_> {
         // opening the upload command buffer, and polling timeline semaphores. When collecting into
         // `CommandArena` on `GPUBack` (`scheduler` is `None`), keep reordering enabled so
         // `GPURender` can execute the copy in the upload buffer without breaking its active pass
-        // (matching Lichii `vk_buffer_cache.cpp:1174`).
+        // (matching upstream `vk_buffer_cache.cpp:1174`).
         if !self.this.arena.is_collecting()
             && self
                 .scheduler

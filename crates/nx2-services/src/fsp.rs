@@ -150,7 +150,7 @@ impl FileService {
         self.files.resize(which, sizes, call)?;
         done()
     }
-    /// Lichii reads the attribute after the sizes here, but before them in the next command. By public descriptions it comes
+    /// The upstream reference reads the attribute after the sizes here, but before them in the next command. By public descriptions it comes
     /// first in both.
     fn create_save(&mut self, call: &mut Call<'_>) -> Answer {
         let mut params = call.params();
@@ -208,7 +208,7 @@ impl FileService {
             Which::Temporary => (4, [0; 16], 0),
             Which::Cache(index) => (5, [0; 16], index),
         };
-        // The number of a save, at the start and after the user, is 0 as in Lichii.
+        // The number of a save, at the start and after the user, is 0 as in the upstream reference.
         let record = Out::new().u64(0).u8(USER_SPACE).u8(kind).bytes(8, &user).u64(0);
         let record = record.u64(self.program).u64(lock(volume).used()).u16(index).into_bytes();
         let mut info = [0; INFO];
@@ -599,7 +599,7 @@ impl FileSystem {
         path(call, 0)?;
         Out::new().u64(lock(&self.volume).total()).reply()
     }
-    /// Which lengths are limited, and the limits: names to 0x80 bytes and paths to 0x300, as in Lichii.
+    /// Which lengths are limited, and the limits: names to 0x80 bytes and paths to 0x300, as in the upstream reference.
     fn limits(&mut self, _: &mut Call<'_>) -> Answer {
         const NAME: u32 = 0x80;
         const PATH: u32 = 0x300;

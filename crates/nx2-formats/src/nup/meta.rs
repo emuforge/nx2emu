@@ -1,7 +1,7 @@
 //! What a package says about its game: names, icons, control data.
 //!
 //! Each field has a number, and some files have been written with all numbers one too low. Which it is has to be
-//! guessed from what is in the fields; the rules are Lichii's (`DetectMetadataLayout`).
+//! guessed from what is in the fields; the rules are the reference (`DetectMetadataLayout`).
 
 use crate::bytes::{Fields, Result, check};
 use crate::nx::icon_name;

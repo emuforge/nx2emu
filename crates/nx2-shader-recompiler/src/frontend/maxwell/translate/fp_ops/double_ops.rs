@@ -1,7 +1,7 @@
 //! Maxwell double-precision (`F64`) instruction translators:
 //! `DADD`, `DSET`, `DFMA`, `DMNMX`, `DMUL`, and `DSETP`.
 //!
-//! Ported 1:1 from Lichii `double_add.cpp`, `double_compare_and_set.cpp`,
+//! Ported 1:1 from the upstream reference `double_add.cpp`, `double_compare_and_set.cpp`,
 //! `double_fused_multiply_add.cpp`, `double_min_max.cpp`, `double_multiply.cpp`,
 //! and `double_set_predicate.cpp`.
 

@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/present/window_adapt_pass` (.h, .cpp) of Lichii.
+//! `video_core/renderer_vulkan/present/window_adapt_pass` (.h,.cpp) (upstream reference).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

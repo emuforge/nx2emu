@@ -31,7 +31,7 @@ impl Interface for Network {
 pub struct GeneralService;
 
 impl GeneralService {
-    /// The number is in a buffer. Lichii answers with it as a value, which leaves the buffer as it was.
+    /// The number is in a buffer. the upstream reference answers with it as a value, which leaves the buffer as it was.
     fn client(&mut self, call: &mut Call<'_>) -> Answer {
         call.write(0, &1_u32.to_le_bytes())?;
         done()

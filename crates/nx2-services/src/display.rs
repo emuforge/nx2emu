@@ -1,6 +1,6 @@
 //! The graphics server's session for the display: 305 of the server gives it.
 //!
-//! Its numbers and meanings are Lichii's, mostly guesses.
+//! Its numbers and meanings are the reference, mostly guesses.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,7 +30,7 @@ const BUFFERS: u64 = 0x7fff;
 /// The name of the only display, "default".
 const DEFAULT_DISPLAY: u64 = u64::from_le_bytes(*b"default\0");
 
-/// `VI` 7, for a display that is not there. Lichii has it from what the console's code compares with.
+/// `VI` 7, for a display that is not there. the upstream reference has it from what the console's code compares with.
 const NO_SUCH_DISPLAY: ResultCode = ResultCode::new(114, 7);
 
 /// The commands that have an event tell of a change, where the display can have that change here.
@@ -93,7 +93,7 @@ impl DisplaySession {
         }
     }
 
-    /// `UpdateDisplayRefreshRate`, and the same for the dock, of which Lichii does not tell a running game here. It is looked
+    /// `UpdateDisplayRefreshRate`, and the same for the dock, of which the upstream reference does not tell a running game here. It is looked
     /// at with each picture and each question.
     fn update(&mut self, kernel: &mut dyn KernelCalls) {
         let can_120hz = self.capabilities & DISPLAY_CAPABILITY_120HZ != 0;
@@ -149,7 +149,7 @@ impl DisplaySession {
     /// free again.
     ///
     /// It never waits: a game that chooses between 30 and 60 pictures a second itself measures how long a picture takes it,
-    /// with this call and without its wait for that fence. Lichii holds other games back in this call, as it has their
+    /// with this call and without its wait for that fence. the upstream reference holds other games back in this call, as it has their
     /// buffers free too early.
     fn present(&mut self, call: &mut Call<'_>) -> Answer {
         let words = words::<23>(call)?;
@@ -205,7 +205,7 @@ impl DisplaySession {
     /// The times of the picture that a recorder (3) was given to, for each step in a set of bits (4), and at most so many (6).
     /// The answer is how many bytes they have, and 1 while there are none.
     ///
-    /// All five steps have the time when the picture was shown, as in Lichii. It is a guess for all but that one.
+    /// All five steps have the time when the picture was shown, as in the upstream reference. It is a guess for all but that one.
     fn times(&mut self, call: &mut Call<'_>) -> Answer {
         const STEPS: u32 = 0x1f;
         let words = words::<8>(call)?;
@@ -230,7 +230,7 @@ impl DisplaySession {
         Out::new().u64(display_refresh_rate_wire_mode(self.refresh_hz)).reply()
     }
     /// How large the images may be, as a number that games turn into a size: 1 for 1280x720, 2 for 1920x1080, 4 and 8 for
-    /// 2560x1440 (what one game does with them, from Lichii). The console's own screen has 1920x1080.
+    /// 2560x1440 (what one game does with them, from the upstream reference). The console's own screen has 1920x1080.
     fn max_resolution(&mut self, call: &mut Call<'_>) -> Answer {
         if call.params().u64()? != DEFAULT_DISPLAY {
             return Err(NO_SUCH_DISPLAY.into());
@@ -252,7 +252,7 @@ impl DisplaySession {
     fn dynamic_range(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u64(1).u32(300).reply()
     }
-    /// How bright white is, in the same unit. Both numbers are where the console's own setting starts, as Lichii has it.
+    /// How bright white is, in the same unit. Both numbers are where the console's own setting starts, as the upstream reference has it.
     fn white(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().u32(200).reply()
     }

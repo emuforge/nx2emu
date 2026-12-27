@@ -1,6 +1,6 @@
 //! Maxwell surface load and store translators (`SULD`, `SUST`).
 //!
-//! Ported 1:1 from Lichii `frontend/maxwell/translate/impl/surface_load_store.cpp`.
+//! Ported 1:1 from the upstream reference `frontend/maxwell/translate/impl/surface_load_store.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

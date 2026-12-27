@@ -1,6 +1,6 @@
 //! Maxwell global memory load and store translators (`LDG`, `STG`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/load_store_memory.cpp`.
 
 use crate::environment::Environment;

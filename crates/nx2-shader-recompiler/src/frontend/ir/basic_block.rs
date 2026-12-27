@@ -1,5 +1,5 @@
 //! Basic block and arena-backed intrusive IR storage
-//! (ported from Lichii `frontend/ir/basic_block.{h,cpp}` and `microinstruction.cpp`).
+//! (ported from upstream `frontend/ir/basic_block.{h,cpp}` and `microinstruction.cpp`).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

@@ -1,6 +1,6 @@
 //! A game's data as the one image that games read, made from its files.
 //!
-//! The layout is the one of `fsmitm_romfsbuild.cpp` in Lichii, which comes from Atmosphère: a header, the files' bytes from
+//! The layout is the one of `fsmitm_romfsbuild.cpp` in the upstream reference, which comes from Atmosphère: a header, the files' bytes from
 //! 0x200 on, and behind them two hash tables and two tables of entries, for folders and for files.
 
 use std::collections::BTreeMap;
@@ -108,7 +108,7 @@ const fn entry_size(fields: u32, name: &str) -> u32 {
 /// The image of a game's data. It holds the tables, and reads the files when they are asked for.
 #[must_use]
 pub fn romfs_image(tree: &FileTree) -> File {
-    // The folders by their paths, which begin with `/`, so that they are in the order of Lichii's. The root is "".
+    // The folders by their paths, which begin with `/`, so that they are in the order (upstream reference)'s. The root is "".
     let mut folders = BTreeMap::from([(String::new(), Folder::default())]);
     for path in tree.0.keys() {
         let path = format!("/{path}");

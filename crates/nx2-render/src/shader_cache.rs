@@ -1,4 +1,4 @@
-//! `video_core/shader_cache` (.h and .cpp) of Lichii.
+//! `video_core/shader_cache` (.h and.cpp) (upstream reference).
 //!
 //! The engines and graphics memory of `ChannelSetupCaches` are arguments. A program is held by an `Arc`, which takes the place
 //! of `storage` and of the pointers into it, and an entry is named by its address in the lookup cache. Only the thread of the
@@ -618,7 +618,7 @@ impl ShaderCache {
             return Ok(None);
         }
         let cache_v2 = self.shader_cache_v2.clone();
-        // The program lies at its own address here, where Lichii gives the base and an offset
+        // The program lies at its own address here, where the upstream reference gives the base and an offset
         // that its native environment then sets to zero.
         let made = ComputeEnvironment::new(
             kepler_compute,

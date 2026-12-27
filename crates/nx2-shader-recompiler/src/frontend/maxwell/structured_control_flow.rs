@@ -1,6 +1,6 @@
 //! Structured control-flow reconstruction (goto elimination and ASL builder).
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/structured_control_flow.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/structured_control_flow.{h,cpp}`.
 
 use std::collections::HashMap;
 

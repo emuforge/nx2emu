@@ -1,5 +1,5 @@
 //! Identity and Void instruction removal pass
-//! (ported from Lichii `ir_opt/identity_removal_pass.cpp`).
+//! (ported from upstream `ir_opt/identity_removal_pass.cpp`).
 
 use crate::frontend::ir::opcodes::Opcode;
 use crate::frontend::ir::program::Program;

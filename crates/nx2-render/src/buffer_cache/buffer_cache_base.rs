@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/buffer_cache_base` (.h) of Lichii, with what the buffer cache uses of
+//! `video_core/buffer_cache/buffer_cache_base` (.h) (upstream reference), with what the buffer cache uses of
 //! `video_core/control/channel_state_cache` (.h, .inc).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -392,7 +392,7 @@ impl Default for IndexUsageMemo {
     }
 }
 
-/// Per-slot cached bind memo (adapted from Eglantine c6d2acd37a): skips TouchBuffer,
+/// Per-slot cached bind memo: skips TouchBuffer,
 /// SynchronizeBuffer, and MarkUsage when the same binding re-binds in the same tick/frame with
 /// unchanged CPU/GPU dirty serials (surviving unrelated tracked cbuf writes and unrelated GPU
 /// writes on non-GPU-written pages) and no owed list words.
@@ -517,7 +517,7 @@ impl Default for UniformKeep {
 
 /// Shared completion state between `GPUBack` (`ReadDownload`) and `GPURender`
 /// (`play_unlent_read_download`) for an unlent read/early download whose staging copy and submit
-/// run asynchronously on `GPURender` (Lichii `Nx2PendingReadTick`).
+/// run asynchronously on `GPURender` (upstream `Nx2PendingReadTick`).
 pub struct Nx2PendingReadTick {
     pub tick: AtomicU64,
     pub staging: Mutex<Option<StagingBufferRef>>,
@@ -568,7 +568,7 @@ impl Nx2PendingReadTick {
     }
 }
 
-/// One source buffer copy inside an unlent read/early download (Lichii `Nx2UnlentReadCopy`).
+/// One source buffer copy inside an unlent read/early download (upstream `Nx2UnlentReadCopy`).
 #[derive(Clone, Copy)]
 pub struct Nx2UnlentReadCopy {
     pub src: ash::vk::Buffer,
@@ -576,7 +576,7 @@ pub struct Nx2UnlentReadCopy {
 }
 
 /// Read/early download prepared on `GPUBack` for asynchronous staging + recording on `GPURender`
-/// (Lichii `Nx2UnlentReadDownload`).
+/// (upstream `Nx2UnlentReadDownload`).
 #[derive(Default)]
 pub struct Nx2UnlentReadDownload {
     pub copies: Vec<Nx2UnlentReadCopy>,
@@ -672,7 +672,7 @@ pub struct PendingReport {
 pub const LIST_PAGE_SIZE: u64 = 1 << nx2::NX2_WRITTEN_PAGE_BITS;
 
 /// One command-list page copy captured on `GPUBack` for `GPURender` (`Nx2UnlentListCopy`,
-/// Lichii `buffer_cache_base.h:2002`).
+/// The upstream reference `buffer_cache_base.h:2002`).
 #[derive(Clone, Copy)]
 pub struct Nx2UnlentListCopy {
     pub src: ash::vk::Buffer,
@@ -717,7 +717,7 @@ impl SharedListPagesState {
 pub(crate) type SharedListPages = Arc<SharedListPagesState>;
 
 /// Reads a completed command-list page copy directly on the front thread without waking `GPUBack`,
-/// matching Lichii `BufferCache::Nx2ReadListCopy`. Returns `None` only when a non-pending read
+/// matching upstream `BufferCache::Nx2ReadListCopy`. Returns `None` only when a non-pending read
 /// must wait on `Scheduler` for an unsubmitted/in-flight copy.
 pub(crate) fn try_read_list_copy_direct(
     state: &SharedListPages,
@@ -1924,7 +1924,7 @@ impl BufferCache {
     }
 
     /// Whether GPU-written buffer ranges are copied back to guest memory at the next fence;
-    /// otherwise only when something flushes them (as upstream yuzu below High GPU accuracy). Not
+    /// otherwise only when something flushes them (below High GPU accuracy). Not
     /// for Switch 2 titles, whose CPU rarely reads GPU-written memory, while the copies of every
     /// fence cost bandwidth and hold the cache. NX2EMU_BUFFER_DOWNLOADS=0/1 forces it.
     #[must_use]

@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_staging_buffer_pool` (.h and .cpp) of Lichii, with `vk_stream_ring.h` in [`vk_stream_ring`]
+//! `video_core/renderer_vulkan/vk_staging_buffer_pool` (.h and.cpp) (upstream reference), with `vk_stream_ring.h` in [`vk_stream_ring`]
 //! and `vk_staging_buffer_entries.h` in [`vk_staging_buffer_entries`].
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

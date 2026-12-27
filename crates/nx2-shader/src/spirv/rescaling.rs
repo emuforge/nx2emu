@@ -1,10 +1,10 @@
-//! Programs of a host that draws with more or fewer pixels than the console. After Lichii's `RescalingPass`
+//! Programs of a host that draws with more or fewer pixels than the console. after the reference `RescalingPass`
 //! (`shader_recompiler/ir_opt/rescaling_pass.cpp`) and its push constants (`backend/spirv/spirv_emit_context.cpp`).
 //!
 //! What a program knows about pixels stays the console's: where a pixel is, how large a texture is and which texel is read.
 //! Whether a texture is scaled is a bit that the draw pushes.
 //!
-//! One difference: Lichii takes the bits of a position that goes through a shuffle for a whole number, and multiplies that.
+//! One difference: the upstream reference takes the bits of a position that goes through a shuffle for a whole number, and multiplies that.
 //! Here a position is divided before the shuffle, as everywhere else.
 
 use super::{Id, PUSHED, Writer, op, put};

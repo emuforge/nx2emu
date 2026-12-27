@@ -83,7 +83,7 @@ impl Lift {
     }
 
     /// `ISBERD` and `ISBEWR`: the buffers between a task program, its mesh programs, and what draws. Addresses are bytes, also
-    /// with `SKEW`. After Lichii.
+    /// with `SKEW`. after the reference.
     pub(super) fn stage_buffer(&mut self, instruction: &Instruction) -> Result<(), Error> {
         let error = unsupported(self.offset, instruction);
         let is_task = self.stage == Stage::Task;
@@ -229,7 +229,7 @@ impl Lift {
             let mut value = self.emit(Op::Attribute { place, between, centroid }, &[]);
             if between == Between::Space {
                 // The console gives the value divided by w, and the program multiplies by w. Hosts do both.
-                // Lichii leaves the program's own product with 1/w in, too: without it, colours differ by a rounding.
+                // The upstream reference leaves the program's own product with 1/w in, too: without it, colours differ by a rounding.
                 let place = *POSITION.end();
                 let w = Op::Attribute { place, between: Between::Flat, centroid: false };
                 let w = self.emit(w, &[]);

@@ -1,5 +1,5 @@
 //! Matrix multiply-accumulate (`HMMA.1688` / `HMMA.16816`): compact software warp helper
-//! (matching Lichii `emit_spirv_tensor.cpp::DefineSoftwareMatrixFunctions`) and optional native
+//! (matching upstream `emit_spirv_tensor.cpp::DefineSoftwareMatrixFunctions`) and optional native
 //! `SPV_KHR_cooperative_matrix` emission when the host advertises `[16, 8, 16]` support.
 
 use super::{FUNCTION, Id, Writer, op};
@@ -82,7 +82,7 @@ impl Writer<'_> {
         self.emit(op::FunctionCall, ret_ty, &[func, a, b, c])
     }
 
-    /// Native `SPV_KHR_cooperative_matrix` 16x8x16 FP16 multiply-accumulate (matches Lichii
+    /// Native `SPV_KHR_cooperative_matrix` 16x8x16 FP16 multiply-accumulate (matches the upstream reference
     /// `EmitCooperativeHmma`).
     fn emit_native_coop_hmma(&mut self, depth: u8, a: Id, b: Id, c: Id) -> Id {
         let int = self.int();
@@ -312,7 +312,7 @@ impl Writer<'_> {
     }
 
     /// Rounds an F32 value to IEEE binary16 (ties-to-even) represented as F32, without relying on
-    /// `unpack(pack(x))` which drivers can fold away (matches Lichii `emit_spirv_tensor.cpp:1066`).
+    /// `unpack(pack(x))` which drivers can fold away (matches upstream `emit_spirv_tensor.cpp:1066`).
     fn round_f32_to_f16_as_f32(&mut self, value: Id) -> Id {
         let float = self.float();
         let bits = self.on_ints(op::Bitcast, &[value]);

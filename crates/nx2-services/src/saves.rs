@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use nx2_formats::{File, FileTree};
 use nx2_types::ResultCode;
 
-/// Codes of the file service, as in Lichii.
+/// Codes of the file service, as in the upstream reference.
 pub(crate) mod codes {
     use nx2_types::ResultCode;
 

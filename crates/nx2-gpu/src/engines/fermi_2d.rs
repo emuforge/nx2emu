@@ -1,4 +1,4 @@
-//! `video_core/engines/fermi_2d` (.h, .cpp) of Lichii: the 2D class, which copies between surfaces.
+//! `video_core/engines/fermi_2d` (.h,.cpp) (upstream reference): the 2D class, which copies between surfaces.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

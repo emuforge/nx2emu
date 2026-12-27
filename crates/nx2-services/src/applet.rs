@@ -109,7 +109,7 @@ impl Applet {
             vr: false,
             auto_sleep_disabled: false,
             idle_extension: 0,
-            // Lichii's, which is where they are from.
+            // The reference, which is where they are from.
             volumes: [0.25, 1.0],
             in_front: true,
             handling: Handling::SuspendHomeSleep,

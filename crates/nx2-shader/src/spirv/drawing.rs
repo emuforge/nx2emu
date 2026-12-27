@@ -1,4 +1,4 @@
-//! What the state adds to a vertex or a pixel program, before it and behind it. After Lichii.
+//! What the state adds to a vertex or a pixel program, before it and behind it. after the reference.
 
 use super::{Id, Writer, op};
 use crate::ir::{Between, Op, Output};

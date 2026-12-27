@@ -1,4 +1,4 @@
-//! `video_core/framebuffer_config` (.h, .cpp) of Lichii, with the `BufferTransformFlags` and `Common::Rectangle<int>` that it
+//! `video_core/framebuffer_config` (.h,.cpp) (upstream reference), with the `BufferTransformFlags` and `Common::Rectangle<int>` that it
 //! uses.
 //!
 //! Left out: `FilterLayerStack` and `layer_stack_mask` (framebuffer_config.cpp:14-33), which only the screenshots and the

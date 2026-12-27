@@ -1,5 +1,5 @@
 //! `common/logging.h` as far as the pipelines use it: a line on the standard error stream. `log_debug!` prints only with
-//! debug assertions, as Lichii's default filter leaves these lines out.
+//! debug assertions, as the reference default filter leaves these lines out.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

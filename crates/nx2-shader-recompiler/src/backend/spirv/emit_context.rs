@@ -1,5 +1,5 @@
 //! SPIR-V module emission context, resource declarations, and helper routines
-//! (ported from Lichii `spirv_emit_context.{h,cpp}`).
+//! (ported from upstream `spirv_emit_context.{h,cpp}`).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut, Index};

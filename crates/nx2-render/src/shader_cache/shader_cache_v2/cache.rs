@@ -1,4 +1,4 @@
-//! `video_core/shader_cache_v2/cache` (.h and .cpp) of Lichii. The counts for its stutter trace, a developer tool, are
+//! `video_core/shader_cache_v2/cache` (.h and.cpp) (upstream reference). The counts for its stutter trace, a developer tool, are
 //! left out (cache.cpp:149-152).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -18,7 +18,7 @@ use super::records::{
 use crate::shader_environment::capture::LoweredNativeCode;
 use crate::shader_environment::log::log_info;
 
-/// The log of a title, in its shader cache directory (v3 uses Lichii 1:1 lowered Maxwell + SPIR-V).
+/// The log of a title, in its shader cache directory (v3 uses the upstream reference 1:1 lowered Maxwell + SPIR-V).
 pub const FILE_NAME: &str = "nx2-cache.v3.bin";
 /// What the driver compiled for that title's pipelines, beside it (driver_blobs)
 pub const DRIVER_FILE_NAME: &str = "nx2-cache.v3.driver.bin";

@@ -1,4 +1,4 @@
-// Runs Lichii's own formulas on made-up data, and prints each case with its numbers and what came out.
+// Runs the reference's own formulas on made-up data, and prints each case with its numbers and what came out.
 // `expected.txt` is what it printed, and `src/tests.rs` runs the same cases.
 #include <bit>
 #include <cstdio>

@@ -117,7 +117,7 @@ pub trait EngineState {
     }
     /// Which mappings hold now. While this is the same, what [`EngineState::translate`] gave is still true.
     fn mappings(&self) -> Mappings;
-    /// The engines of the channel that the call is for, and its memory: `VideoCommon::ChannelInfo` of Lichii. A renderer for
+    /// The engines of the channel that the call is for, and its memory: `VideoCommon::ChannelInfo` (upstream reference). A renderer for
     /// which [`Renderer::is_rasterizer`] is true gets them with every state, and others do not.
     fn channel(&mut self) -> Option<ChannelEngines<'_>> {
         log::missing("the engines of a channel (EngineState::channel)");
@@ -150,13 +150,13 @@ pub trait EngineState {
     }
     /// `MemoryManager::FlushCaching`: adds the writes of the lists that the caches were not told of yet to `writes`. The
     /// renderer gives them to its `inner_invalidation`, `invalidate_inline_data` and `invalidate_constant_buffer_data`, in this
-    /// order, where Lichii's calls `FlushCaching`.
+    /// order, where the reference calls `FlushCaching`.
     fn flush_caching(&mut self, writes: &mut CachedWrites) {
         let _ = writes;
     }
 }
 
-/// `VideoCommon::ChannelInfo`: what a renderer after Lichii's keeps of the channel that is bound.
+/// `VideoCommon::ChannelInfo`: what a renderer after the reference keeps of the channel that is bound.
 pub struct ChannelEngines<'a> {
     /// The 3D engine.
     pub maxwell_3d: &'a mut Maxwell3D,
@@ -311,7 +311,7 @@ pub enum QueryKind {
 }
 
 impl QueryKind {
-    /// What a report of Lichii's numbers counts, as far as it does.
+    /// What a report (upstream reference)'s numbers counts, as far as it does.
     pub(crate) const fn of(query_type: QueryType) -> Option<Self> {
         Some(match query_type {
             QueryType::Payload => return None,
@@ -426,11 +426,11 @@ pub trait View: Send + Sync {
         None
     }
     /// Marks a GPU-written device page as carrying command lists (`Nx2MarkCommandListPage`,
-    /// Lichii `dma_pusher.cpp:1496`) directly on the front thread.
+    /// The upstream reference `dma_pusher.cpp:1496`) directly on the front thread.
     fn mark_command_list_page(&self, addr: DAddr) {
         let _ = addr;
     }
-    /// Queries a host GPU timeline tick directly on the front thread (`IsGpuTickDone`, Lichii
+    /// Queries a host GPU timeline tick directly on the front thread (`IsGpuTickDone`, the upstream reference
     /// `vk_rasterizer.cpp:4636-4646`). Returns `Some((is_free, is_submitted))`, or `None` if
     /// unsupported. When `!is_submitted`, the front asks `GPURender` to flush deferred work via
     /// [`Self::request_render_flush`] (falling back to `ring.request_flush()`).
@@ -439,7 +439,7 @@ pub trait View: Send + Sync {
         None
     }
     /// Directly asks `GPURender` to flush deferred Vulkan work (`GpuSplit::RequestIdleHook` with
-    /// `render_flush_active`, Lichii `gpu_split.h:979-985`), waking `GPURender` without hopping
+    /// `render_flush_active`, the upstream reference `gpu_split.h:979-985`), waking `GPURender` without hopping
     /// through `GPUBack`. Returns `true` if `GPURender` is active and accepted the request, or
     /// `false` to fall back to waking `GPUBack`.
     fn request_render_flush(&self) -> bool {
@@ -542,11 +542,11 @@ pub trait Renderer: Send {
     /// The last picture shown, read back. For developer programs.
     fn read_frame(&mut self) -> Option<Frame>;
 
-    // From here on: `RasterizerInterface` of Lichii (video_core/rasterizer_interface.h), for a renderer that is written after
+    // From here on: `RasterizerInterface` (upstream reference) (video_core/rasterizer_interface.h), for a renderer that is written after
     // its `RasterizerVulkan`. Addresses are of the console's memory unless they are called graphics addresses.
 
-    /// It is written after Lichii's rasterizer. The front end calls it on its own thread then, reads and writes guest memory
-    /// itself where Lichii's does, and tells it of that with the methods below. It never calls [`Renderer::try_draw`],
+    /// It is written after the reference rasterizer. The front end calls it on its own thread then, reads and writes guest memory
+    /// itself where the reference does, and tells it of that with the methods below. It never calls [`Renderer::try_draw`],
     /// [`Renderer::prepare`], [`Renderer::copy`], [`Renderer::inline_write`], [`Renderer::query`], [`Renderer::latest`] or
     /// [`Renderer::newer`] of one.
     fn is_rasterizer(&self) -> bool {

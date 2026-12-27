@@ -1,7 +1,7 @@
 //! Maxwell single-precision (`F32`) arithmetic and special-function instruction translators:
 //! `FADD`, `FFMA`, `FMUL`, `FMNMX`, `MUFU`, `RRO`, and `FSWZADD`.
 //!
-//! Ported 1:1 from Lichii `floating_point_add.cpp`, `floating_point_fused_multiply_add.cpp`,
+//! Ported 1:1 from the upstream reference `floating_point_add.cpp`, `floating_point_fused_multiply_add.cpp`,
 //! `floating_point_min_max.cpp`, `floating_point_multi_function.cpp`,
 //! `floating_point_multiply.cpp`, `floating_point_range_reduction.cpp`,
 //! and `floating_point_swizzled_add.cpp`.
@@ -433,7 +433,7 @@ impl<'a, 'b, E: Environment + ?Sized> TranslatorVisitor<'a, 'b, E> {
     pub fn FSWZADD(&mut self, insn: u64) {
         let dest_reg = Reg::from_u32(bits(insn, 0, 8) as u32);
         let swizzle_bits = bits(insn, 28, 8) as u32;
-        // Bit 38 (ndv) is stubbed in Lichii with a warning log only.
+        // Bit 38 (ndv) is stubbed in the upstream reference with a warning log only.
         let _ndv = bit(insn, 38);
         let round = FpRounding::from_u64(bits(insn, 39, 2));
         let ftz = bit(insn, 44);

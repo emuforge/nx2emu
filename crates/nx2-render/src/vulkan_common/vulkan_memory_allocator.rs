@@ -1,12 +1,12 @@
-//! Lichii: `video_core/vulkan_common/vulkan_memory_allocator.h`, `vulkan_memory_allocator.cpp`, and in [`unbacked_fallback`]
+//! The upstream reference: `video_core/vulkan_common/vulkan_memory_allocator.h`, `vulkan_memory_allocator.cpp`, and in [`unbacked_fallback`]
 //! `unbacked_fallback.h`.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //! SPDX-License-Identifier: GPL-2.0-or-later
 //!
-//! Lichii has its memory from the Vulkan Memory Allocator, a C++ library. What it uses of that is ported in [`vma`], a file of its
-//! own with its own license. This file is all Lichii's.
+//! The upstream reference has its memory from the Vulkan Memory Allocator, a C++ library. What it uses of that is ported in [`vma`], a file of its
+//! own with its own license. This file is all the reference.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -920,7 +920,7 @@ pub fn log_memory_statistics(device: &Device) {
     }
 }
 
-/// Lichii: `video_core/vulkan_common/unbacked_fallback.h`
+/// The upstream reference: `video_core/vulkan_common/unbacked_fallback.h`
 pub mod unbacked_fallback {
     /// Images over both limits are never backed (title 1's sparse texture arrays reach 4.5G texels, ~23 GB): VMA would quietly
     /// place them in system memory once VRAM is full. Texels alone also caught Metroid Prime 4's 1408x256x1008 BC1 and BC6H

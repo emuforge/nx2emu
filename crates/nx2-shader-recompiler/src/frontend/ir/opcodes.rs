@@ -1,4 +1,4 @@
-//! Complete IR opcode table (ported 1:1 from Lichii `frontend/ir/opcodes.{h,cpp,inc}`).
+//! Complete IR opcode table (ported 1:1 from the upstream reference `frontend/ir/opcodes.{h,cpp,inc}`).
 
 use std::fmt;
 

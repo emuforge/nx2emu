@@ -1,4 +1,4 @@
-//! Byte-addressed storage image format helper (ported from Lichii `byte_addressed_image.h`).
+//! Byte-addressed storage image format helper (ported from upstream `byte_addressed_image.h`).
 
 use crate::shader_info::TexturePixelFormat;
 

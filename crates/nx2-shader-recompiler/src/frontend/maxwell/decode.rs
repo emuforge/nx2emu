@@ -1,6 +1,6 @@
 //! Maxwell SASS instruction decoder.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/decode.{h,cpp}` and `maxwell.inc`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/decode.{h,cpp}` and `maxwell.inc`.
 
 use super::opcodes::Opcode;
 

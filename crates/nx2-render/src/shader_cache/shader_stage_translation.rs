@@ -1,4 +1,4 @@
-//! `video_core/shader_stage_translation` (.h and .cpp) of Lichii.
+//! `video_core/shader_stage_translation` (.h and.cpp) (upstream reference).
 //!
 //! `ShaderPools` is not here: nx2-shader keeps what it makes itself, so nobody lends it memory.
 //

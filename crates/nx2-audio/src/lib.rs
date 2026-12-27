@@ -4,7 +4,7 @@
 //! [`Renderer::frame`] then makes 5 ms of sound. Nothing here has a thread, a clock or a device: the
 //! service says when a frame is due, and takes what comes out.
 //!
-//! It is a port of Lichii's `audio_core/renderer`, which comes from yuzu.
+//! Implements the Switch/Switch 2 `audio_core/renderer` DSP pipeline (see `ATTRIBUTION.md`).
 #![forbid(unsafe_code)]
 
 mod effects;

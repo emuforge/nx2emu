@@ -1,7 +1,7 @@
 //! `nx2:vdec` and `nx2:vdecsvc`: movies. A game takes the packets out of its own file, sends them here, lends images for the
 //! pictures, and is told by a syncpoint when there is a picture in one.
 //!
-//! The commands, `MovieClock` pacing, and what they mean are from Lichii (`nx2_gsv.h` and `nx2_movie_clock.h`).
+//! The commands, `MovieClock` pacing, and what they mean are from the upstream reference (`nx2_gsv.h` and `nx2_movie_clock.h`).
 //! `nx2-video` turns the packets into pictures.
 
 use std::collections::{BTreeSet, VecDeque};
@@ -25,19 +25,19 @@ use crate::spaces::codes;
 const BUSY: ResultCode = ResultCode::new(111, 3603);
 /// No picture is done.
 const EMPTY: ResultCode = ResultCode(0x1c_286f);
-/// Packets that wait before others are refused, as in Lichii.
+/// Packets that wait before others are refused, as in the upstream reference.
 const MOST_PACKETS: usize = 24;
 /// Pictures that are kept while no image is free.
 const MOST_AHEAD: usize = 2;
-/// Maximum consecutive late frames dropped before outputting one (Lichii `MaxDroppedInARow`).
+/// Maximum consecutive late frames dropped before outputting one (upstream `MaxDroppedInARow`).
 const MAX_DROPPED_IN_A_ROW: u32 = 30;
-/// A client holding more output images than this paces frames itself (Lichii `MaxHeldForPacing`).
+/// A client holding more output images than this paces frames itself (upstream `MaxHeldForPacing`).
 const MAX_HELD_FOR_PACING: usize = 2;
 
 /// Makes a decoder for a format name such as `video/vp9` or `video/av1` and configured size.
 pub(crate) type Decoders = Arc<dyn Fn(&str, u32, u32) -> Option<Box<dyn Decoder>> + Send + Sync>;
 
-/// The clock a video decoder session (`nx2:vdecsvc`) drops late frames by (after Lichii `Nx2MovieClock`).
+/// The clock a video decoder session (`nx2:vdecsvc`) drops late frames by (after the reference `Nx2MovieClock`).
 ///
 /// Tracks the PTS the movie's audio has reached in host microseconds so unpaced players (which show one
 /// decoded frame per rendered frame without skipping) stay in sync with audio instead of falling behind,
@@ -278,7 +278,7 @@ impl Shared {
     }
 
     /// After the last picture, the images that are left are ends of the movie, too: a game takes one for each that is counted.
-    /// Lichii does so for one game only; that it is so for all is a guess.
+    /// The upstream reference does so for one game only; that it is so for all is a guess.
     fn end_all(&self, state: &mut State) {
         if !state.ended[1] || !state.packets.is_empty() || !state.frames.is_empty() {
             return;
@@ -291,7 +291,7 @@ impl Shared {
         }
     }
 
-    /// Drops decoded frames already overtaken by a newer decoded frame (Lichii `DropOvertakenFrames`).
+    /// Drops decoded frames already overtaken by a newer decoded frame (upstream `DropOvertakenFrames`).
     ///
     /// Returns `true` when only a single late frame remains and more input is queued, signaling the
     /// decode loop to decode the next packet before filling an output image.
@@ -600,7 +600,7 @@ impl VideoDecoder {
             state.dropped_in_a_row = 0;
         }
         if name.is_empty() {
-            // Defer codec detection until the first input packet (Lichii `INx2VideoSession::Configure`).
+            // Defer codec detection until the first input packet (upstream `INx2VideoSession::Configure`).
             return done();
         }
         if self.codec.as_deref() == Some(&*name) {
@@ -1041,7 +1041,7 @@ mod tests {
         s.server.fails(k, 991, &large, codes::BAD_SIZE);
         s.server.fails(k, 911, &wish(1, &[3, 1]), codes::BAD_SIZE);
         s.server.fails(k, 911, &wish(1, &[1, 9]), codes::NOT_THERE);
-        // Decoder images can be queried (428) and unmapped (427) just like native images (Lichii `nx2_gsv.h`).
+        // Decoder images can be queried (428) and unmapped (427) just like native images (upstream `nx2_gsv.h`).
         let queried = s.server.call(k, 428, &bytes(&[s.image]));
         assert_eq!(queried.result, ResultCode::SUCCESS);
         assert_eq!(queried.data.len(), 148);

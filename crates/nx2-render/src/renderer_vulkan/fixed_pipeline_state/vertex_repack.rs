@@ -1,4 +1,4 @@
-//! The part of `video_core/renderer_vulkan/vertex_repack.h` of Lichii that the pipelines use. The rest is with the buffer
+//! The part of `video_core/renderer_vulkan/vertex_repack.h` (upstream reference) that the pipelines use. The rest is with the buffer
 //! cache, which repacks.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later

@@ -104,7 +104,7 @@ impl Machine {
         }
     }
 
-    /// Tells a thread that just got the core how long it ran before (Lichii, `KThread::UpdateTlsThreadCpuTime`).
+    /// Tells a thread that just got the core how long it ran before (upstream `KThread::UpdateTlsThreadCpuTime`).
     fn tell_cpu_time(&self, id: ThreadId, now: u64) {
         let thread = self.threads.get(id);
         let value = thread.ticks.wrapping_sub(now);

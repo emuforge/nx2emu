@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/present` of Lichii: how the layers of a picture are drawn into a frame.
+//! `video_core/renderer_vulkan/present` (upstream reference): how the layers of a picture are drawn into a frame.
 //!
 //! Left out: anti-aliasing (`fxaa`, `smaa`, `anti_alias_pass`), the upscalers (`fsr`, `fsr3`, `sgsr`), post-processing
 //! (`post_process`), frame generation (`lsfg*`) and HDR output (`hdr_convert`). The scaling filter is the default, bilinear.

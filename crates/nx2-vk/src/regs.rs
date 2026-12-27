@@ -194,7 +194,7 @@ impl Regs<'_> {
 
     /// The part of a target of `width` x `height` that a clear writes.
     ///
-    /// That the surface clip counts is Lichii's reading. How a clear treats a lower left origin is a guess: Lichii turns
+    /// That the surface clip counts is the reference reading. How a clear treats a lower left origin is a guess: the upstream reference turns
     /// the scissor around, and it knows no clear rectangle.
     pub fn clear_rect(self, width: u32, height: u32) -> Rect {
         let control = self.get(0x10f8);

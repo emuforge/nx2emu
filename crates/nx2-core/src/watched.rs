@@ -122,7 +122,7 @@ impl Renderer for Watched {
     fn read_frame(&mut self) -> Option<Frame> {
         self.renderer.read_frame()
     }
-    // What only a renderer after Lichii's needs.
+    // What only a renderer after the reference needs.
     fn is_rasterizer(&self) -> bool {
         self.renderer.is_rasterizer()
     }

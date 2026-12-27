@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `video_core/renderer_vulkan/maxwell_to_vk` (.h and .cpp) of Lichii.
+//! `video_core/renderer_vulkan/maxwell_to_vk` (.h and.cpp) (upstream reference).
 //!
 //! The register types keep the names of maxwell_3d.h. A register can hold any word, so every match has an arm for what
 //! no name stands for, where C++ falls out of its `switch`.

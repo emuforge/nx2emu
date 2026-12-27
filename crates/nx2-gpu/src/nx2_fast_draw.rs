@@ -1,4 +1,4 @@
-//! `video_core/nx2_fast_draw` (.h, .cpp) of Lichii.
+//! `video_core/nx2_fast_draw` (.h,.cpp) (upstream reference).
 //!
 //! What the thread that draws alone writes (the delta, the ring of device writes) is thread local
 //! here, as it is a plain global there.
@@ -50,7 +50,7 @@ pub const REASON_NAMES: [&str; Reason::Count as usize] = [
 ];
 
 /// Cache-line isolated atomic wrapper preventing false sharing between `draws`, `GPURender`,
-/// `graphics`, and guest CPU threads (Lichii `nx2_fast_draw.h:59-171`).
+/// `graphics`, and guest CPU threads (upstream `nx2_fast_draw.h:59-171`).
 #[repr(align(64))]
 struct CacheAligned<T>(T);
 
@@ -407,7 +407,7 @@ impl Delta {
 }
 
 /// Moves the delta into `out` and clears it, copying only the active write ranges (matching
-/// Lichii `TakeDelta` in `nx2_fast_draw.h:366-380` instead of memcpy/memset of all 544 bytes).
+/// The upstream reference `TakeDelta` in `nx2_fast_draw.h:366-380` instead of memcpy/memset of all 544 bytes).
 #[inline]
 pub fn take_delta(out: &mut Delta) {
     G_THREAD_DELTA.with_borrow_mut(|state| {

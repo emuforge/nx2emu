@@ -1,4 +1,4 @@
-//! `core/hle/service/nx2_present_pacer.h` of Lichii: how long a picture stays, and at which rate the display refreshes.
+//! `core/hle/service/nx2_present_pacer.h` (upstream reference): how long a picture stays, and at which rate the display refreshes.
 //!
 //! [`Display`] is ours. It has the grid that the refresh event and the pictures share, and what the player sets.
 //
@@ -98,7 +98,7 @@ pub fn present_interval(
         rate @ 30..=240 => rate,
         _ => 60,
     };
-    // With another rate the refresh event paces the game, and its swap interval counts for nothing. Lichii does the second
+    // With another rate the refresh event paces the game, and its swap interval counts for nothing. the upstream reference does the second
     // part, one refresh at least, for a game that does not begin its pictures on that event. It changes nothing for others.
     let vblank_interval = match settings.vsync_hz {
         60 => paced_vblank_interval(swap_interval, requested_refresh, display_refresh_hz),
@@ -124,7 +124,7 @@ pub struct PresentPacer {
 
 impl PresentPacer {
     /// The deadline for the picture that is ready at `now`: the last one and the interval, or anew from `now` once it is
-    /// more than one interval late. `refresh` is the last refresh of the display. Lichii begins anew at `now`; here the
+    /// more than one interval late. `refresh` is the last refresh of the display. the upstream reference begins anew at `now`; here the
     /// pictures after it come with the refreshes that the game counts, as on the console.
     pub fn advance(&mut self, now: Instant, interval: Duration, refresh: Instant) -> Step {
         let deadline = self.last_deadline.map_or(now, |last| last + interval);

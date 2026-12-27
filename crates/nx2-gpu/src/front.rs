@@ -1,5 +1,5 @@
 //! The front end for a console that runs: the port of the services on one side, and a renderer on the other. One thread
-//! has the channels. A renderer that is written after Lichii's draws on another one ([`crate::split`]).
+//! has the channels. A renderer that is written after the reference draws on another one ([`crate::split`]).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(target_os = "linux")]
@@ -32,7 +32,7 @@ use crate::sparse_regions::SparseRegions;
 
 /// How long the thread waits until it looks again at a value in memory: nobody says when the game changes it.
 const LOOK_AGAIN: Duration = Duration::from_micros(300);
-/// The same with a renderer that is written after Lichii's, whose fences are only found to be reached when it is asked:
+/// The same with a renderer that is written after the reference's, whose fences are only found to be reached when it is asked:
 /// often for a while after something was done, and then less often (gpu_thread.cpp).
 const POLL_FAST: Duration = Duration::from_micros(20);
 const POLL_SLOW: Duration = Duration::from_micros(150);
@@ -517,7 +517,7 @@ impl Worker {
                 break;
             }
             if self.has_held() {
-                // Lichii `gpu_thread.cpp:114-125`: resume suspended channels BEFORE popping a new
+                // The upstream reference `gpu_thread.cpp:114-125`: resume suspended channels BEFORE popping a new
                 // job so a lower-numbered producer channel cannot overtake a woken waiter (such as
                 // an `ACQUIRE_EQUAL` waiter whose prior step just landed).
                 let resumed = self.resume_pending();
@@ -880,7 +880,7 @@ impl Worker {
     }
 
     /// Shows the next picture when it is ready and its time has come (`PaceToVblank`, and `Nx2PresentReleaseQueue` for the
-    /// buffer). A picture is free again when the next one is there, as on the console. Lichii frees it at its own deadline.
+    /// buffer). A picture is free again when the next one is there, as on the console. the upstream reference frees it at its own deadline.
     fn show(&mut self) -> bool {
         let shared = &mut self.gpu.shared;
         let reached = |fence: &Fence| fence.reached(shared.syncpoints.value(fence.id));

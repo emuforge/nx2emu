@@ -1,4 +1,4 @@
-//! Containers that are made here, after the cases of Lichii's `nup_validation.cpp`, `nup_zstd_read.cpp` and `nup_metadata.cpp`.
+//! Containers that are made here, after the cases (upstream reference)'s `nup_validation.cpp`, `nup_zstd_read.cpp` and `nup_metadata.cpp`.
 
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 

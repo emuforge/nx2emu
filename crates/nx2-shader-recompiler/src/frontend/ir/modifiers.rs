@@ -1,4 +1,4 @@
-//! IR instruction flag modifiers (ported from Lichii `frontend/ir/modifiers.h`).
+//! IR instruction flag modifiers (ported from upstream `frontend/ir/modifiers.h`).
 
 use crate::shader_info::{ImageFormat, TextureType};
 

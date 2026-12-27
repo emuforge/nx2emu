@@ -310,7 +310,7 @@ impl Shape {
         })
     }
 
-    /// The format that the image has on the card. ASTC is decoded, and becomes BC7 where the pixels would take much. Lichii
+    /// The format that the image has on the card. ASTC is decoded, and becomes BC7 where the pixels would take much. the upstream reference
     /// makes BC3 of all ASTC of this console on cards with less than 20 GiB.
     pub fn on_card(&self) -> vk::Format {
         let format = format::on_card(self.format);

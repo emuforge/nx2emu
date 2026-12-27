@@ -1,6 +1,6 @@
 //! Maxwell `FLO` (find leading one) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/find_leading_one.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/find_leading_one.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::throw_not_implemented;

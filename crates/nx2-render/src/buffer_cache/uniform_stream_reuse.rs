@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/uniform_stream_reuse` (.h) of Lichii.
+//! `video_core/buffer_cache/uniform_stream_reuse` (.h) (upstream reference).
 //!
 //! Each slot caches the direct host pointer to its 4 KiB guest page (`cached_host_serial`,
 //! `cached_page`, `cached_page_ptr`) so single-page and contiguous two-page uniform binds compare
@@ -145,7 +145,7 @@ impl UniformStreamReuse {
     }
 }
 
-/// Lichii `uniform_reuse_detail::SmallBytesEqual` (`uniform_stream_reuse.h:131-189`).
+/// The upstream reference `uniform_reuse_detail::SmallBytesEqual` (`uniform_stream_reuse.h:131-189`).
 ///
 /// Compares `size` bytes at `a` (host buffer) and `b` (direct guest RAM pointer) using unaligned
 /// SIMD/raw loads without materializing a Rust slice reference to guest memory.
@@ -227,7 +227,7 @@ pub unsafe fn small_bytes_equal(a: *const u8, b: *const u8, size: usize) -> bool
     true
 }
 
-/// Lichii `uniform_reuse_detail::SmallBytesCopy` (`uniform_stream_reuse.h:191-237`).
+/// The upstream reference `uniform_reuse_detail::SmallBytesCopy` (`uniform_stream_reuse.h:191-237`).
 ///
 /// Copies `size` bytes from `src` (direct guest RAM pointer) into `dst` (host/staging buffer)
 /// using unaligned SIMD/raw operations without materializing a Rust slice reference to guest memory.
@@ -319,7 +319,7 @@ pub const fn slot_size_compatible(slot: &Slot, size: u32, bound_size: u32) -> bo
 
 /// Resolves `device_addr..device_addr+size` to a direct host pointer in `PhysicalMemory`,
 /// using the per-slot 4 KiB page pointer cache (`cached_host_serial`, `cached_page`,
-/// `cached_page_ptr`) matching Lichii `BindUniformSlotReusing` (`uniform_stream_reuse.h:254-267`).
+/// `cached_page_ptr`) matching upstream `BindUniformSlotReusing` (`uniform_stream_reuse.h:254-267`).
 #[inline(always)]
 pub(crate) fn resolve_direct_ptr(
     slot: &mut Slot,

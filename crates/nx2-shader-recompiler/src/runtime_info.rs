@@ -1,4 +1,4 @@
-//! Per-pipeline runtime state passed to the SPIR-V backend (ported from Lichii `runtime_info.h`).
+//! Per-pipeline runtime state passed to the SPIR-V backend (ported from upstream `runtime_info.h`).
 
 use std::collections::BTreeMap;
 

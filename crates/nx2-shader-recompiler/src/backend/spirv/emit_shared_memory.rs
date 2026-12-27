@@ -1,4 +1,4 @@
-//! SPIR-V shared memory load/store emitters (ported from Lichii `emit_spirv_shared_memory.cpp`).
+//! SPIR-V shared memory load/store emitters (ported from upstream `emit_spirv_shared_memory.cpp`).
 
 use crate::backend::sirit::Id;
 use crate::backend::spirv::emit_context::EmitContext;

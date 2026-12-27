@@ -1,9 +1,9 @@
-//! Draws what Lichii's synthetic trace of draws draws, with our translations of its two programs, and compares each
-//! picture with Lichii's own.
+//! Draws what the reference synthetic trace of draws draws, with our translations of its two programs, and compares each
+//! picture with the upstream reference's own.
 //!
-//! Lichii's authors wrote both programs for that sample, so what is expected here does not come from us. They are read from
-//! the trace and are not in this repository. `NX2_LICHII_SYNTHETIC` names a folder with `draws.lxtrace`
-//! (`eden-cli --gpu-trace-sample-draws`), and `out-draws-dev0` and `out-draws-dev1` with Lichii's replays of it, on a graphics
+//! The reference authors wrote both programs for that sample, so what is expected here does not come from us. They are read from
+//! the trace and are not in this repository. `NX2_SYNTHETIC_TRACE` names a folder with `draws.lxtrace`
+//! (from a sample-draw GPU trace), and `out-draws-dev0` and `out-draws-dev1` with reference replays of it, on a graphics
 //! card and on llvmpipe. Without it the test does nothing and says so.
 //!
 //! `NX2_SHADER_KEEP` gets our pictures, as three bytes for each pixel.
@@ -551,7 +551,7 @@ fn picture(path: &Path) -> Vec<[u8; 3]> {
     bytes.chunks_exact(parts).map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect()
 }
 
-/// Compares with a picture that went through Lichii's filters, FXAA and then ScaleForce, which a replay cannot turn off. They
+/// Compares with a picture that went through the reference filters, FXAA and then ScaleForce, which a replay cannot turn off. They
 /// leave a pixel alone when all around it are like it, and otherwise mix it with those, or with black behind the picture's border.
 /// So the first kind has to be the same, up to `rounding`. The second lies between what is around it, but for a few that the
 /// second filter makes sharper. Gives how many are of the first kind, and how many of each are not as they should be.
@@ -591,9 +591,9 @@ fn compare(
 
 #[test]
 fn the_draws_of_lichiis_sample() {
-    let Some(folder) = std::env::var_os("NX2_LICHII_SYNTHETIC") else {
+    let Some(folder) = std::env::var_os("NX2_SYNTHETIC_TRACE") else {
         eprintln!(
-            "SKIPPED: NX2_LICHII_SYNTHETIC does not name a folder with Lichii's draws.lxtrace"
+            "SKIPPED: NX2_SYNTHETIC_TRACE does not name a folder with the upstream reference's draws.lxtrace"
         );
         return;
     };
@@ -622,7 +622,7 @@ fn the_draws_of_lichiis_sample() {
         let ours: Vec<[u8; 3]> =
             ours.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
         assert_eq!(ours.len(), theirs.len());
-        // On an Arc A750 Lichii's own colours are off by one also where a colour needs no rounding.
+        // On an Arc A750 the reference's own colours are off by one also where a colour needs no rounding.
         let rounding = u8::from(!gpu.is_llvmpipe);
         let (flat, [bad, sharp]) = compare(&ours, &theirs, extent.width as usize, rounding);
         let edges = ours.len() - flat;

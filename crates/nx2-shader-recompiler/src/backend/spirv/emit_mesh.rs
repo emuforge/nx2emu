@@ -1,5 +1,5 @@
 //! SPIR-V task and mesh shader emitters and compute-emulation helpers
-//! (ported from Lichii `emit_spirv_mesh.cpp`).
+//! (ported from upstream `emit_spirv_mesh.cpp`).
 
 use crate::backend::sirit::{Id, Module, spv, valid_id};
 use crate::backend::spirv::emit_context::{EmitContext, MeshLineTarget};

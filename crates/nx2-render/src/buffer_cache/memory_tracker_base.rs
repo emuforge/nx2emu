@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/memory_tracker_base` (.h) of Lichii.
+//! `video_core/buffer_cache/memory_tracker_base` (.h) (upstream reference).
 //!
 //! The managers lie in one vector, and the top tier has their places in it. Addresses past the
 //! 36-bit space, which the C++ reads out of bounds for, have no manager.

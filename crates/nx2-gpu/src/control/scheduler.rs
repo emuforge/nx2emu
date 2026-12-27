@@ -1,4 +1,4 @@
-//! `video_core/control/scheduler` (.h, .cpp) of Lichii: runs the channels in turn, and goes back to those that wait.
+//! `video_core/control/scheduler` (.h,.cpp) (upstream reference): runs the channels in turn, and goes back to those that wait.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -227,7 +227,7 @@ impl Gpu {
             if self.shared.is_stopping() {
                 break;
             }
-            // What a channel waits for can be in the renderer's work. One that is written after Lichii's is asked again
+            // What a channel waits for can be in the renderer's work. One that is written after the reference is asked again
             // after a while, as its scheduler does.
             let held = || self.channels.values().any(|channel| channel.hold.is_some());
             if !moved && (is_rasterizer || !held() || !self.shared.finish()) {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `vk_frame_dump.h` and `vk_frame_dump.cpp`: the parts that say which passes and dispatches a frame has and read what they
-//! wrote, for `replay --steps`. The names, the numbers and the statistics are those of Lichii's `NX2EMU_FRAME_DUMP`, so that
+//! wrote, for `replay --steps`. The names, the numbers and the statistics are those (upstream reference)'s `NX2EMU_FRAME_DUMP`, so that
 //! the two can be compared line by line.
 //!
 //! Left out: the schedule and the debug server (45-110, 337-370), the writer thread and its files (880-1090, the caller has
@@ -128,7 +128,7 @@ struct Readback {
 pub struct BufferData {
     /// Which one it is, and how it differs from the guest's memory.
     pub line: String,
-    /// `CityHash64` of the data, as in the names of Lichii's files.
+    /// `CityHash64` of the data, as in the names (upstream reference)'s files.
     pub hash: u64,
     /// Empty when there is no host buffer.
     pub data: Vec<u8>,

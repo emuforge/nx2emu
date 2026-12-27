@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h` of Lichii.
+//! `video_core/renderer_vulkan/vk_pipeline_cache_prebuild.h` (upstream reference).
 //!
 //! What the jobs reach through `this` in C++ lies in an `Arc`.
 //

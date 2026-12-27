@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/pipeline_build_trace` (.h) of Lichii.
+//! `video_core/renderer_vulkan/pipeline_build_trace` (.h) (upstream reference).
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 

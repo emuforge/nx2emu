@@ -1,4 +1,4 @@
-//! Shader translation environment interface (ported from Lichii `environment.h`).
+//! Shader translation environment interface (ported from upstream `environment.h`).
 
 use std::collections::HashMap;
 
@@ -66,7 +66,7 @@ pub struct EnvironmentCaches {
     pub track_cache: HashMap<InstRef, ConstBufferAddr>,
 }
 
-/// Shared data fields matching Lichii's `Environment` base class.
+/// Shared data fields matching upstream `Environment` base class.
 #[derive(Debug, Default, Clone)]
 pub struct EnvironmentBase {
     pub sph: ProgramHeader,

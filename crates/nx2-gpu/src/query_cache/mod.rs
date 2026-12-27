@@ -1,3 +1,3 @@
-//! `video_core/query_cache` of Lichii, as far as the engines use it.
+//! `video_core/query_cache` (upstream reference), as far as the engines use it.
 
 pub mod types;

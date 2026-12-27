@@ -1,4 +1,4 @@
-//! Tessellation patch attributes (ported from Lichii `frontend/ir/patch.{h,cpp}`).
+//! Tessellation patch attributes (ported from upstream `frontend/ir/patch.{h,cpp}`).
 
 use std::fmt;
 

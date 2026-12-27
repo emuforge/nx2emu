@@ -1,4 +1,4 @@
-//! `video_core/buffer_cache/buffer_cache` (.h) of Lichii: the functions of the buffer cache, in the
+//! `video_core/buffer_cache/buffer_cache` (.h) (upstream reference): the functions of the buffer cache, in the
 //! order of the C++. The data is in `buffer_cache_base`.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -800,7 +800,7 @@ impl BufferCache {
     }
 
     /// Resolves a pending unlent read download once `GPURender` has published its staging buffer
-    /// and GPU tick (`BufferCache::ResolvePendingReadDownload`, Lichii `buffer_cache.h`).
+    /// and GPU tick (`BufferCache::ResolvePendingReadDownload`, the upstream reference `buffer_cache.h`).
     fn resolve_pending_read_download(download: &mut ReadDownload) -> bool {
         let Some(pending) = &download.pending else {
             return true;
@@ -826,7 +826,7 @@ impl BufferCache {
     }
 
     /// Prepares an unlent read/early download on `GPUBack` without touching `Scheduler` or
-    /// `StagingBufferPool` (`BufferCache::PrepareUnlentDownloadRanges`, Lichii `buffer_cache.h:1045-1135`).
+    /// `StagingBufferPool` (`BufferCache::PrepareUnlentDownloadRanges`, the upstream reference `buffer_cache.h:1045-1135`).
     fn prepare_unlent_download_ranges(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -890,7 +890,7 @@ impl BufferCache {
     }
 
     /// Prepares a buffer-only CPU readback on `GPUBack` for `GPURender` (`PrepareUnlentReadDownload`,
-    /// Lichii `buffer_cache.h:1138-1164`).
+    /// The upstream reference `buffer_cache.h:1138-1164`).
     pub fn prepare_unlent_read_download(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -917,7 +917,7 @@ impl BufferCache {
     }
 
     /// Prepares queued speculative early downloads on `GPUBack` for an unlent compute dispatch
-    /// (`PrepareUnlentEarlyDownload`, Lichii `buffer_cache.h:1166-1185`).
+    /// (`PrepareUnlentEarlyDownload`, the upstream reference `buffer_cache.h:1166-1185`).
     pub fn prepare_unlent_early_download(
         &mut self,
         runtime: &mut Runtime<'_>,
@@ -2192,7 +2192,7 @@ impl BufferCache {
             ssbo_addr = holder + u64::from(indirect_offset);
         }
         // NVN puts each stage's storage buffer descriptors in bank 0 from 0x110 + stage * 0x100, 16
-        // bytes each: an address and a size (Eglantine #871). Reads can run past the 8 MiB
+        // bytes each: an address and a size. Reads can run past the 8 MiB
         // bare-pointer cap inside the size those slots declare.
         let nvn_slots = 0x110 + stage as u32 * 0x100;
         let sized = !indirect
@@ -3106,7 +3106,7 @@ impl BufferCache {
         }
     }
 
-    /// Lichii `BufferCache::BindHostGraphicsUniformBuffers` deferred fast path
+    /// The upstream reference `BufferCache::BindHostGraphicsUniformBuffers` deferred fast path
     /// (`buffer_cache.h:3400-3530`): snapshots clean small uniform buffers into `RenderInlineRing`
     /// and pushes a `DeferredStreamUniform` so `GPURender` performs reuse + staging allocation.
     fn bind_host_graphics_uniform_buffers_deferred(
@@ -4774,7 +4774,7 @@ impl BufferCache {
 
     /// Takes the command-list page copies collected during an unlent compute dispatch on `GPUBack`
     /// so `GPURender` records them immediately after the dispatch (`Nx2TakeUnlentListCopies`,
-    /// Lichii `buffer_cache.h:4956-5011`). Always clears `nx2_collect_list_copies`.
+    /// The upstream reference `buffer_cache.h:4956-5011`). Always clears `nx2_collect_list_copies`.
     pub fn nx2_take_unlent_list_copies(
         &mut self,
         runtime: &mut Runtime<'_>,

@@ -1,6 +1,6 @@
 //! Maxwell `P2R` (move predicate or condition code to register) instruction translator.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/translate/impl/move_predicate_to_register.cpp`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/translate/impl/move_predicate_to_register.cpp`.
 
 use crate::environment::Environment;
 use crate::exception::{throw_logic_error, throw_not_implemented};

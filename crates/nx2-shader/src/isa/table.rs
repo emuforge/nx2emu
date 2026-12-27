@@ -1,6 +1,6 @@
 //! Every instruction's fields and where they are. The decoder, the disassembler and the assembler all read this table.
 //!
-//! The places are from Mesa's NAK compiler (`sm70_encode.rs`, MIT, for shader model 86). What only Lichii knows has a
+//! The places are from Mesa's NAK compiler (`sm70_encode.rs`, MIT, for shader model 86). What only the upstream reference knows has a
 //! comment that says so. A name that nobody has confirmed is marked as a guess.
 
 use super::{Field, Op};
@@ -269,7 +269,7 @@ const WIDE72: Layout = flag(Field::AddressWide, 72, "E");
 const WIDE90: Layout = flag(Field::AddressWide, 90, "A64");
 const WIDE70: Layout = flag(Field::AddressWide, 70, "A64");
 const UNIFORM_WIDE: Layout = flag(Field::BaseWide, 72, "UR64");
-/// Lichii: the uniform register holds a memory descriptor, and the registers hold the whole address.
+/// The upstream reference: the uniform register holds a memory descriptor, and the registers hold the whole address.
 const DESCRIPTOR: Layout = flag(Field::Descriptor, 76, "DESC");
 const BASE32: Layout = ugpr(Field::Base, 32);
 const BASE64: Layout = ugpr(Field::Base, 64);
@@ -287,9 +287,9 @@ const MASK: Layout = number(Field::Components, 72, 4, "mask");
 const AOFFI: Layout = flag(Field::TexelOffsets, 76, "AOFFI");
 const NDV: Layout = flag(Field::NonDivergent, 77, "NDV");
 const DEPTH: Layout = flag(Field::Depth, 78, "DC");
-/// Lichii for TEX and TLD4, and a comment in NAK for TLD.
+/// The upstream reference for TEX and TLD4, and a comment in NAK for TLD.
 const F16: Layout = flag(Field::Half, 79, "F16");
-/// 6 and 7 are Lichii's, with their names from Maxwell.
+/// 6 and 7 are the reference, with their names from Maxwell.
 const LOD: Layout = names(Field::Lod, 87, 3, &["", "LZ", "LB", "LL", "LC", "LBC", "LBA", "LLA"]);
 const NODEP: Layout = flag(Field::NoDependency, 90, "NODEP");
 const IMAGE_DIM: Layout =
@@ -402,7 +402,7 @@ pub(super) static SPECS: &[Spec] = &[
     alu(Op::Dsetp, "DSETP", 0x02a, ALL, &[P81, Q84, a(FLOAT), either(FLOAT), PIN, COMBINE74, FLOAT_COMPARE]),
     // Pairs of 16-bit floats.
     alu(Op::Hadd2, "HADD2", 0x030, ALL, &[DST, a(PAIR), either(PAIR), SAT, HALF_WIDE, FTZ, BF16]),
-    // Bit 86 and the predicate, which says where RELU applies, are Lichii's.
+    // Bit 86 and the predicate, which says where RELU applies, are the reference.
     alu(Op::Hfma2, "HFMA2", 0x031, ALL, &[DST, a(PAIR), b(PAIR), c(PAIR), DNZ, SAT, HALF_WIDE, RELU, FTZ, BF16,
         flag(F::SwapNegate, 86, "H0_NH1"), number(F::PredicateIn, 87, 4, "relu")]),
     alu(Op::Hmul2, "HMUL2", 0x032, ONLY_B, &[DST, a(PAIR), b(PAIR), DNZ, SAT, HALF_WIDE, RELU, FTZ, BF16]),
@@ -417,7 +417,7 @@ pub(super) static SPECS: &[Spec] = &[
     alu(Op::Imad, "IMAD", 0x024, ALL, &[DST, P81, a(NONE), b(NONE), c(NEG), PIN, SIGNED, X]),
     alu(Op::ImadWide, "IMAD.WIDE", 0x025, ALL, &[DST, P81, a(NONE), b(NONE), c(NEG), PIN, SIGNED, X]),
     alu(Op::ImadHigh, "IMAD.HI", 0x027, ALL, &[DST, P81, a(NONE), b(NONE), c(NEG), PIN, SIGNED, X]),
-    // Bit 76 is Lichii's: two halves by two bytes, in place of four bytes by four.
+    // Bit 76 is the reference: two halves by two bytes, in place of four bytes by four.
     alu(Op::Idp, "IDP", 0x026, ALL, &[DST, a(NONE), b(NONE), c(NONE),
         names(F::Signed, 73, 1, &["UA", "SA"]), names(F::SignedB, 74, 1, &["UB", "SB"]), names(F::Mode, 76, 1, &["4A", "2A_LO"])]),
     alu(Op::Imnmx, "IMNMX", 0x017, ONLY_B, &[DST, a(NONE), b(NONE), PIN, SIGNED, SPARE64]),
@@ -449,7 +449,7 @@ pub(super) static SPECS: &[Spec] = &[
     alu(Op::Frnd, "FRND.64", 0x113, ONLY_B, &[DST, b(HALF), TO_FLOAT, FROM_FLOAT, RND, FTZ]),
     alu(Op::F2fp, "F2FP", 0x03e, ALL, &[DST, a(NONE), b(NONE), c(NONE), flag(F::High, 72, "H1"), flag(F::Merge, 78, "MERGE_C"),
         names(F::Rounding, 79, 2, ROUND)]),
-    // Lichii: B's byte in bits 0-7 and A's in 8-15. Only this one type is known.
+    // The upstream reference: B's byte in bits 0-7 and A's in 8-15. Only this one type is known.
     alu(Op::F2ip, "F2IP", 0x043, ONLY_B, &[DST, a(NONE), b(NONE), c(NONE), names(F::Type, 72, 6, &[BAD, BAD, BAD, BAD, "U8"]), RND]),
     // Matrices.
     one(Op::Hmma, "HMMA", 0x23c, &[DST, A24, B32, C64,
@@ -467,7 +467,7 @@ pub(super) static SPECS: &[Spec] = &[
     when(one(Op::Plop3, "PLOP3", 0x81c, &[P81, Q84, PIN, pred_in(F::PredicateIn2, 77), pred_in(F::PredicateIn3, 68), TABLE_LOW, TABLE2]), &[(67, 1, 0)]),
     one(Op::P2r, "P2R", 0x803, &[DST, A24, PREDICATES, BYTE76]),
     one(Op::R2p, "R2P", 0x804, &[A24, PREDICATES, BYTE76]),
-    // Lichii: a test of the shading mode. What it tests is in bits that nobody has named.
+    // The upstream reference: a test of the shading mode. What it tests is in bits that nobody has named.
     one(Op::Csmtest, "CSMTEST", 0x80d, &[P81, Q84, PIN, at(F::Unexplained, Kind::Unexplained("test"), 32, 49)]),
     // Uniform registers.
     uniform(Op::Uiadd3, "UIADD3", 0x090, UNIFORM_ALL, &[UDST, UP81, UQ84, a(NEG), b(NEG), c(NEG), UPIN, upred_in(F::PredicateIn2, 77), X]),
@@ -565,18 +565,18 @@ pub(super) static SPECS: &[Spec] = &[
     when(one(Op::Red, "RED", 0x98e, &[A24, BASE64, OFFSET, gpr(F::Data, 32), WIDE90, UNIFORM_WIDE, ATOMIC_TYPE, ORDER, PRIORITY, REDUCTION_OP, SPARE16]), U),
     one(Op::Atoms, "ATOMS", 0x38c, &[DST, A24, OFFSET, gpr(F::Data, 32), ATOMIC_TYPE, STRIDE, ATOMIC_OP]),
     when(one(Op::Atoms, "ATOMS", 0x98c, &[DST, A24, BASE64, OFFSET, gpr(F::Data, 32), ATOMIC_TYPE, STRIDE, ATOMIC_OP]), U),
-    // Lichii: adds one for each lane that is active. Bits 87-90 are 10 in every one that it accepts.
+    // The upstream reference: adds one for each lane that is active. Bits 87-90 are 10 in every one that it accepts.
     when(one(Op::AtomsCount, "ATOMS.POPC.INC", 0xf8c, &[DST, A24, BASE64, OFFSET, STRIDE]), &[(87, 5, 0b11010)]),
-    // SPIN is Lichii's: the result is 1 when the value was stored.
+    // SPIN is the reference: the result is 1 when the value was stored.
     one(Op::AtomsCas, "ATOMS.CAS", 0x38d, &[DST, A24, OFFSET, B32, C64, ATOMIC_TYPE, STRIDE,
         names(F::Operation, 87, 4, &["", BAD, BAD, "SPIN"])]),
     one(Op::Cctl, "CCTL", 0x98f, &[A24, at(F::Offset, Kind::SignedImm, 32, 32),
         names(F::Operation, 87, 4, &["PF1", "PF2", "WB", "IV", "IVALL", "RS", "IVALLP", "WBALL", "WBALLP"])]),
-    // Scope 5 is Lichii's, and its name a guess.
+    // Scope 5 is the reference, and its name a guess.
     one(Op::Membar, "MEMBAR", 0x992, &[flag(F::Mmio, 72, "MMIO"), names(F::Order, 76, 3, &["CTA", "SM", "GPU", "SYS", BAD, "VC", BAD, BAD]),
         flag(F::Sequential, 80, "SC")]),
     one(Op::Errbar, "ERRBAR", 0x9ab, &[]),
-    // Lichii: copies from global to shared memory. The two kinds differ in where the inversion of the predicate is.
+    // The upstream reference: copies from global to shared memory. The two kinds differ in where the inversion of the predicate is.
     when(one(Op::Ldgsts, "LDGSTS", 0xfae, &[A24, BASE64, LDGSTS_SHARED, LDGSTS_GLOBAL, LDGSTS_DST, PIN, WIDE70, LDGSTS_BYPASS, TYPE]), &[(72, 1, 1), (84, 3, 1), (91, 1, 1)]),
     when(one(Op::Ldgsts, "LDGSTS.DESC", 0xfae, &[A24, BASE64, LDGSTS_SHARED, LDGSTS_GLOBAL, LDGSTS_DST,
         at(F::PredicateIn, Kind::PredIn { not: 70 }, 87, 3), LDGSTS_BYPASS, TYPE]), &[(72, 1, 0), (84, 3, 1), (90, 2, 3)]),
@@ -586,7 +586,7 @@ pub(super) static SPECS: &[Spec] = &[
     one(Op::Ald, "ALD", 0x321, &[DST, A24, ATTRIBUTE, gpr(F::Vertex, 32), ATTRIBUTE_WORDS, PATCH, PHYSICAL, OUTPUT]),
     one(Op::Ast, "AST", 0x322, &[A24, ATTRIBUTE, gpr(F::Vertex, 64), gpr(F::Data, 32), ATTRIBUTE_WORDS, PATCH, PHYSICAL]),
     one(Op::Ipa, "IPA", 0x326, &[DST, P81, at(F::Offset, Kind::Imm, 64, 8), B32, IPA_PLACE, IPA_MODE]),
-    // Lichii: the attribute's place is the uniform register's value plus the offset, in bytes.
+    // The upstream reference: the attribute's place is the uniform register's value plus the offset, in bytes.
     one(Op::Ipa, "IPA", 0x526, &[DST, P81, ugpr(F::Base, 24), at(F::Offset, Kind::Imm, 64, 8), B32, IPA_PLACE, IPA_MODE,
         at(F::Unused, Kind::Spare("unused91"), 91, 1)]),
     when(one(Op::Ldtram, "LDTRAM", 0x3ad, &[DST, ugpr(F::Base, 24), at(F::Offset, Kind::Imm, 64, 8), names(F::Mode, 72, 1, &["AB", "C"])]), U),
@@ -610,7 +610,7 @@ pub(super) static SPECS: &[Spec] = &[
     one(Op::Break, "BREAK", 0x942, &[BAR16, PIN]),
     one(Op::BmovFrom, "BMOV", 0x355, &[DST, BAR24, CLEAR84]),
     one(Op::BmovTo, "BMOV", 0x356, &[BAR24, gpr(F::B, 32), CLEAR84]),
-    // Lichii: these keep and set the state of convergence. Which bits say what is not known.
+    // The upstream reference: these keep and set the state of convergence. Which bits say what is not known.
     one(Op::BmovState, "BMOV.STATE1", 0xf55, &[at(F::Unexplained, Kind::Unexplained("state"), 16, 48), at(F::Unexplained2, Kind::Unexplained("mode"), 64, 32)]),
     one(Op::BmovState, "BMOV.STATE2", 0xf56, &[at(F::Unexplained, Kind::Unexplained("state"), 16, 48), at(F::Unexplained2, Kind::Unexplained("mode"), 64, 32)]),
     alu(Op::Warpsync, "WARPSYNC", 0x148, 0b0001_0010, &[b(NONE), PIN]),

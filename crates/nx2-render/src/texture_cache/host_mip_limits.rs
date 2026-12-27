@@ -1,4 +1,4 @@
-//! `video_core/texture_cache/host_mip_limits.h` of Lichii.
+//! `video_core/texture_cache/host_mip_limits.h` (upstream reference).
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 

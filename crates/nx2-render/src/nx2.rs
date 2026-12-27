@@ -1,4 +1,4 @@
-//! `video_core/nx2.h` of Lichii, what the texture cache asks of the sparse regions (nx2.h:300-503).
+//! `video_core/nx2.h` (upstream reference), what the texture cache asks of the sparse regions (nx2.h:300-503).
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

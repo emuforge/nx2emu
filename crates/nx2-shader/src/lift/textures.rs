@@ -177,7 +177,7 @@ impl Lift {
     ///
     /// The first group is the layer, as a whole number, and the coordinates. The second is the handle, the level or what is
     /// added to it, the offsets, and what a depth is compared with. With `SCR`, up to four operands are halved between A and
-    /// B. NAK writes them like this (`nak_nir_lower_tex.c`), and Lichii reads them like this.
+    /// B. NAK writes them like this (`nak_nir_lower_tex.c`), and the upstream reference reads them like this.
     pub(super) fn texture(
         &mut self,
         instruction: &Instruction,
@@ -208,7 +208,7 @@ impl Lift {
             return Err(error());
         }
         let is_pixel = self.stage == Stage::Fragment;
-        // Non-fragment implicit-LOD TEX lowers to explicit LOD 0 (matching hardware & Lichii).
+        // Non-fragment implicit-LOD TEX lowers to explicit LOD 0 (matching hardware & the upstream reference).
         let (mut how, has_level, drop_bias) =
             match (instruction.op(), instruction.named(Field::Lod)) {
                 (Code::Tld4, _) if is_cube || axes == 2 => (
@@ -511,7 +511,7 @@ impl Lift {
     }
 
     /// `TMML`: the level that a sample would take, in steps of 1/256 and 16 bits. The first result is the one that the size
-    /// asks for, with a sign, and the second is one that the texture has. After NAK and Lichii.
+    /// asks for, with a sign, and the second is one that the texture has. After NAK and the upstream reference.
     pub(super) fn texture_level(
         &mut self,
         instruction: &Instruction,
@@ -532,7 +532,7 @@ impl Lift {
             return Err(error());
         }
         let b = instruction.source(Field::B).map(|source| source.value);
-        // Without a handle to hold, B has the second half of the coordinates, if it has anything. After Lichii.
+        // Without a handle to hold, B has the second half of the coordinates, if it has anything. after the reference.
         let is_halved = bound.is_some() && b != Some(isa::Value::Register(255));
         let in_a = if is_halved { usize::div_ceil(count, 2) } else { count };
         let mut arguments = Vec::new();
@@ -1035,7 +1035,7 @@ impl Lift {
     }
 
     /// The first two components go to one place, and the others to another. With `F16`, each place is one register with the
-    /// first of its two in the lower half, as in Lichii.
+    /// first of its two in the lower half, as in the upstream reference.
     fn write_components(
         &mut self,
         instruction: &Instruction,

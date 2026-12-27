@@ -33,7 +33,7 @@ impl Ports {
         Ok(())
     }
 
-    /// Opens a service. Unknown Switch 2 services are auto-stubbed in normal mode (Lichii `sm.cpp`).
+    /// Opens a service. Unknown Switch 2 services are auto-stubbed in normal mode (upstream `sm.cpp`).
     pub fn open(
         &self,
         name: &str,
@@ -62,7 +62,7 @@ impl Ports {
     }
 }
 
-/// Interns placeholder names for auto-stubbed Switch 2 services (Lichii `INx2StubInterface::InternName`).
+/// Interns placeholder names for auto-stubbed Switch 2 services (upstream `INx2StubInterface::InternName`).
 fn intern_stub_name(name: &str) -> &'static str {
     const MAX_INTERNED: usize = 256;
     static NAMES: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
@@ -89,7 +89,7 @@ pub(crate) const NOT_WRITTEN: &[&str] = &[
     "pdm:qry", "psm", "sfdnsres", "spl:", "ssl", "vi:u",
 ];
 
-/// A placeholder service whose commands are logged once and auto-stubbed (Lichii `INx2StubInterface`).
+/// A placeholder service whose commands are logged once and auto-stubbed (upstream `INx2StubInterface`).
 struct StubService {
     name: &'static str,
     journal: Journal,

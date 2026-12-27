@@ -1,6 +1,6 @@
 //! Maxwell instruction wrapper and predicate descriptor.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/instruction.h`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/instruction.h`.
 
 use crate::frontend::ir::FlowTest;
 

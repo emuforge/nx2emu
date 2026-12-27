@@ -426,7 +426,7 @@ impl Kinds {
     }
 }
 
-/// What a component of the position or an attribute is when a program does not write it: 0, 0, 0 and 1. After Lichii.
+/// What a component of the position or an attribute is when a program does not write it: 0, 0, 0 and 1. after the reference.
 fn unwritten(component: u32) -> u32 {
     if component == 3 { 1.0f32.to_bits() } else { 0 }
 }
@@ -2423,7 +2423,7 @@ impl Writer<'_> {
             depth = self.library(float, 50, &[depth, half, half]);
         }
         if quantize {
-            // Exact port of Lichii emit_spirv_context_get_set.cpp::EmitSetFragDepth D24 quantization.
+            // Exact port (upstream reference) emit_spirv_context_get_set.cpp::EmitSetFragDepth D24 quantization.
             let zero_f = self.float_constant(0.0);
             let one_f = self.float_constant(1.0);
             let half_f = self.float_constant(0.5);
@@ -2572,7 +2572,7 @@ impl Writer<'_> {
                 }
             }
         }
-        // Four texels at the middle of one begin with it. After Lichii, a 512th of a texel makes sure of that.
+        // Four texels at the middle of one begin with it. after the reference, a 512th of a texel makes sure of that.
         let is_flat = matches!(kind, TextureKind::D2 | TextureKind::D2Array | TextureKind::D2Rect);
         if self.host.blurred_edges
             && is_flat
@@ -3213,7 +3213,7 @@ impl Writer<'_> {
         id
     }
 
-    /// Patches each resource's row-index `OpConstant` to match Lichii's canonical descriptor order:
+    /// Patches each resource's row-index `OpConstant` to match the reference canonical descriptor order:
     /// ConstantBuffers (by bank), StorageBuffers (by bank, offset), TextureBuffers, ImageBuffers,
     /// Textures (by bank, offset, kind, depth, ms), Images (by bank, offset, kind), offset by
     /// `bindless_first_row`.

@@ -21,9 +21,9 @@ use crate::{Stopped, memories};
 
 /// How long a port's name can be, with the 0 at its end.
 const LONGEST_NAME: u64 = 12;
-/// What a session says that it takes through pointers (Lichii, `k_process.h`).
+/// What a session says that it takes through pointers (upstream `k_process.h`).
 const POINTER_BUFFER: u16 = 0x8000;
-/// The object is not in the domain. The number is from public descriptions, and Lichii stops there.
+/// The object is not in the domain. The number is from public descriptions, and the upstream reference stops there.
 const NO_OBJECT: ResultCode = ResultCode::new(10, 261);
 
 /// What a service gave: one object, or a domain of several. Copies of a session have it together.

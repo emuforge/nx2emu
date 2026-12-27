@@ -614,7 +614,7 @@ enum Way {
 
 /// The renderer as the front end calls it. The calls are those of [`Renderer`].
 ///
-/// One that is written after Lichii's rasterizer is always called directly. [`crate::gpu::Gpu::new`] can split the front end for
+/// One that is written after the reference rasterizer is always called directly. [`crate::gpu::Gpu::new`] can split the front end for
 /// it: then this is on the back.
 pub struct Queue(Way, Arc<AtomicBool>, bool, bool, Option<&'static AtomicU32>);
 

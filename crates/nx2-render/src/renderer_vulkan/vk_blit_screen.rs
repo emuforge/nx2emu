@@ -1,4 +1,4 @@
-//! `video_core/renderer_vulkan/vk_blit_screen` (.h, .cpp) of Lichii.
+//! `video_core/renderer_vulkan/vk_blit_screen` (.h,.cpp) (upstream reference).
 //!
 //! Left out: HDR output (vk_blit_screen.cpp:45-58, 176-177, 213-284), the scaling filters other than the default (60-101),
 //! `PrepareFrame` for frame generation (104-120), the storage frames (145, 156-159), and `CreateFramebuffer` for captures

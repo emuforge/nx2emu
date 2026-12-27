@@ -1,4 +1,4 @@
-//! `video_core/texture_cache` of Lichii.
+//! `video_core/texture_cache` (upstream reference).
 
 pub mod accelerated_swizzle;
 pub mod attachmentless_render_area;

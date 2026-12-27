@@ -1,6 +1,6 @@
 //! Maxwell warp shuffle translator (`SHFL`).
 //!
-//! Ported 1:1 from Lichii
+//! Ported 1:1 from the upstream reference
 //! `shader_recompiler/frontend/maxwell/translate/impl/warp_shuffle.cpp`.
 
 use crate::environment::Environment;

@@ -1,4 +1,4 @@
-//! Weights of the resampler, as Lichii has them: one row for each of 128 places between two samples.
+//! Weights of the resampler, as the upstream reference has them: one row for each of 128 places between two samples.
 
 /// Four samples, for ratios of 1.3 and more.
 #[rustfmt::skip]

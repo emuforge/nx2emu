@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `video_core/surface` (.h and .cpp) of Lichii.
+//! `video_core/surface` (.h and.cpp) (upstream reference).
 #![allow(non_camel_case_types)]
 
 use std::collections::BTreeSet;

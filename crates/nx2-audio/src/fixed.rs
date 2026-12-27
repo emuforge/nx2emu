@@ -1,4 +1,4 @@
-//! Numbers with a fixed point, which round as Lichii's do: the results of a mix depend on it.
+//! Numbers with a fixed point, which round as the reference does: the results of a mix depend on it.
 
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 

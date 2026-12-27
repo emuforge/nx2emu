@@ -52,7 +52,7 @@ impl FriendService {
     fn yes(&mut self, _: &mut Call<'_>) -> Answer {
         Out::new().bool(true).reply()
     }
-    /// The key that other consoles would know this player by. Lichii leaves its buffer as it was; here it is zero.
+    /// The key that other consoles would know this player by. the upstream reference leaves its buffer as it was; here it is zero.
     fn play_key(&mut self, call: &mut Call<'_>) -> Answer {
         const KEY: usize = 0x40;
         if call.request.buffers.iter().any(|b| b.direction == Direction::Out && b.size != 0) {
@@ -211,7 +211,7 @@ impl Interface for Notifications {
     }
 }
 
-/// `chat:u`: Switch 2 GameChat service (after Lichii `friend.cpp` `IChatService`).
+/// `chat:u`: Switch 2 GameChat service (after the reference `friend.cpp` `IChatService`).
 pub struct ChatService;
 
 impl ChatService {
@@ -244,7 +244,7 @@ impl Interface for ChatService {
     ];
 }
 
-/// `nx2:chat:u::0`: session returned by `chat:u` cmds 0 and 1 (Lichii `IChatSession`).
+/// `nx2:chat:u::0`: session returned by `chat:u` cmds 0 and 1 (upstream `IChatSession`).
 #[derive(Default)]
 pub struct ChatSession(Events<u32>);
 

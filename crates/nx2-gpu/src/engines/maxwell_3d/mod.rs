@@ -1,4 +1,4 @@
-//! `video_core/engines/maxwell_3d` (.h, .cpp) of Lichii: the 3D class.
+//! `video_core/engines/maxwell_3d` (.h,.cpp) (upstream reference): the 3D class.
 //!
 //! The registers with their names are in `regs.rs`, and what a list says about draws is collected in
 //! [`super::draw_manager`].
@@ -130,7 +130,7 @@ pub struct Maxwell3D {
     /// The macro whose parameters are collected, and those.
     pub(crate) executing_macro: usize,
     pub(crate) macro_params: Vec<u32>,
-    /// What changed, in the groups of a renderer that is not written after Lichii's.
+    /// What changed, in the groups of a renderer that is not written after the reference's.
     pub(crate) groups: Dirty,
     /// `render_view_writes`: back-side delta tracker for GPURender's view of this engine.
     pub render_view_writes: Option<Box<nx2_render_view::Writes>>,
@@ -295,7 +295,7 @@ fn initialize_register_defaults(regs: &mut Regs) {
 }
 
 /// Gives each program the constant buffers of its stage (SET_PIPELINE_BINDING), for [`crate::EngineState::constant_buffer`].
-/// Lichii always takes the stage's.
+/// The upstream reference always takes the stage's.
 pub(crate) fn bind_stages(words: &mut [u32]) {
     (2..6).for_each(|pipeline| words[0x804 + pipeline * 16] = pipeline as u32 - 1);
 }
@@ -416,7 +416,7 @@ impl Context<'_> {
         }
         let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
         if control == ShadowRamControl::Replay {
-            // Lichii `WriteStateRegisters` (`maxwell_3d.cpp:960-968`): Replay substitutes shadow
+            // The upstream reference `WriteStateRegisters` (`maxwell_3d.cpp:960-968`): Replay substitutes shadow
             // values per register, so fall back to `CallMethod`.
             for &entry in writes {
                 let method = (entry as u32 & 0xfff) as usize;
@@ -436,7 +436,7 @@ impl Context<'_> {
         let shadow = maxwell_3d.shadow_state.reg_array_fixed_mut();
         let track_shadow =
             matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
-        // Lichii `StoreStateRegisters` (`maxwell_3d.cpp:990-1065`): the front already filtered
+        // The upstream reference `StoreStateRegisters` (`maxwell_3d.cpp:990-1065`): the front already filtered
         // unchanged writes and accumulated unique dirty flag bits into `dirty_bits`, so the back
         // stores registers straight through without per-register reads or `flags[]` writes.
         match (track_shadow, maxwell_3d.render_view_writes.as_deref_mut()) {
@@ -1011,7 +1011,7 @@ impl Context<'_> {
             return; // slot field is 5 bits; the state array holds 18
         }
         let old = maxwell_3d.state.shader_stages[stage_index].const_buffers[slot];
-        // Lichii `maxwell_3d.cpp:1549`: include whether `render_view_writes` is active in the
+        // The upstream reference `maxwell_3d.cpp:1549`: include whether `render_view_writes` is active in the
         // bind token so enabling GPURender view tracking mid-stream never skips `note_bind`.
         let token = (map_serial << 1) | u64::from(maxwell_3d.render_view_writes.is_some());
         if !maxwell_3d.is_new_bind(stage_index, slot, buffer, token) {

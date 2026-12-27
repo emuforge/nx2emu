@@ -1,5 +1,5 @@
 //! Viewport-bypass position transform and Switch 2 fullscreen blit constants passes
-//! (ported from Lichii `ir_opt/position_pass.cpp`).
+//! (ported from upstream `ir_opt/position_pass.cpp`).
 
 use crate::environment::Environment;
 use crate::frontend::ir::attribute::Attribute;

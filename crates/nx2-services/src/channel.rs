@@ -1,6 +1,6 @@
 //! `/dev/nvhost-gpu`: a channel, which takes command lists for the graphics processor.
 //!
-//! The layouts are Lichii's, which has them from the first Switch. What a game of the Switch 2 sends of them is in a
+//! The layouts are the reference, which has them from the first Switch. What a game of the Switch 2 sends of them is in a
 //! recording of its driver's calls.
 
 use std::sync::{Arc, Mutex};
@@ -147,7 +147,7 @@ impl Channel {
     fn class(&mut self, data: &Data) -> Result<(), u32> {
         let (raw_class, _object) = (data.word(0)?, data.long(8)?);
         // Map Ampere / Turing aliases and class 0 onto the canonical channel engine classes
-        // (Lichii `nvhost_gpu.cpp:310-335`).
+        // (upstream `nvhost_gpu.cpp:310-335`).
         let class = match raw_class {
             0xc797 | 0xc697 | 0xc597 => 0xc797,
             0xc7c0 | 0xc6c0 | 0xc5c0 => 0xc7c0,

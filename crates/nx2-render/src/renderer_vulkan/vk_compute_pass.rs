@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `video_core/renderer_vulkan/vk_compute_pass` (.h and .cpp) of Lichii, with `VertexRepackParameters` and
+//! `video_core/renderer_vulkan/vk_compute_pass` (.h and.cpp) (upstream reference), with `VertexRepackParameters` and
 //! `MakeVertexRepackParameters` of `vertex_repack.h`, which only `VertexRepackPass` uses.
 //!
 //! The scheduler, descriptor pool, staging buffer pool, descriptor queue and memory allocator, which C++ stores references

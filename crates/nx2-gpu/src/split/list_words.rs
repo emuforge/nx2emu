@@ -1,5 +1,5 @@
 //! Command lists whose words the card wrote and takes over itself, so that the front does not wait for them
-//! (`video_core/nx2_list_indirect.h`, `TakeGpuWrittenListWords` in `dma_pusher.cpp` of Lichii).
+//! (`video_core/nx2_list_indirect.h`, `TakeGpuWrittenListWords` in `dma_pusher.cpp` (upstream reference)).
 //!
 //! A game can have the card work out how much a later launch has to do, and write it into a list as the arguments of a macro.
 //! Most macros only move them on, into the launch. Then the front goes on with placeholders, the back has the card copy the

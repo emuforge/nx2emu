@@ -1,4 +1,4 @@
-//! SSA construction pass (Braun et al. 2013; ported 1:1 from Lichii `ir_opt/ssa_rewrite_pass.cpp`).
+//! SSA construction pass (Braun et al. 2013; ported 1:1 from the upstream reference `ir_opt/ssa_rewrite_pass.cpp`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 

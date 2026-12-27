@@ -1,4 +1,4 @@
-//! `video_core/macro_memo.h` of Lichii: what calls of macros did that depend on nothing but their start, their parameters and
+//! `video_core/macro_memo.h` (upstream reference): what calls of macros did that depend on nothing but their start, their parameters and
 //! the words of the macros' memory that they read. A call that repeats one does the same writes again, and is not run.
 //!
 //! It is for hosts that no macro is compiled for: compiled code is faster than a lookup.
@@ -6,7 +6,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Left out are the counts for a log (`Statistics`). Different from Lichii: calls that write the macros' memory to the guest's,
+// Left out are the counts for a log (`Statistics`). Different from the upstream reference: calls that write the macros' memory to the guest's,
 // or a sync into it (`MME_DMA_WRITE`, `MME_DMA_SYNC`), are not kept. A kept call changes the macros' memory before it writes
 // its methods, so that these would find the wrong words there.
 

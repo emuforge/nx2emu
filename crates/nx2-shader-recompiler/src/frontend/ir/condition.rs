@@ -1,4 +1,4 @@
-//! Combined predicate and flow-test condition (ported from Lichii `frontend/ir/condition.{h,cpp}`).
+//! Combined predicate and flow-test condition (ported from upstream `frontend/ir/condition.{h,cpp}`).
 
 use std::fmt;
 

@@ -1,6 +1,6 @@
 //! Indirect branch (`BRX`/`JMX`) jump-table pattern tracker.
 //!
-//! Ported 1:1 from Lichii `shader_recompiler/frontend/maxwell/indirect_branch_table_track.{h,cpp}`.
+//! Ported 1:1 from the upstream reference `shader_recompiler/frontend/maxwell/indirect_branch_table_track.{h,cpp}`.
 
 use crate::environment::Environment;
 use crate::exception::throw_logic_error;

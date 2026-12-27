@@ -1,4 +1,4 @@
-//! SPIR-V prologue, epilogue, and geometry vertex/primitive emitters (ported from Lichii `emit_spirv_special.cpp`).
+//! SPIR-V prologue, epilogue, and geometry vertex/primitive emitters (ported from upstream `emit_spirv_special.cpp`).
 
 use crate::backend::sirit::{Id, spv, valid_id};
 use crate::backend::spirv::emit_context::EmitContext;

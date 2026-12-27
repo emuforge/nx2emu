@@ -1,4 +1,4 @@
-//! Shader pipeline stage definitions (ported from Lichii `stage.h`).
+//! Shader pipeline stage definitions (ported from upstream `stage.h`).
 
 /// Shader execution stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]

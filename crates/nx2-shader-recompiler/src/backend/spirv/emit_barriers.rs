@@ -1,4 +1,4 @@
-//! SPIR-V barrier emitters (ported from Lichii `emit_spirv_barriers.cpp`).
+//! SPIR-V barrier emitters (ported from upstream `emit_spirv_barriers.cpp`).
 
 use crate::backend::sirit::{Id, spv};
 use crate::backend::spirv::emit_context::EmitContext;

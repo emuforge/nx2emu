@@ -3,7 +3,7 @@
 //! They work on bytes: what only images have of them goes to memory first, and images over the destination are loaded again
 //! when they are used next. The card does all three when it has the bytes, so nobody waits.
 //!
-//! With a remap, a length, a width and an origin count pixels, as Lichii reads them, and each side has its own size of a
+//! With a remap, a length, a width and an origin count pixels, as the upstream reference reads them, and each side has its own size of a
 //! pixel.
 
 use nx2_gpu::EngineState;
@@ -126,7 +126,7 @@ impl Side {
         let (Some(row), Some(x)) = (row.filter(|row| *row <= 1 << 24), x) else {
             return Err(sizes());
         };
-        // Lichii reads no other blocks either.
+        // The upstream reference reads no other blocks either.
         if block & 15 != 0 || block >> 4 & 15 > 5 || block >> 8 & 15 > 5 || height > 1 << 16 {
             return Err(sizes());
         }
@@ -207,13 +207,13 @@ impl Inner {
             rows = rows.min(source.left[1]);
         }
         if pixels == 0 || rows == 0 {
-            // As in Lichii, there is nothing outside of an image.
+            // As in the upstream reference, there is nothing outside of an image.
             return Ok(Ok(()));
         }
         if let Some(source) = &source
             && is_linear == [true; 2]
         {
-            // Lichii moves the bytes of a GOB then. No copy like that was seen so far.
+            // The upstream reference moves the bytes of a GOB then. No copy like that was seen so far.
             let is_plain = |at| matches!(state.page_kind(at), 0 | 0xfd);
             if is_plain(source.at) != is_plain(target.at) {
                 self.say("graphics card: a guess: a copy of rows between pages with and without blocks keeps their order".into());

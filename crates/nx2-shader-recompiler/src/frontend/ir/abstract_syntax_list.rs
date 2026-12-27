@@ -1,5 +1,5 @@
 //! Structured control-flow abstract syntax list
-//! (ported from Lichii `frontend/ir/abstract_syntax_list.h`).
+//! (ported from upstream `frontend/ir/abstract_syntax_list.h`).
 
 use crate::frontend::ir::value::{BlockRef, U1};
 

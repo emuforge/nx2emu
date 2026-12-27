@@ -1,4 +1,4 @@
-//! `video_core/engines/sw_blitter/blitter` (.h, .cpp) of Lichii: a copy of the 2D class in guest memory, for when the renderer
+//! `video_core/engines/sw_blitter/blitter` (.h,.cpp) (upstream reference): a copy of the 2D class in guest memory, for when the renderer
 //! does not do it.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -54,7 +54,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + t * (b - a)
 }
 
-/// `Bilinear`. The place it reads from is shifted by 32 as in Lichii, although the coordinates are whole pixels here.
+/// `Bilinear`. The place it reads from is shifted by 32 as in the upstream reference, although the coordinates are whole pixels here.
 fn bilinear(
     input: &[f32],
     output: &mut [f32],
@@ -210,7 +210,7 @@ impl Context<'_> {
             ));
             return None;
         };
-        // A mirrored copy has a negative extent. Lichii's sizes wrap there and its copy reads outside of its buffers.
+        // A mirrored copy has a negative extent. the reference sizes wrap there and its copy reads outside of its buffers.
         if [src_extent.0, src_extent.1, dst_extent.0, dst_extent.1]
             .iter()
             .any(|&v| v > i32::MAX as u32)

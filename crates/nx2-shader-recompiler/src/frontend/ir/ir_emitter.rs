@@ -1,4 +1,4 @@
-//! IR instruction builder (ported 1:1 from Lichii `frontend/ir/ir_emitter.{h,cpp}`).
+//! IR instruction builder (ported 1:1 from the upstream reference `frontend/ir/ir_emitter.{h,cpp}`).
 
 use crate::exception::{throw_invalid_argument, throw_logic_error, throw_not_implemented};
 use crate::frontend::ir::attribute::Attribute;
