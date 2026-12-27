@@ -903,6 +903,9 @@ impl Inner {
         let Self { renderer, shares, side, pictures, .. } = self;
         let device = &renderer.device;
         let rasterizer = &mut renderer.rasterizer;
+        // When called from the window thread (`Pictures::shared` cold path), `GPURender` may own
+        // `scheduler` for in-flight unlent draws; drain before recording on `scheduler`.
+        rasterizer.drain_render_follower();
         {
             let mut mailbox = side.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
             let taken = mailbox.taken_slot.take();
@@ -1010,6 +1013,9 @@ impl Inner {
         let Self { renderer, dmabufs, side, pictures, .. } = self;
         let device = &renderer.device;
         let rasterizer = &mut renderer.rasterizer;
+        // When called from the host thread (`Pictures::dmabuf` cold path), `GPURender` may own
+        // `scheduler` for in-flight unlent draws; drain before recording on `scheduler`.
+        rasterizer.drain_render_follower();
         let last_taken = {
             let mut mailbox = side.dmabuf_mailbox.lock().unwrap_or_else(PoisonError::into_inner);
             for id in mailbox.released_ids.drain(..) {

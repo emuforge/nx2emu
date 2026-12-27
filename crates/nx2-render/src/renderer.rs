@@ -375,6 +375,9 @@ impl Inner {
 
     /// The picture that is shown, with the alpha of a display: there is nothing behind it.
     pub(crate) fn read_frame(&mut self) -> Option<Frame> {
+        // Ensure `GPURender` is not actively mutating `scheduler` when the window/control thread
+        // reads back the shown frame.
+        self.renderer.rasterizer.drain_render_follower();
         let (width, height, mut rgba) = self.renderer.read_shown_frame()?;
         for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[3] = 0xff;
