@@ -28,13 +28,12 @@ use crate::query_cache::query_cache_base::{LookupData, QueryCacheBase};
 use crate::query_cache::query_stream::{SimpleStreamer, StreamerInterface, StreamerState};
 use crate::query_cache::samples_query_resolve::resolve_samples_query_ranges;
 use crate::query_cache::types::QueryType;
-use crate::rasterizer_interface::{Gpu, OperationList};
+use crate::rasterizer_interface::{Gpu, Operation, OperationList};
 use crate::renderer_vulkan::vk_buffer_cache::{self, BufferCacheRuntime};
 use crate::renderer_vulkan::vk_compute_pass::{
     ConditionalRenderingResolvePass, QueriesPrefixScanPass,
 };
 use crate::renderer_vulkan::vk_descriptor_pool::DescriptorPool;
-use crate::renderer_vulkan::vk_rasterizer::RasterizerVulkan;
 use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::{StagingBufferPool, StagingBufferRef};
 use crate::renderer_vulkan::vk_state_tracker::StateTracker;
@@ -52,6 +51,31 @@ use crate::vulkan_common::vulkan_wrapper::{
 /// Pending query writes are ordered. Keep the last writer of each byte, since a single
 /// vkCmdCopyBuffer must not contain overlapping destination regions.
 pub fn non_overlapping_query_copies(copies: &[vk::BufferCopy]) -> Vec<vk::BufferCopy> {
+    if copies.len() <= 1 {
+        return copies.to_vec();
+    }
+    // Fast path: most query batches write strictly ascending (or descending) non-overlapping
+    // destination offsets, avoiding `BTreeMap` allocation and per-copy tree balancing.
+    let mut strictly_asc = true;
+    for w in copies.windows(2) {
+        if w[0].dst_offset.saturating_add(w[0].size) > w[1].dst_offset {
+            strictly_asc = false;
+            break;
+        }
+    }
+    if strictly_asc {
+        return copies.to_vec();
+    }
+    let mut strictly_desc = true;
+    for w in copies.windows(2) {
+        if w[1].dst_offset.saturating_add(w[1].size) > w[0].dst_offset {
+            strictly_desc = false;
+            break;
+        }
+    }
+    if strictly_desc {
+        return copies.to_vec();
+    }
     let mut covered: BTreeMap<vk::DeviceSize, vk::DeviceSize> = BTreeMap::new();
     let mut result = Vec::with_capacity(copies.len());
     for copy in copies.iter().rev() {
@@ -643,11 +667,7 @@ impl SamplesStreamer {
     fn reset_counter_now(&mut self, context: &mut QueryContext<'_>) {
         self.segments.lock().samples.pause_counter(context.scheduler);
         self.abandon_current_query();
-        context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-            let state = &mut rasterizer.query_cache_runtime.sample_streamer.base.state;
-            state.amend_value = 0;
-            state.accumulation_value = 0;
-        }));
+        context.uncommitted_operations.push(Operation::ResetSamplesState);
         if self.reset_boundaries.last() != Some(&self.pending_sync.len()) {
             self.reset_boundaries.push(self.pending_sync.len());
         }
@@ -765,15 +785,7 @@ impl SamplesStreamer {
         new_query.flags &= !QueryFlagBits::IS_ORPHAN;
         let index = self.build_query_of_current(context.scheduler, new_query);
         self.pending_flush_queries.push(index);
-        context.uncommitted_operations.push(Box::new(move |rasterizer: &mut RasterizerVulkan| {
-            let streamer = &mut rasterizer.query_cache_runtime.sample_streamer;
-            let amend_value = streamer.get_amend_value();
-            let query = &mut streamer.base.slot_queries[index];
-            query.value = query.value.wrapping_add(amend_value);
-            let value = query.value;
-            streamer.set_accumulation_value(value);
-            streamer.free(index);
-        }));
+        context.uncommitted_operations.push(Operation::FinalizeSampleQuery(index));
     }
 
     fn obtain_buffer<const IS_RESOLVE: bool>(
@@ -1062,10 +1074,7 @@ impl StreamerInterface for SamplesStreamer {
         self.settle(context);
         self.has_gpu_carry = self.has_current_query;
         self.replicate_current_query_if_needed(context);
-        context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-            let state = &mut rasterizer.query_cache_runtime.sample_streamer.base.state;
-            state.amend_value = state.accumulation_value;
-        }));
+        context.uncommitted_operations.push(Operation::AmendSamplesState);
         self.abandon_current_query();
         self.num_slots_used = 0;
         self.reset_boundaries.clear();
@@ -1861,6 +1870,8 @@ pub struct ValueSync {
     /// 4 KiB page -> `(vk::Buffer, page_offset)` pre-resolved by `GPUBack` for unlent query
     /// reports so `GPURender` can execute `sync_values` without touching `BufferCache`.
     pre_resolved_buffers: crate::common::page_hash::PageMap<DAddr, (vk::Buffer, vk::DeviceSize)>,
+    last_pre_resolved: (DAddr, vk::Buffer, vk::DeviceSize),
+    last_pre_resolved_valid: bool,
 }
 
 pub struct QueryCacheRuntime {
@@ -2227,17 +2238,50 @@ impl QueryCacheRuntime {
         }
     }
 
+    #[inline]
     pub fn register_pre_resolved_buffer(
         &mut self,
         page_base: DAddr,
         buffer: vk::Buffer,
         offset: vk::DeviceSize,
     ) {
+        if self.value_sync.last_pre_resolved_valid
+            && self.value_sync.last_pre_resolved == (page_base, buffer, offset)
+        {
+            return;
+        }
+        self.value_sync.last_pre_resolved = (page_base, buffer, offset);
+        self.value_sync.last_pre_resolved_valid = true;
         self.value_sync.pre_resolved_buffers.insert(page_base, (buffer, offset));
     }
 
     pub fn clear_pre_resolved_buffers(&mut self) {
         self.value_sync.pre_resolved_buffers.clear();
+        self.value_sync.last_pre_resolved_valid = false;
+    }
+
+    #[inline]
+    pub(crate) fn reset_samples_state(&mut self) {
+        let state = &mut self.sample_streamer.base.state;
+        state.amend_value = 0;
+        state.accumulation_value = 0;
+    }
+
+    #[inline]
+    pub(crate) fn finalize_sample_query(&mut self, index: usize) {
+        let streamer = &mut self.sample_streamer;
+        let amend_value = streamer.get_amend_value();
+        let query = &mut streamer.base.slot_queries[index];
+        query.value = query.value.wrapping_add(amend_value);
+        let value = query.value;
+        streamer.set_accumulation_value(value);
+        streamer.free(index);
+    }
+
+    #[inline]
+    pub(crate) fn amend_samples_state(&mut self) {
+        let state = &mut self.sample_streamer.base.state;
+        state.amend_value = state.accumulation_value;
     }
 
     pub fn barriers(&mut self, context: &mut QueryContext<'_>, is_prebarrier: bool) {

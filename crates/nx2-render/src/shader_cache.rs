@@ -199,6 +199,7 @@ pub struct ShaderCache {
     device_memory: Arc<MaxwellDeviceMemoryManager>,
 
     lookup_cache: HashMap<VAddr, Entry>,
+    compute_addrs: std::collections::HashSet<VAddr>,
     invalidation_cache: HashMap<u64, Vec<VAddr>>,
     marked_for_removal: Vec<VAddr>,
 
@@ -244,6 +245,7 @@ impl ShaderCache {
             shader_cache_v2: None,
             device_memory,
             lookup_cache: HashMap::new(),
+            compute_addrs: std::collections::HashSet::new(),
             invalidation_cache: HashMap::new(),
             marked_for_removal: Vec::new(),
             rejected_native: HashMap::new(),
@@ -604,6 +606,7 @@ impl ShaderCache {
             return Ok(None);
         };
         if let Some(shader) = self.try_get(cpu_shader_addr) {
+            self.compute_addrs.insert(cpu_shader_addr);
             if let Some(lowered) = &shader.lowered_native
                 && !verify_trap_guards(&lowered.trap_prefix, &mut |bank, offset| {
                     read_native_guard_constant(kepler_compute, gpu_memory, bank, offset)
@@ -629,7 +632,10 @@ impl ShaderCache {
             cache_v2.as_deref(),
         );
         match made {
-            Ok(mut env) => Ok(Some(self.make_shader_info(&mut env.generic, cpu_shader_addr))),
+            Ok(mut env) => {
+                self.compute_addrs.insert(cpu_shader_addr);
+                Ok(Some(self.make_shader_info(&mut env.generic, cpu_shader_addr)))
+            }
             // Constants can become valid on the next dispatch; do not cache this rejection.
             Err(ShaderError::TrapGuard) => Err(ShaderError::TrapGuard),
             Err(error) => {
@@ -827,12 +833,18 @@ impl ShaderCache {
         if self.marked_for_removal.is_empty() {
             return;
         }
-        nx2_compute_writes::invalidate_all();
         // Remove duplicates
         self.marked_for_removal.sort_unstable();
         self.marked_for_removal.dedup();
+        let mut removed_compute = false;
         for addr in std::mem::take(&mut self.marked_for_removal) {
+            if self.compute_addrs.remove(&addr) {
+                removed_compute = true;
+            }
             self.lookup_cache.remove(&addr).expect("a marked shader is in the cache");
+        }
+        if removed_compute {
+            nx2_compute_writes::invalidate_all();
         }
         nx2_fast_draw::break_(Reason::Invalidation, 0);
         self.removal_serial += 1;

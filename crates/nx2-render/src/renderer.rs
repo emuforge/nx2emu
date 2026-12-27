@@ -335,11 +335,11 @@ fn frame_of(picture: Picture) -> (String, String, Option<Frame>) {
 /// An operation runs once.
 fn operation(func: FenceFunction) -> Operation {
     let mut func = Some(func);
-    Box::new(move |_| {
+    Operation::Closure(Box::new(move |_| {
         if let Some(func) = func.take() {
             func();
         }
-    })
+    }))
 }
 
 impl Inner {
@@ -424,8 +424,7 @@ impl ReadBack for Reader {
             drop(inner);
             card.wait(tick);
             let mut inner = lock(&renderer);
-            inner.renderer.rasterizer.drain_render_follower();
-            inner.renderer.rasterizer.land_reads(tick);
+            inner.renderer.rasterizer.land_reads_unlent(tick);
         }
     }
 }
@@ -753,6 +752,28 @@ impl VulkanRenderer {
         f(&mut inner, &mut channel)
     }
 
+    /// Zero-`Arc::clone` variant of [`Self::with_channel_unlent`] for hot paths that only touch
+    /// `RasterizerVulkan` (no `telling` trace).
+    #[inline]
+    fn with_rasterizer_unlent<R: Default>(
+        &self,
+        state: &mut dyn EngineState,
+        f: impl FnOnce(&mut RasterizerVulkan, &mut ChannelInfo<'_>, &Arc<MemoryManager>) -> R,
+    ) -> R {
+        let mut inner = lock(&self.inner);
+        let Some(engines) = state.channel() else { return R::default() };
+        let Inner { renderer, managers, .. } = &mut *inner;
+        let memory = managers.get_ref(&*engines.gpu_memory);
+        let mut channel = ChannelInfo {
+            maxwell3d: engines.maxwell_3d,
+            kepler_compute: engines.kepler_compute,
+            gpu_memory: memory,
+            front: Some(engines.gpu_memory),
+            queries: None,
+        };
+        f(&mut renderer.rasterizer, &mut channel, memory)
+    }
+
     /// Like [`Self::with_channel`], without draining `"GPURender"` upfront: used by `draw`, `clear`,
     /// `dispatch_compute`, and uniform-buffer binds that can run concurrently on `GPUBack`.
     fn with_channel_unlent<R: Default>(
@@ -794,7 +815,7 @@ impl Drop for VulkanRenderer {
         #[cfg(not(unix))]
         let Inner { renderer, shares, side, .. } = &mut *inner;
         let rasterizer = &mut renderer.rasterizer;
-        rasterizer.signal_fence(Box::new(|_| {}));
+        rasterizer.signal_fence(Operation::Noop);
         rasterizer.release_fences(true);
         rasterizer.scheduler.finish(&mut rasterizer.state_tracker);
         side.close();
@@ -983,13 +1004,13 @@ impl Renderer for VulkanRenderer {
     }
 
     fn bind_channel(&mut self, id: i32, state: &mut dyn EngineState) {
-        self.with_channel_unlent(state, |inner, channel, _| {
-            if inner.renderer.rasterizer.try_unlend_bind_channel(id, channel.maxwell3d) {
+        self.with_rasterizer_unlent(state, |rasterizer, channel, _| {
+            if rasterizer.try_unlend_bind_channel(id, channel.maxwell3d) {
                 return;
             }
-            inner.renderer.rasterizer.drain_render_follower();
-            inner.renderer.rasterizer.note_cpu_writes();
-            inner.renderer.rasterizer.bind_channel(id, channel.maxwell3d);
+            rasterizer.drain_render_follower();
+            rasterizer.note_cpu_writes();
+            rasterizer.bind_channel(id, channel.maxwell3d);
         });
     }
 
@@ -998,6 +1019,29 @@ impl Renderer for VulkanRenderer {
     }
 
     fn draw(&mut self, state: &mut dyn EngineState, draw: &Draw<'_>) {
+        let mut inner = lock(&self.inner);
+        let Some(engines) = state.channel() else { return };
+        if inner.telling.is_none() {
+            let Inner { renderer, managers, report, .. } = &mut *inner;
+            let memory = managers.get_ref(&*engines.gpu_memory);
+            let mut channel = ChannelInfo {
+                maxwell3d: engines.maxwell_3d,
+                kepler_compute: engines.kepler_compute,
+                gpu_memory: memory,
+                front: Some(engines.gpu_memory),
+                queries: None,
+            };
+            if renderer.rasterizer.draw(
+                &mut channel,
+                Some(memory),
+                is_indexed(draw.kind),
+                draw.instances,
+            ) {
+                report.draws += 1;
+            }
+            return;
+        }
+        drop(inner);
         self.with_channel_unlent(state, |inner, channel, memory| {
             let unlend_memory = inner.telling.is_none().then_some(memory);
             let is_drawn = inner.renderer.rasterizer.draw(
@@ -1109,19 +1153,19 @@ impl Renderer for VulkanRenderer {
     }
 
     fn reset_counter_type(&mut self, state: &mut dyn EngineState, query_type: QueryType) {
-        self.with_channel_unlent(state, |inner, channel, _| {
-            if inner.renderer.rasterizer.try_post_reset_counter(query_type) {
+        self.with_rasterizer_unlent(state, |rasterizer, channel, _| {
+            if rasterizer.try_post_reset_counter(query_type) {
                 return;
             }
-            inner.renderer.rasterizer.drain_render_follower();
-            inner.renderer.rasterizer.note_cpu_writes();
-            inner.renderer.rasterizer.reset_counter(channel.maxwell3d, query_type);
+            rasterizer.drain_render_follower();
+            rasterizer.note_cpu_writes();
+            rasterizer.reset_counter(channel.maxwell3d, query_type);
         });
     }
 
     fn query_report(&mut self, state: &mut dyn EngineState, query: &GpuQuery) {
-        self.with_channel_unlent(state, |inner, channel, _| {
-            if inner.renderer.rasterizer.try_post_query_report(
+        self.with_rasterizer_unlent(state, |rasterizer, channel, _| {
+            if rasterizer.try_post_query_report(
                 channel,
                 query.gpu_addr,
                 query.query_type,
@@ -1131,9 +1175,9 @@ impl Renderer for VulkanRenderer {
             ) {
                 return;
             }
-            inner.renderer.rasterizer.drain_render_follower();
-            inner.renderer.rasterizer.note_cpu_writes();
-            inner.renderer.rasterizer.query(
+            rasterizer.drain_render_follower();
+            rasterizer.note_cpu_writes();
+            rasterizer.query(
                 channel,
                 query.gpu_addr,
                 query.query_type,
@@ -1141,7 +1185,7 @@ impl Renderer for VulkanRenderer {
                 query.payload,
                 query.subreport,
             );
-            inner.renderer.rasterizer.clear_query_sync_owed_if_empty();
+            rasterizer.clear_query_sync_owed_if_empty();
         });
     }
 
@@ -1153,8 +1197,8 @@ impl Renderer for VulkanRenderer {
         gpu_addr: GPUVAddr,
         size: u32,
     ) {
-        self.with_channel_unlent(state, |inner, channel, _| {
-            inner.renderer.rasterizer.bind_graphics_uniform_buffer(
+        self.with_rasterizer_unlent(state, |rasterizer, channel, _| {
+            rasterizer.bind_graphics_uniform_buffer(
                 channel.gpu_memory,
                 stage,
                 index,
@@ -1300,6 +1344,21 @@ impl Renderer for VulkanRenderer {
         rasterizer.drain_render_follower();
         rasterizer.note_cpu_writes();
         rasterizer.flush_deferred();
+    }
+
+    fn flush_deferred_direct_reads(&mut self, addr: DAddr, size: u64) {
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if size == u64::MAX {
+            rasterizer.drain_render_follower();
+            return;
+        }
+        if rasterizer.buffer_cache.deferred_direct_pages.any(addr, size) {
+            if size < (1 << 30) {
+                rasterizer.buffer_cache.engine_written_pages.mark(addr, size);
+            }
+            rasterizer.drain_render_follower();
+        }
     }
 
     fn flush_deferred_if_due(&mut self) {

@@ -221,7 +221,7 @@ fn gen_caching_indexing(cur_addr: VAddr) -> (u64, u32) {
 
 /// What a report's operation needs. The query is found by its place: in C++ it is a pointer.
 #[derive(Clone, Copy)]
-struct ReportOp {
+pub struct ReportOp {
     timestamp: u64,
     addr: GPUVAddr,
     location: QueryLocation,
@@ -249,6 +249,7 @@ impl QueryCacheBase {
             pending_reports: Default::default(),
             cached_queries: Default::default(),
             pending_timestamps: Default::default(),
+            has_unaligned_timestamps: false,
             streamer_mask,
             flushes_pending: Default::default(),
             pending_unregister: Default::default(),
@@ -383,9 +384,8 @@ impl QueryCacheBase {
             );
         }
         let Some(cpu_addr) = cpu_addr_opt else { return };
-        // Match the reference default High GPU accuracy (settings.h:621): non-fence Payload reports
-        // queue behind `sync_operation` so guest CPU threads never see frame-completion semaphores
-        // land before the host GPU finishes reading dynamic per-frame actor buffers.
+        // Non-fence Payload reports queue behind `sync_operation` so guest CPU threads never see
+        // frame-completion semaphores land before the host GPU finishes reading dynamic buffers.
         let sync_timestamp;
         let report_timestamp;
         let query_location;
@@ -432,8 +432,7 @@ impl QueryCacheBase {
             noted: report_noted,
             timestamp_captured: sync_timestamp,
         };
-        let operation: Operation =
-            Box::new(move |rasterizer: &mut RasterizerVulkan| run_report(rasterizer, report_op));
+        let operation = Operation::Report(report_op);
         if is_fence {
             G_SIGNALING_QUERY_REPORT_FENCE.set(true);
             rasterizer.signal_fence(operation);
@@ -444,11 +443,19 @@ impl QueryCacheBase {
         let (cont_addr, base) = gen_caching_indexing(cpu_addr);
         let (cache, runtime, _) = rasterizer.query_parts(Some(maxwell3d));
         cache.page_filter.mark(cpu_addr, 16);
-        if cache.has_pending_timestamps() {
-            cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
-        }
-        if sync_timestamp {
-            cache.pending_timestamps.entry(cpu_addr).or_insert(report_timestamp);
+        if sync_timestamp
+            && report_size == 16
+            && (cpu_addr & 15) == 0
+            && !cache.has_unaligned_timestamps
+        {
+            cache.pending_timestamps.insert(cpu_addr, report_timestamp);
+        } else {
+            if cache.has_pending_timestamps() {
+                cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
+            }
+            if sync_timestamp {
+                cache.insert_pending_timestamp(cpu_addr, report_timestamp);
+            }
         }
         let sub_container = cache.cached_queries.entry(cont_addr).or_default();
         cache.active_page_filter.set_page(cont_addr);
@@ -477,6 +484,28 @@ impl QueryCacheBase {
         let has_timestamp = flags.has(QueryPropertiesFlags::HasTimeout);
         let is_fence = flags.has(QueryPropertiesFlags::IsAFence);
         let mirrored = flags.has(QueryPropertiesFlags::Nx2Mirror);
+        if !is_fence
+            && !crate::common::settings::is_gpu_level_high()
+            && counter_type == QueryType::Payload
+        {
+            let (cache, runtime, mut context) = rasterizer.query_parts_render(None);
+            let timestamp = if has_timestamp { context.gpu.get_ticks() } else { 0 };
+            cache.write_immediate(
+                &mut context,
+                addr,
+                cpu_addr,
+                payload,
+                has_timestamp,
+                mirrored,
+                timestamp,
+            );
+            if !skip_buffer_sync {
+                let sync_size = if has_timestamp { 8 } else { 4 };
+                cache.add_payload_sync(runtime, cpu_addr, u64::from(payload), sync_size);
+            }
+            cache.note_report_landed(cpu_addr);
+            return;
+        }
         let streamer_id = counter_type.0 as usize;
         let sync_timestamp;
         let report_timestamp;
@@ -521,8 +550,7 @@ impl QueryCacheBase {
             noted: false,
             timestamp_captured: sync_timestamp,
         };
-        let operation: Operation =
-            Box::new(move |rasterizer: &mut RasterizerVulkan| run_report(rasterizer, report_op));
+        let operation = Operation::Report(report_op);
         if is_fence {
             G_SIGNALING_QUERY_REPORT_FENCE.set(true);
             crate::fence_manager::FenceManager::signal_fence(rasterizer, operation);
@@ -533,11 +561,20 @@ impl QueryCacheBase {
         let (cont_addr, base) = gen_caching_indexing(cpu_addr);
         let (cache, runtime, _) = rasterizer.query_parts_render(None);
         cache.page_filter.mark(cpu_addr, 16);
-        if cache.has_pending_timestamps() {
-            cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
-        }
-        if sync_timestamp && !skip_buffer_sync {
-            cache.pending_timestamps.entry(cpu_addr).or_insert(report_timestamp);
+        if sync_timestamp
+            && !skip_buffer_sync
+            && report_size == 16
+            && (cpu_addr & 15) == 0
+            && !cache.has_unaligned_timestamps
+        {
+            cache.pending_timestamps.insert(cpu_addr, report_timestamp);
+        } else {
+            if cache.has_pending_timestamps() {
+                cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
+            }
+            if sync_timestamp && !skip_buffer_sync {
+                cache.insert_pending_timestamp(cpu_addr, report_timestamp);
+            }
         }
         let sub_container = cache.cached_queries.entry(cont_addr).or_default();
         cache.active_page_filter.set_page(cont_addr);
@@ -576,7 +613,7 @@ impl QueryCacheBase {
             self.cancel_pending_timestamps(cpu_addr, size, 8);
             if defer_timestamp {
                 self.page_filter.mark(cpu_addr, 16);
-                self.pending_timestamps.entry(cpu_addr).or_insert(timestamp);
+                self.insert_pending_timestamp(cpu_addr, timestamp);
             }
         }
         let semaphores = context.gpu.semaphores();
@@ -587,12 +624,15 @@ impl QueryCacheBase {
         if context.device_memory.get_pointer(cpu_addr).is_none() {
             // Unmapped: nothing to write.
         } else if mirrored && semaphores.diverts(cpu_addr) {
+            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
             let guest = context.device_memory.read_u32(cpu_addr);
             semaphores.set(cpu_addr, payload, guest);
         } else if has_timestamp {
+            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
             context.device_memory.write_block_unsafe(cpu_addr + 8, &timestamp.to_le_bytes());
             context.device_memory.write_block_unsafe(cpu_addr, &u64::from(payload).to_le_bytes());
         } else {
+            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
             context.device_memory.write_block_unsafe(cpu_addr, &payload.to_le_bytes());
         }
         if !mirrored {
@@ -621,7 +661,7 @@ impl QueryCacheBase {
         });
     }
 
-    pub(super) fn unregister_pending(&mut self, runtime: &mut QueryCacheRuntime) {
+    pub(crate) fn unregister_pending(&mut self, runtime: &mut QueryCacheRuntime) {
         for ids in &mut self.unregister_scratch {
             ids.clear();
         }
@@ -658,8 +698,13 @@ impl QueryCacheBase {
         context: &mut QueryContext<'_>,
         skip_post_barrier: bool,
     ) -> bool {
-        for (base, timestamp) in std::mem::take(&mut self.pending_timestamps) {
-            self.add_payload_sync(runtime, base + 8, timestamp, 8);
+        if !self.pending_timestamps.is_empty() {
+            let mut pending = std::mem::take(&mut self.pending_timestamps);
+            self.has_unaligned_timestamps = false;
+            for (base, timestamp) in pending.drain() {
+                self.add_payload_sync(runtime, base + 8, timestamp, 8);
+            }
+            self.pending_timestamps = pending;
         }
         let mut should_sync = false;
         self.for_each_streamer(runtime, |streamer, _| should_sync |= streamer.has_pending_sync());
@@ -778,9 +823,7 @@ impl QueryCacheBase {
             }
         });
         self.flushes_pending.push_back(mask);
-        context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-            rasterizer.query_cache.unregister_pending(&mut rasterizer.query_cache_runtime);
-        }));
+        context.uncommitted_operations.push(Operation::UnregisterPendingQueries);
         let mut ran_mask = !mask;
         while mask != 0 {
             Self::for_each_streamer_in(runtime, mask, |streamer, _| {
@@ -923,7 +966,7 @@ fn finish_reads(context: &mut QueryContext<'_>, address: DAddr, size: u64) {
 }
 
 /// The body of the operation in `QueryCacheBase::CounterReport`.
-fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
+pub(crate) fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
     let (cache, runtime, mut context) = if rasterizer.is_posted_fence_playing() {
         rasterizer.query_parts_render(None)
     } else {
@@ -974,9 +1017,11 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
             if context.device_memory.get_pointer(op_cpu_addr).is_none() {
                 // Unmapped since the report: nothing to write.
             } else if op.mirrored && semaphores.diverts(op_cpu_addr) {
+                nx2_gpu::nx2_fast_draw::note_sync_from_completion();
                 let guest = context.device_memory.read_u32(op_cpu_addr);
                 semaphores.set(op_cpu_addr, query_base.value as u32, guest);
             } else if wide {
+                nx2_gpu::nx2_fast_draw::note_sync_from_completion();
                 let timestamp =
                     if op.timestamp_captured { op.timestamp } else { context.gpu.get_ticks() };
                 context.device_memory.write_block_unsafe(op_cpu_addr + 8, &timestamp.to_le_bytes());
@@ -984,6 +1029,7 @@ fn run_report(rasterizer: &mut RasterizerVulkan, op: ReportOp) {
                     .device_memory
                     .write_block_unsafe(op_cpu_addr, &query_base.value.to_le_bytes());
             } else {
+                nx2_gpu::nx2_fast_draw::note_sync_from_completion();
                 let value = query_base.value as u32;
                 context.device_memory.write_block_unsafe(op_cpu_addr, &value.to_le_bytes());
             }

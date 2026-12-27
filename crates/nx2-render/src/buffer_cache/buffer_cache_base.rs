@@ -22,8 +22,8 @@ use nx2_types::PAddr;
 
 use crate::page_filter::ActivePageFilter;
 
-use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
+use crate::renderer_vulkan::{FastHashMap, FastHashSet};
 
 use super::compute_write_grid::ComputeLaunch;
 use super::device_memory_manager::{DeviceTracker, MaxwellDeviceMemoryManager};
@@ -41,7 +41,7 @@ use crate::common::scratch_buffer::ScratchBuffer;
 use crate::common::slot_vector::{SlotId, SlotVector};
 use crate::delayed_destruction_ring::DelayedDestructionRing;
 use crate::memory_manager::MemoryManager;
-use crate::page_filter::FastPageBitmap;
+use crate::page_filter::{ClearablePageBitmap, FastPageBitmap};
 use crate::renderer_vulkan::vk_buffer_cache::{Buffer, Runtime, StreamUniformRef};
 use crate::renderer_vulkan::vk_staging_buffer_pool::StagingBufferRef;
 use crate::shader_environment::shader_info::Info;
@@ -169,16 +169,48 @@ impl Default for HostBindings {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Result of a single GPU-page TLB lookup for direct word reads.
+#[derive(Clone, Copy)]
+pub enum TlbPage {
+    /// Direct host RAM pointer to the 4 KiB page.
+    Host(*const u8),
+    /// Valid physical address when direct RAM pointers are unavailable (slow memory mode).
+    Phys(PAddr),
+    /// Confirmed unmapped / unbacked page (reads as 0).
+    Unmapped,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct GpuBindMemo {
     /// The memory manager, by number; `None` in an unused entry.
     pub memory: Option<usize>,
     pub map_serial: u64,
     pub gpu_page: GPUVAddr,
+    /// Device page base, or `u64::MAX` when `gpu_page` is cached as unmapped.
     pub device_page: DAddr,
     pub phys_page: PAddr,
+    pub host_page: *const u8,
     pub translation_gen: u64,
 }
+
+impl Default for GpuBindMemo {
+    fn default() -> Self {
+        Self {
+            memory: None,
+            map_serial: 0,
+            gpu_page: 0,
+            device_page: u64::MAX,
+            phys_page: PAddr(0),
+            host_page: std::ptr::null(),
+            translation_gen: 0,
+        }
+    }
+}
+
+// SAFETY: `host_page` points into `PhysicalMemory`'s immutable backing RAM mapping (or null).
+unsafe impl Send for GpuBindMemo {}
+// SAFETY: `host_page` is read-only and backed by `PhysicalMemory`'s thread-safe RAM mapping.
+unsafe impl Sync for GpuBindMemo {}
 
 pub struct BufferCacheChannelInfo {
     pub gpu_page_tlb: Box<[GpuBindMemo; Self::GPU_PAGE_TLB_SIZE]>,
@@ -244,7 +276,7 @@ pub struct BufferCacheChannelInfo {
 }
 
 impl BufferCacheChannelInfo {
-    pub const GPU_PAGE_TLB_SIZE: usize = 512;
+    pub const GPU_PAGE_TLB_SIZE: usize = 2048;
 }
 
 impl Default for BufferCacheChannelInfo {
@@ -1071,7 +1103,36 @@ pub struct BufferCache {
     pub(super) nx2_collect_list_copies: bool,
 
     pub(super) root_tables_stream_cache: RootTablesStreamCache,
+    /// Pages written by inline GPU commands (`process_cb_multi_data`, `I2M`): small UBOs on these
+    /// pages must snapshot into `RenderInlineRing`, while untouched guest-CPU ring-buffer UBOs can
+    /// stream directly from guest RAM on `GPURender`.
+    pub engine_written_pages: FastPageBitmap,
+    /// Guest RAM pages currently referenced by in-flight zero-copy `GPURender` reads (direct
+    /// deferred UBOs and deferred indirect handle SSBOs). Cleared on `drain_render_follower()`.
+    pub deferred_direct_pages: ClearablePageBitmap,
+    /// 4-way set-associative cache of resolved `storage_buffer_binding` results (owned directly on
+    /// `BufferCache` to avoid per-bind TLS + `RefCell` overhead).
+    pub(super) binding_cache: Box<[[CachedBinding; BINDING_CACHE_WAYS]; BINDING_CACHE_SETS]>,
+    /// Streamed constant-buffer pages write-watched for `GraphicsBackSpec::cbufs_unchanged` so
+    /// unchanging SSBO/handle cbufs stay valid across draws without forcing a buffer upload.
+    pub(super) cbuf_watch_pages: FastHashSet<DAddr>,
 }
+
+/// `StorageBufferBinding`'s recent results.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CachedBinding {
+    /// 0 in an unused entry
+    pub(super) owner: usize,
+    pub(super) gpu_addr: GPUVAddr,
+    pub(super) next_qword: u64,
+    pub(super) serial: u64,
+    pub(super) alignment: u32,
+    pub(super) flags: u32,
+    pub(super) binding: Binding,
+}
+
+pub(super) const BINDING_CACHE_WAYS: usize = 4;
+pub(super) const BINDING_CACHE_SETS: usize = 512;
 
 /// Page size for caching purposes. This is unrelated to the CPU page size and it can be changed as
 /// it seems optimal.
@@ -1181,14 +1242,10 @@ impl BufferCache {
             return gpu_memory.gpu_to_cpu_address(gpu_page);
         }
         let id = Some(gpu_memory.get_id());
-        let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
+        let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
         let memo = &mut channel!(self).gpu_page_tlb[slot];
-        if memo.memory == id
-            && memo.map_serial == map_serial
-            && memo.gpu_page == gpu_page
-            && memo.device_page != 0
-        {
-            return Some(memo.device_page);
+        if memo.memory == id && memo.map_serial == map_serial && memo.gpu_page == gpu_page {
+            return (memo.device_page != u64::MAX).then_some(memo.device_page);
         }
         let dev = gpu_memory.gpu_to_cpu_address(gpu_page);
         if let Some(dev) = dev {
@@ -1199,13 +1256,32 @@ impl BufferCache {
                 .get_pointer(dev_page)
                 .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
                 .unwrap_or(PAddr(0));
+            let host_page = if phys_page.0 != 0 {
+                self.device_memory
+                    .physical()
+                    .direct_ptr(phys_page, DEVICE_PAGESIZE as usize)
+                    .unwrap_or(std::ptr::null())
+            } else {
+                std::ptr::null()
+            };
             *memo = GpuBindMemo {
                 memory: id,
                 map_serial,
                 gpu_page,
                 device_page: dev_page,
                 phys_page,
+                host_page,
                 translation_gen,
+            };
+        } else {
+            *memo = GpuBindMemo {
+                memory: id,
+                map_serial,
+                gpu_page,
+                device_page: u64::MAX,
+                phys_page: PAddr(0),
+                host_page: std::ptr::null(),
+                translation_gen: self.device_memory.translation_generation(),
             };
         }
         dev
@@ -1220,49 +1296,132 @@ impl BufferCache {
         gpu_page: GPUVAddr,
         map_serial: u64,
     ) -> Option<PAddr> {
+        match self.lookup_gpu_page_tlb_fast(gpu_memory, gpu_page, map_serial) {
+            TlbPage::Phys(paddr) => Some(paddr),
+            TlbPage::Host(_) => {
+                if self.has_channel() {
+                    let slot =
+                        ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
+                    let phys = channel!(self).gpu_page_tlb[slot].phys_page;
+                    return (phys.0 != 0).then_some(phys);
+                }
+                let dev = gpu_memory.gpu_to_cpu_address(gpu_page)?;
+                let paddr = self.device_memory.get_pointer(dev & !0xfff)?;
+                self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE).then_some(paddr)
+            }
+            TlbPage::Unmapped => None,
+        }
+    }
+
+    /// Single-lookup GPU page TLB resolution (caches both positive and negative results).
+    #[inline(always)]
+    #[must_use]
+    pub fn lookup_gpu_page_tlb_fast(
+        &mut self,
+        gpu_memory: &MemoryManager,
+        gpu_page: GPUVAddr,
+        map_serial: u64,
+    ) -> TlbPage {
         if !self.has_channel() {
-            let dev = gpu_memory.gpu_to_cpu_address(gpu_page)?;
-            let paddr = self.device_memory.get_pointer(dev & !0xfff)?;
-            return self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE).then_some(paddr);
+            let Some(dev) = gpu_memory.gpu_to_cpu_address(gpu_page) else {
+                return TlbPage::Unmapped;
+            };
+            let Some(paddr) = self.device_memory.get_pointer(dev & !0xfff) else {
+                return TlbPage::Unmapped;
+            };
+            if !self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE) {
+                return TlbPage::Unmapped;
+            }
+            return match self.device_memory.physical().direct_ptr(paddr, DEVICE_PAGESIZE as usize) {
+                Some(ptr) => TlbPage::Host(ptr),
+                None => TlbPage::Phys(paddr),
+            };
         }
         let id = Some(gpu_memory.get_id());
         let translation_gen = self.device_memory.translation_generation();
-        let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize;
+        let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
         let memo = &mut channel!(self).gpu_page_tlb[slot];
         if memo.memory == id && memo.map_serial == map_serial && memo.gpu_page == gpu_page {
+            if memo.device_page == u64::MAX {
+                return TlbPage::Unmapped;
+            }
             if memo.translation_gen == translation_gen {
-                return (memo.phys_page.0 != 0).then_some(memo.phys_page);
+                if !memo.host_page.is_null() {
+                    return TlbPage::Host(memo.host_page);
+                }
+                return if memo.phys_page.0 != 0 {
+                    TlbPage::Phys(memo.phys_page)
+                } else {
+                    TlbPage::Unmapped
+                };
             }
-            if memo.device_page != 0 {
-                let phys_page = self
-                    .device_memory
-                    .get_pointer(memo.device_page)
-                    .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
-                    .unwrap_or(PAddr(0));
-                memo.phys_page = phys_page;
-                memo.translation_gen = translation_gen;
-                return (phys_page.0 != 0).then_some(phys_page);
+            let phys_page = self
+                .device_memory
+                .get_pointer(memo.device_page)
+                .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
+                .unwrap_or(PAddr(0));
+            let host_page = if phys_page.0 != 0 {
+                self.device_memory
+                    .physical()
+                    .direct_ptr(phys_page, DEVICE_PAGESIZE as usize)
+                    .unwrap_or(std::ptr::null())
+            } else {
+                std::ptr::null()
+            };
+            memo.phys_page = phys_page;
+            memo.host_page = host_page;
+            memo.translation_gen = translation_gen;
+            if !host_page.is_null() {
+                return TlbPage::Host(host_page);
             }
+            return if phys_page.0 != 0 { TlbPage::Phys(phys_page) } else { TlbPage::Unmapped };
         }
-        let dev = gpu_memory.gpu_to_cpu_address(gpu_page)?;
+        let Some(dev) = gpu_memory.gpu_to_cpu_address(gpu_page) else {
+            *memo = GpuBindMemo {
+                memory: id,
+                map_serial,
+                gpu_page,
+                device_page: u64::MAX,
+                phys_page: PAddr(0),
+                host_page: std::ptr::null(),
+                translation_gen,
+            };
+            return TlbPage::Unmapped;
+        };
         let dev_page = dev & !0xfff;
         let phys_page = self
             .device_memory
             .get_pointer(dev_page)
             .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
             .unwrap_or(PAddr(0));
+        let host_page = if phys_page.0 != 0 {
+            self.device_memory
+                .physical()
+                .direct_ptr(phys_page, DEVICE_PAGESIZE as usize)
+                .unwrap_or(std::ptr::null())
+        } else {
+            std::ptr::null()
+        };
         *memo = GpuBindMemo {
             memory: id,
             map_serial,
             gpu_page,
             device_page: dev_page,
             phys_page,
+            host_page,
             translation_gen,
         };
-        (phys_page.0 != 0).then_some(phys_page)
+        if !host_page.is_null() {
+            TlbPage::Host(host_page)
+        } else if phys_page.0 != 0 {
+            TlbPage::Phys(phys_page)
+        } else {
+            TlbPage::Unmapped
+        }
     }
 
     /// Reads an aligned or single-page `u32` from GPU virtual memory via the cached physical TLB.
+    #[inline(always)]
     #[must_use]
     pub fn read_u32_fast(
         &mut self,
@@ -1271,16 +1430,25 @@ impl BufferCache {
         map_serial: u64,
     ) -> u32 {
         let off = gpu_addr & 0xfff;
-        if off <= 0xffc
-            && let Some(phys_page) =
-                self.lookup_gpu_page_phys_fast(gpu_memory, gpu_addr & !0xfff, map_serial)
-        {
-            return self.device_memory.physical().read::<u32>(PAddr(phys_page.0 + off));
+        if off <= 0xffc {
+            return match self.lookup_gpu_page_tlb_fast(gpu_memory, gpu_addr & !0xfff, map_serial) {
+                TlbPage::Host(host_page) => {
+                    // SAFETY: `host_page` is a valid 4 KiB direct guest RAM page and `off <= 0xffc`.
+                    u32::from_le(unsafe {
+                        std::ptr::read_unaligned(host_page.add(off as usize).cast::<u32>())
+                    })
+                }
+                TlbPage::Phys(phys_page) => {
+                    self.device_memory.physical().read::<u32>(PAddr(phys_page.0 + off))
+                }
+                TlbPage::Unmapped => 0,
+            };
         }
         gpu_memory.read_u32(gpu_addr)
     }
 
     /// Reads a single-page `u64` from GPU virtual memory via the cached physical TLB.
+    #[inline(always)]
     #[must_use]
     pub fn read_u64_fast(
         &mut self,
@@ -1289,11 +1457,19 @@ impl BufferCache {
         map_serial: u64,
     ) -> u64 {
         let off = gpu_addr & 0xfff;
-        if off <= 0xff8
-            && let Some(phys_page) =
-                self.lookup_gpu_page_phys_fast(gpu_memory, gpu_addr & !0xfff, map_serial)
-        {
-            return self.device_memory.physical().read::<u64>(PAddr(phys_page.0 + off));
+        if off <= 0xff8 {
+            return match self.lookup_gpu_page_tlb_fast(gpu_memory, gpu_addr & !0xfff, map_serial) {
+                TlbPage::Host(host_page) => {
+                    // SAFETY: `host_page` is a valid 4 KiB direct guest RAM page and `off <= 0xff8`.
+                    u64::from_le(unsafe {
+                        std::ptr::read_unaligned(host_page.add(off as usize).cast::<u64>())
+                    })
+                }
+                TlbPage::Phys(phys_page) => {
+                    self.device_memory.physical().read::<u64>(PAddr(phys_page.0 + off))
+                }
+                TlbPage::Unmapped => 0,
+            };
         }
         gpu_memory.read_u64(gpu_addr)
     }
@@ -1420,9 +1596,59 @@ impl BufferCache {
         self.draw_generation
     }
 
+    /// Checks whether the specific storage buffers read by handle programs (`ssbo_masks`) are
+    /// clean enough to defer indirect handle-program evaluation to `GPURender` (single-range,
+    /// not GPU-written, not owed), and records their device ranges in `deferred_direct_pages` so
+    /// any later host/inline write drains `GPURender` first.
+    #[must_use]
+    pub fn can_defer_indirect_handles(
+        &mut self,
+        runtime: &mut Runtime<'_>,
+        has_owed: bool,
+        ssbo_masks: &[u64; STAGES],
+    ) -> bool {
+        if !self.has_channel() {
+            return false;
+        }
+        let channel_state = &channel!(self);
+        for (stage, &want_mask) in ssbo_masks.iter().enumerate() {
+            let mask = channel_state.enabled_storage_buffers[stage] & want_mask;
+            for idx in enabled_bits(mask) {
+                let b = &channel_state.storage_buffers[stage][idx as usize];
+                if b.segment_count != 0 {
+                    return false;
+                }
+                if b.size == 0 {
+                    continue;
+                }
+                let size = u64::from(b.size);
+                if nx2::nx2_may_be_gpu_written(b.device_addr, size)
+                    || (has_owed && runtime.nx2_owes(b.device_addr, size))
+                {
+                    return false;
+                }
+            }
+        }
+        let channel_id = self.current_channel_id;
+        for (stage, &want_mask) in ssbo_masks.iter().enumerate() {
+            let mask = self.channel_storage[channel_id].enabled_storage_buffers[stage] & want_mask;
+            for idx in enabled_bits(mask) {
+                let b = self.channel_storage[channel_id].storage_buffers[stage][idx as usize];
+                if b.size != 0 {
+                    let size = u64::from(b.size);
+                    self.deferred_direct_pages.mark(b.device_addr, size);
+                    nx2_fast_draw::note_deferred_direct(b.device_addr, size);
+                }
+            }
+        }
+        true
+    }
+
     #[must_use]
     pub fn all_graphics_storage_clean_since(
         &self,
+        runtime: &mut Runtime<'_>,
+        has_owed: bool,
         saved_ext: u64,
         saved_tracked: u64,
         saved_cb_serial: u64,
@@ -1443,6 +1669,9 @@ impl BufferCache {
                 }
                 if b.size == 0 {
                     continue;
+                }
+                if has_owed && runtime.nx2_owes(b.device_addr, u64::from(b.size)) {
+                    return false;
                 }
                 if b.size > MAX_CACHED_STORAGE_SCAN_BYTES
                     || !self.device_memory.is_range_cached(b.device_addr, b.size as usize)
@@ -2124,5 +2353,13 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         nx2_list_copy_requests: Vec::new(),
         nx2_collect_list_copies: false,
         root_tables_stream_cache: RootTablesStreamCache::default(),
+        engine_written_pages: FastPageBitmap::new(),
+        deferred_direct_pages: ClearablePageBitmap::new(),
+        binding_cache: vec![[CachedBinding::default(); BINDING_CACHE_WAYS]; BINDING_CACHE_SETS]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("exact length"),
+        cbuf_watch_pages: FastHashSet::default(),
     }
 }

@@ -42,9 +42,17 @@ struct TlbEntry {
     begin: GPUVAddr,
     end: GPUVAddr,
     device: DAddr,
+    /// End of the contiguous same-page-kind run starting at `begin`.
+    layout_end: GPUVAddr,
+    /// Bit 0: `end` is the true discontinuity of device memory (`max_continuous_range` exact).
+    /// Bit 1: `layout_end` is the true end of the same-kind run (`get_memory_layout_size` exact).
+    flags: u8,
 }
 
-/// `BigTlbSize`: 4096 direct-mapped 64 KiB slots (160 KiB in L2) to cut BTreeMap fallback misses.
+const TLB_EXACT_END: u8 = 1;
+const TLB_EXACT_LAYOUT_END: u8 = 2;
+
+/// `BigTlbSize`: 4096 direct-mapped 64 KiB slots (224 KiB in L2) to cut BTreeMap fallback misses.
 const TLB_SIZE: usize = 4096;
 const TLB_FIB_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
 const BIG_PAGE_BITS: u32 = 16;
@@ -53,7 +61,17 @@ const MAX_JOINED: usize = 32;
 
 thread_local! {
     static TLB: [Cell<TlbEntry>; TLB_SIZE] = const {
-        [const { Cell::new(TlbEntry { owner_id: 0, serial: 0, begin: 0, end: 0, device: 0 }) }; TLB_SIZE]
+        [const {
+            Cell::new(TlbEntry {
+                owner_id: 0,
+                serial: 0,
+                begin: 0,
+                end: 0,
+                device: 0,
+                layout_end: 0,
+                flags: 0,
+            })
+        }; TLB_SIZE]
     };
 }
 
@@ -218,35 +236,109 @@ impl MemoryManager {
     /// The device address, and how many bytes go on from there, at least up to where the page kind changes.
     #[inline]
     fn find_run(&self, gpu_addr: GPUVAddr) -> Option<(DAddr, u64)> {
+        let entry = self.find_entry(gpu_addr)?;
+        Some((entry.device + (gpu_addr - entry.begin), entry.end - gpu_addr))
+    }
+
+    #[inline]
+    fn find_entry(&self, gpu_addr: GPUVAddr) -> Option<TlbEntry> {
         let serial = self.map_serial();
         let entry = TLB.with(|tlb| tlb[tlb_index(gpu_addr)].get());
         if entry.owner_id == self.owner_id
             && entry.serial == serial
             && (entry.begin..entry.end).contains(&gpu_addr)
         {
-            return Some((entry.device + (gpu_addr - entry.begin), entry.end - gpu_addr));
+            if entry.device == u64::MAX {
+                return None;
+            }
+            return Some(entry);
         }
         self.find_new_run(gpu_addr)
     }
 
     #[cold]
-    fn find_new_run(&self, gpu_addr: GPUVAddr) -> Option<(DAddr, u64)> {
+    fn find_new_run(&self, gpu_addr: GPUVAddr) -> Option<TlbEntry> {
         let spaces = self.lock();
         // The serial changes with the lock held only.
         let serial = self.map_serial();
         let front = spaces.front();
-        let (Some(device), left) = front.gpu_to_cpu_span(gpu_addr, usize::MAX) else { return None };
-        let mut size = left as u64;
+        let page_base = gpu_addr & !0xfff;
+        let Some((Some(device), left0, kind0)) = front.find_span(page_base) else {
+            let unmapped_end = page_base.saturating_add(0x1000);
+            let entry = TlbEntry {
+                owner_id: self.owner_id,
+                serial,
+                begin: page_base,
+                end: unmapped_end,
+                device: u64::MAX,
+                layout_end: page_base,
+                flags: TLB_EXACT_END | TLB_EXACT_LAYOUT_END,
+            };
+            TLB.with(|tlb| tlb[tlb_index(gpu_addr)].set(entry));
+            return None;
+        };
+        let mut size = left0;
+        let mut layout_size = left0;
+        let mut same_kind = true;
+        let mut flags = 0u8;
         for _ in 0..MAX_JOINED {
-            match front.gpu_to_cpu_span(gpu_addr + size, usize::MAX) {
-                (Some(next), left) if next == device + size => size += left as u64,
-                _ => break,
+            match front.find_span(page_base + size) {
+                Some((Some(next), next_left, next_kind)) => {
+                    if next == device + size {
+                        size += next_left;
+                        if same_kind {
+                            if next_kind == kind0 {
+                                layout_size = size;
+                            } else {
+                                same_kind = false;
+                                flags |= TLB_EXACT_LAYOUT_END;
+                            }
+                        }
+                    } else {
+                        flags |= TLB_EXACT_END;
+                        if same_kind && next_kind != kind0 {
+                            flags |= TLB_EXACT_LAYOUT_END;
+                        }
+                        break;
+                    }
+                }
+                _ => {
+                    flags |= TLB_EXACT_END;
+                    if same_kind {
+                        flags |= TLB_EXACT_LAYOUT_END;
+                    }
+                    break;
+                }
             }
         }
-        let end = gpu_addr + size;
-        let entry = TlbEntry { owner_id: self.owner_id, serial, begin: gpu_addr, end, device };
+        let end = page_base + size;
+        if end > gpu_addr {
+            let entry = TlbEntry {
+                owner_id: self.owner_id,
+                serial,
+                begin: page_base,
+                end,
+                device,
+                layout_end: page_base + layout_size,
+                flags,
+            };
+            TLB.with(|tlb| tlb[tlb_index(gpu_addr)].set(entry));
+            return Some(entry);
+        }
+        // Fallback when `page_base` mapped fewer bytes than `gpu_addr - page_base` (unaligned test).
+        let Some((Some(device), left, _)) = front.find_span(gpu_addr) else { return None };
+        let end = gpu_addr + left;
+        let entry = TlbEntry {
+            owner_id: self.owner_id,
+            serial,
+            begin: gpu_addr,
+            end,
+            device,
+            layout_end: end,
+            flags: 0,
+        };
         TLB.with(|tlb| tlb[tlb_index(gpu_addr)].set(entry));
-        Some((device, size))
+        Some(entry)
     }
 
     /// `GpuToCpuAddress(addr, size)`: the first page of the range that has memory.
@@ -375,10 +467,19 @@ impl MemoryManager {
 
     #[must_use]
     pub fn max_continuous_range(&self, gpu_addr: GPUVAddr, size: usize) -> usize {
-        if is_within_range(gpu_addr, size)
-            && self.find_run(gpu_addr).is_some_and(|(_, left)| left >= size as u64)
-        {
-            return size;
+        if !is_within_range(gpu_addr, size) {
+            return 0;
+        }
+        if let Some(entry) = self.find_entry(gpu_addr) {
+            let left = entry.end - gpu_addr;
+            if left >= size as u64 {
+                return size;
+            }
+            if (entry.flags & TLB_EXACT_END) != 0 {
+                return left as usize;
+            }
+        } else {
+            return 0;
         }
         self.lock().front().max_continuous_range(gpu_addr, size)
     }
@@ -387,6 +488,25 @@ impl MemoryManager {
     #[must_use]
     pub fn get_memory_layout_size(&self, gpu_addr: GPUVAddr) -> usize {
         self.lock().front().get_memory_layout_size(gpu_addr)
+    }
+
+    /// `GetMemoryLayoutSize` stopped once the same-kind run reaches `cap` bytes, served from the
+    /// thread-local run TLB without taking `spaces` when possible.
+    #[must_use]
+    pub fn get_memory_layout_size_capped(&self, gpu_addr: GPUVAddr, cap: usize) -> usize {
+        if !self.is_within_gpu_address_range(gpu_addr) {
+            return 0;
+        }
+        let Some(entry) = self.find_entry(gpu_addr) else {
+            return 0;
+        };
+        if entry.layout_end > gpu_addr {
+            let left = entry.layout_end - gpu_addr;
+            if left >= cap as u64 || (entry.flags & TLB_EXACT_LAYOUT_END) != 0 {
+                return left.min(usize::MAX as u64) as usize;
+            }
+        }
+        self.lock().front().get_memory_layout_size_capped(gpu_addr, cap)
     }
 
     #[must_use]
@@ -496,25 +616,26 @@ impl MemoryManagers {
 
     /// That of a command's channel, with the mappings that hold for the command.
     pub fn get(&mut self, state: &dyn EngineState) -> Arc<MemoryManager> {
+        Arc::clone(self.get_ref(state))
+    }
+
+    /// Borrowed fast path of [`Self::get`] avoiding atomic `Arc::clone`/`Arc::drop` on every draw,
+    /// query report, and constant-buffer bind.
+    #[inline]
+    pub fn get_ref(&mut self, state: &dyn EngineState) -> &Arc<MemoryManager> {
         let space = state.mappings().space;
-        if let Some((last_space, ref manager)) = self.last
-            && last_space == space
-        {
-            if let Some(front) = state.memory_manager() {
-                manager.follow(front);
-            }
-            return Arc::clone(manager);
+        if !self.last.as_ref().is_some_and(|(last_space, _)| *last_space == space) {
+            let manager = self.managers.entry(space).or_insert_with(|| {
+                let (memory, regions) = (self.memory.clone(), self.sparse_regions.clone());
+                Arc::new(MemoryManager::new(memory, regions, space as usize))
+            });
+            self.last = Some((space, Arc::clone(manager)));
         }
-        let manager = self.managers.entry(space).or_insert_with(|| {
-            let (memory, regions) = (self.memory.clone(), self.sparse_regions.clone());
-            Arc::new(MemoryManager::new(memory, regions, space as usize))
-        });
+        let manager = &self.last.as_ref().expect("populated above").1;
         if let Some(front) = state.memory_manager() {
             manager.follow(front);
         }
-        let cloned = Arc::clone(manager);
-        self.last = Some((space, Arc::clone(&cloned)));
-        cloned
+        manager
     }
 
     /// Takes over the mappings of address space `space`, which needs not be that of the bound channel: the old ones in

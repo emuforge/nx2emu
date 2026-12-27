@@ -312,6 +312,130 @@ pub struct FastPageBitmap {
     last_marked_page: u64,
 }
 
+/// Clearable single-threaded 4 KiB page bitmap for tracking in-flight zero-copy `GPURender` reads:
+/// clears in O(# touched 64-page words) on `drain_render_follower()`.
+pub struct ClearablePageBitmap {
+    words: Box<[u64]>,
+    touched: Vec<u32>,
+    active: bool,
+    last_marked_page: u64,
+    clear_serial: u64,
+}
+
+impl Default for ClearablePageBitmap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClearablePageBitmap {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            words: vec![0; NUM_WORDS as usize].into_boxed_slice(),
+            touched: Vec::with_capacity(256),
+            active: false,
+            last_marked_page: !0,
+            clear_serial: 0,
+        }
+    }
+
+    /// Monotonically incremented each time [`Self::clear`] resets the bitmap.
+    #[inline(always)]
+    #[must_use]
+    pub const fn clear_serial(&self) -> u64 {
+        self.clear_serial
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn any(&self, address: u64, size: u64) -> bool {
+        if !self.active || size == 0 {
+            return false;
+        }
+        let first = address >> PAGE_BITS;
+        let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
+        if last >= NUM_PAGES {
+            return true;
+        }
+        if first == last {
+            return ((self.words[(first >> 6) as usize] >> (first & 63)) & 1) != 0;
+        }
+        let mut page = first;
+        while page <= last {
+            let bit = page & 63;
+            let count = (64 - bit).min(last - page + 1);
+            if (self.words[(page >> 6) as usize] & mask_of(bit, count)) != 0 {
+                return true;
+            }
+            page += count;
+        }
+        false
+    }
+
+    #[inline]
+    pub fn mark(&mut self, address: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let first = address >> PAGE_BITS;
+        let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
+        if first == last {
+            if first == self.last_marked_page {
+                return;
+            }
+            if first < NUM_PAGES {
+                let word_idx = (first >> 6) as usize;
+                let prev = self.words[word_idx];
+                let next = prev | (1u64 << (first & 63));
+                if prev == 0 {
+                    self.touched.push(word_idx as u32);
+                }
+                self.words[word_idx] = next;
+                self.active = true;
+                self.last_marked_page = first;
+            }
+            return;
+        }
+        if last >= NUM_PAGES {
+            return;
+        }
+        self.active = true;
+        let mut page = first;
+        while page <= last {
+            let bit = page & 63;
+            let count = (64 - bit).min(last - page + 1);
+            let word_idx = (page >> 6) as usize;
+            let prev = self.words[word_idx];
+            if prev == 0 {
+                self.touched.push(word_idx as u32);
+            }
+            self.words[word_idx] = prev | mask_of(bit, count);
+            page += count;
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        if !self.active {
+            return;
+        }
+        for &word_idx in &self.touched {
+            self.words[word_idx as usize] = 0;
+        }
+        self.touched.clear();
+        self.active = false;
+        self.last_marked_page = !0;
+        self.clear_serial = self.clear_serial.wrapping_add(1);
+    }
+}
+
 impl Default for FastPageBitmap {
     fn default() -> Self {
         Self::new()

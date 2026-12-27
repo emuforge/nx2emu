@@ -144,7 +144,7 @@ impl MemoryTrackerBase {
     /// Mark region as CPU modified, notifying the device_tracker about this change
     pub fn mark_region_as_cpu_modified(&mut self, dirty_cpu_addr: VAddr, query_size: u64) {
         self.forget_synchronized(dirty_cpu_addr, query_size);
-        self.mark_managers_dirty(dirty_cpu_addr, query_size);
+        self.mark_managers_dirty_tracked(dirty_cpu_addr, query_size);
         self.change_region_state(Type::CPU, true, dirty_cpu_addr, query_size);
     }
 

@@ -507,8 +507,8 @@ impl HandleReader<'_> {
         storage_buffer_base(
             self.info,
             binding,
-            &mut |addr| self.read_u64(addr),
-            &mut |cbuf| self.cbuf_address(cbuf),
+            |addr| self.read_u64(addr),
+            |cbuf| self.cbuf_address(cbuf),
             self.storage_alignment,
         )
     }
@@ -522,9 +522,9 @@ impl HandleReader<'_> {
             return evaluate_texture_handle_cached(
                 self.info,
                 desc.handle_program(),
-                &mut |cbuf| self.cbuf_address(cbuf),
-                &RefCell::new(&mut |addr| self.read_u32(addr)),
-                &mut |binding| self.storage_base(binding),
+                |cbuf| self.cbuf_address(cbuf),
+                |addr| self.read_u32(addr),
+                |binding| self.storage_base(binding),
                 index,
             );
         }
@@ -546,11 +546,11 @@ impl HandleReader<'_> {
         evaluate_texture_handles_cached(
             self.info,
             desc.handle_program(),
-            &mut |cbuf| self.cbuf_address(cbuf),
-            &RefCell::new(&mut |addr| self.read_u32(addr)),
-            &mut |binding| self.storage_base(binding),
+            |cbuf| self.cbuf_address(cbuf),
+            |addr| self.read_u32(addr),
+            |binding| self.storage_base(binding),
             desc.count(),
-            &mut |_, raw| handles.push(raw),
+            |_, raw| handles.push(raw),
         );
         handles
     }
@@ -562,9 +562,9 @@ impl HandleReader<'_> {
             let raw = evaluate_texture_handle_cached(
                 self.info,
                 desc.handle_program(),
-                &mut |cbuf| self.cbuf_address(cbuf),
-                &RefCell::new(&mut |addr| self.read_u32(addr)),
-                &mut |binding| self.storage_base(binding),
+                |cbuf| self.cbuf_address(cbuf),
+                |addr| self.read_u32(addr),
+                |binding| self.storage_base(binding),
                 index,
             );
             return texture_pair(raw, via_header_index);
@@ -589,11 +589,11 @@ impl HandleReader<'_> {
         evaluate_texture_handles_cached(
             self.info,
             desc.handle_program(),
-            &mut |cbuf| self.cbuf_address(cbuf),
-            &RefCell::new(&mut |addr| self.read_u32(addr)),
-            &mut |binding| self.storage_base(binding),
+            |cbuf| self.cbuf_address(cbuf),
+            |addr| self.read_u32(addr),
+            |binding| self.storage_base(binding),
             desc.count(),
-            &mut |_, raw| handles.push(texture_pair(raw, via_header_index)),
+            |_, raw| handles.push(texture_pair(raw, via_header_index)),
         );
         handles
     }

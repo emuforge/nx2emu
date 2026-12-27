@@ -54,6 +54,8 @@ pub struct OwedWords {
     page_bloom: u64,
     flat_addrs: [DAddr; MAX_FLAT],
     flat_count: usize,
+    /// Monotonically incremented whenever the set of owed words changes.
+    serial: u64,
     /// As noted: ticks never go down
     order: VecDeque<Word>,
 }
@@ -67,21 +69,31 @@ impl Default for OwedWords {
             page_bloom: 0,
             flat_addrs: [0; MAX_FLAT],
             flat_count: 0,
+            serial: 0,
             order: VecDeque::new(),
         }
     }
 }
 
 impl OwedWords {
+    #[inline(always)]
+    #[must_use]
+    pub const fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    #[inline(always)]
     #[must_use]
     pub fn empty(&self) -> bool {
         self.words.is_empty()
     }
 
+    #[inline(always)]
     fn overlapping(address: DAddr, size: u64) -> std::ops::Range<DAddr> {
         address.saturating_sub(3)..address + size
     }
 
+    #[inline(always)]
     #[must_use]
     pub fn overlaps(&self, address: DAddr, size: u64) -> bool {
         if self.empty() || self.outside(address, size) {
@@ -165,6 +177,7 @@ impl OwedWords {
     }
 
     fn update_filter(&mut self) {
+        self.serial = self.serial.wrapping_add(1);
         let n = self.words.len();
         let (Some((&first, _)), Some((&last, _))) =
             (self.words.first_key_value(), self.words.last_key_value())
@@ -192,6 +205,7 @@ impl OwedWords {
 
     /// No word overlaps [address, +size): bounds, bloom filter (1-8 pages), and a search over the
     /// sorted addresses.
+    #[inline(always)]
     fn outside(&self, address: DAddr, size: u64) -> bool {
         if size == 0 || address + size <= self.min_addr || address >= self.max_end {
             return true;

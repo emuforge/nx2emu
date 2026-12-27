@@ -253,6 +253,8 @@ pub struct FenceManager {
     /// Lists that ran, kept with their capacity for the next fences (a list grew
     /// from 64 operations at most fences: ~30 a fence at Ocarina of Time's water, in bursts).
     spare_operations: Vec<OperationList>,
+    /// Reusable scratch buffer for `release_batch` to avoid per-batch `Vec<Released>` allocations.
+    release_batch_scratch: Vec<Released>,
     /// Per fence: the caches that committed downloads
     pending_flushes: VecDeque<u8>,
     /// Empty fences skipped since the last one made
@@ -282,6 +284,7 @@ impl FenceManager {
             uncommitted_operations: OperationList::new(),
             pending_operations: VecDeque::new(),
             spare_operations: Vec::new(),
+            release_batch_scratch: Vec::with_capacity(64),
             pending_flushes: VecDeque::new(),
             skipped_fences: 0,
             decisions: None,
@@ -518,7 +521,7 @@ impl FenceManager {
     }
 
     pub fn signal_reference(rasterizer: &mut RasterizerVulkan) {
-        Self::signal_fence(rasterizer, Box::new(|_| {}));
+        Self::signal_fence(rasterizer, Operation::Noop);
     }
 
     pub fn sync_operation(&mut self, func: Operation) {
@@ -551,7 +554,7 @@ impl FenceManager {
             Self::note_fence_decision(rasterizer, delay_fence, committed_flushes);
         }
         if !delay_fence && committed_flushes == 0 && Self::skip_empty_fence(rasterizer) {
-            func(rasterizer);
+            func.run(rasterizer);
             rasterizer.invalidate_gpu_cache();
             return;
         }
@@ -566,9 +569,9 @@ impl FenceManager {
         {
             queries!(rasterizer, pop_async_flushes());
             for operation in &mut inline_ops {
-                operation(rasterizer);
+                operation.run(rasterizer);
             }
-            func(rasterizer);
+            func.run(rasterizer);
             nx2_fast_draw::break_(Reason::Fence, 0);
             rasterizer.fence_manager.keep_spare(inline_ops);
             rasterizer.invalidate_gpu_cache();
@@ -594,7 +597,7 @@ impl FenceManager {
         }
         rasterizer.fence_manager.watcher.push(wait_tick);
         if let Some(mut func) = func {
-            func(rasterizer);
+            func.run(rasterizer);
         }
         if should_flush {
             rasterizer.flush_commands();
@@ -638,7 +641,7 @@ impl FenceManager {
         let finished = Arc::clone(&wait_finished);
         Self::signal_fence_impl(
             rasterizer,
-            Box::new(move |_| finished.store(true, Ordering::Relaxed)),
+            Operation::Closure(Box::new(move |_| finished.store(true, Ordering::Relaxed))),
             true,
         );
         // The fence's commands can be held back by a deferred flush that only this thread
@@ -679,7 +682,7 @@ impl FenceManager {
             return false;
         };
         for operation in &mut inline_ops {
-            operation(rasterizer);
+            operation.run(rasterizer);
         }
         nx2_fast_draw::break_(Reason::Fence, 0);
         rasterizer.fence_manager.keep_spare(inline_ops);
@@ -725,7 +728,8 @@ impl FenceManager {
                 }
             }
         }
-        let mut batch = Vec::new();
+        let mut batch = std::mem::take(&mut fence_manager.release_batch_scratch);
+        batch.clear();
         batch.extend(fence_manager.take_front());
         while batch.len() < *MAX_BATCH
             && !(fence_manager.skip_buffer_half
@@ -753,16 +757,17 @@ impl FenceManager {
         for released in &mut batch {
             queries!(rasterizer, pop_async_flushes());
             for operation in &mut released.operations {
-                operation(rasterizer);
+                operation.run(rasterizer);
             }
             released.operations.clear();
         }
         nx2_fast_draw::break_(Reason::Fence, 0);
         let manager = &mut rasterizer.fence_manager;
-        for released in batch {
+        for released in batch.drain(..) {
             manager.keep_spare(released.operations);
             manager.delayed_destruction_ring.push(released.fence);
         }
+        manager.release_batch_scratch = batch;
         true
     }
 

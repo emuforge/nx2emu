@@ -950,27 +950,30 @@ pub fn evaluate_handle_program(
     element: u32,
 ) -> Option<u32> {
     struct Stack {
-        words: [u32; 64],
+        words: [std::mem::MaybeUninit<u32>; 64],
         size: usize,
     }
     impl Stack {
+        #[inline(always)]
         fn pop(&mut self) -> u32 {
             if self.size > 0 {
                 self.size -= 1;
-                self.words[self.size]
+                // SAFETY: `words[..self.size]` was initialized by `push`.
+                unsafe { self.words[self.size].assume_init() }
             } else {
                 0
             }
         }
+        #[inline(always)]
         fn push(&mut self, value: u32) {
             if self.size < self.words.len() {
-                self.words[self.size] = value;
+                self.words[self.size].write(value);
                 self.size += 1;
             }
         }
     }
-    let mut stack = Stack { words: [0; 64], size: 0 };
-    let mut slots = [0u32; 256];
+    let mut stack = Stack { words: [const { std::mem::MaybeUninit::uninit() }; 64], size: 0 };
+    let mut slots = [const { std::mem::MaybeUninit::<u32>::uninit() }; 256];
     let mut written_slots = [0u64; 4];
     let mut pc = 0;
     while pc < code.len() {
@@ -1020,7 +1023,9 @@ pub fn evaluate_handle_program(
             Some(HandleOp::Tee) => {
                 let slot = operand() as usize;
                 if slot < slots.len() && stack.size > 0 {
-                    slots[slot] = stack.words[stack.size - 1];
+                    // SAFETY: `stack.size > 0`, so `words[stack.size - 1]` was initialized.
+                    let top = unsafe { stack.words[stack.size - 1].assume_init() };
+                    slots[slot].write(top);
                     written_slots[slot >> 6] |= 1 << (slot & 63);
                 }
                 continue;
@@ -1028,7 +1033,8 @@ pub fn evaluate_handle_program(
             Some(HandleOp::Load) => {
                 let slot = operand() as usize;
                 let has = slot < slots.len() && written_slots[slot >> 6] >> (slot & 63) & 1 != 0;
-                stack.push(if has { slots[slot] } else { 0 });
+                // SAFETY: `has` is true only after `Tee` initialized `slots[slot]`.
+                stack.push(if has { unsafe { slots[slot].assume_init() } } else { 0 });
                 continue;
             }
             Some(HandleOp::Index) => {
@@ -1077,7 +1083,8 @@ pub fn evaluate_handle_program(
             _ => return None,
         });
     }
-    (stack.size == 1).then(|| stack.words[0])
+    // SAFETY: `stack.size == 1` guarantees `words[0]` was initialized by `push`.
+    (stack.size == 1).then(|| unsafe { stack.words[0].assume_init() })
 }
 
 /// Visits every constant-buffer access of a handle program: calls `on_cbuf(index, begin, end)`
@@ -1681,11 +1688,12 @@ pub fn resolve_cbuf_word_address<'a>(
 }
 
 /// `ReadCbufValue<u32>`
+#[inline]
 pub fn read_cbuf_value<'a>(
-    cbuf_address: &mut dyn FnMut(u32) -> CbufBinding<'a>,
+    mut cbuf_address: impl FnMut(u32) -> CbufBinding<'a>,
     index: u32,
     offset: u32,
-    read_mem: &mut dyn FnMut(GPUVAddr) -> u32,
+    mut read_mem: impl FnMut(GPUVAddr) -> u32,
 ) -> u32 {
     let binding = cbuf_address(index);
     if offset > binding.size || binding.size - offset < 4 {
@@ -1702,11 +1710,12 @@ pub fn read_cbuf_value<'a>(
 }
 
 /// `ReadCbufValue<u64>`
+#[inline]
 pub fn read_cbuf_value_u64<'a>(
-    cbuf_address: &mut dyn FnMut(u32) -> CbufBinding<'a>,
+    mut cbuf_address: impl FnMut(u32) -> CbufBinding<'a>,
     index: u32,
     offset: u32,
-    read_mem: &mut dyn FnMut(GPUVAddr) -> u64,
+    mut read_mem: impl FnMut(GPUVAddr) -> u64,
 ) -> u64 {
     let binding = cbuf_address(index);
     if offset > binding.size || binding.size - offset < 8 {
@@ -1726,18 +1735,23 @@ pub fn read_cbuf_value_u64<'a>(
 /// it; 0 when it has none. storage_alignment is the host storage buffer offset alignment: storage
 /// offsets in a handle program are relative to the buffer address aligned down to it, which is
 /// also where the buffer cache binds the buffer. read_u64 reads guest memory.
+#[inline]
 pub fn storage_buffer_base<'a>(
     info: &Info,
     binding: u32,
-    read_u64: &mut dyn FnMut(GPUVAddr) -> u64,
-    cbuf_address: &mut dyn FnMut(u32) -> CbufBinding<'a>,
+    mut read_u64: impl FnMut(GPUVAddr) -> u64,
+    mut cbuf_address: impl FnMut(u32) -> CbufBinding<'a>,
     storage_alignment: u64,
 ) -> GPUVAddr {
     let Some(descriptor) = info.storage_buffers_descriptors.get(binding as usize) else {
         return 0;
     };
-    let mut base =
-        read_cbuf_value_u64(cbuf_address, descriptor.cbuf_index, descriptor.cbuf_offset, read_u64);
+    let mut base = read_cbuf_value_u64(
+        &mut cbuf_address,
+        descriptor.cbuf_index,
+        descriptor.cbuf_offset,
+        &mut read_u64,
+    );
     if descriptor.is_bindless_cbuf {
         base = (base & 0x0000_1fff_ffff_ffff) << 4;
     }
@@ -1756,20 +1770,21 @@ pub fn storage_buffer_base<'a>(
 /// buffer and storage buffer words (Info::handle_programs), through page-cached read_u32 and
 /// pre-resolved storage_base(binding). element is the descriptor array element, for a program
 /// computing one handle per element. `EvaluateTextureHandle` is this with uncached reads.
+#[inline]
 pub fn evaluate_texture_handle_cached<'a>(
     info: &Info,
     program: u32,
-    cbuf_address: &mut dyn FnMut(u32) -> CbufBinding<'a>,
-    read_u32: &std::cell::RefCell<&mut dyn FnMut(GPUVAddr) -> u32>,
-    storage_base: &mut dyn FnMut(u32) -> GPUVAddr,
+    mut cbuf_address: impl FnMut(u32) -> CbufBinding<'a>,
+    read_u32: impl Fn(GPUVAddr) -> u32,
+    mut storage_base: impl FnMut(u32) -> GPUVAddr,
     element: u32,
 ) -> u32 {
     evaluate_handle_program(
         &info.handle_programs[program as usize],
-        |index, offset| read_cbuf_value(cbuf_address, index, offset, &mut **read_u32.borrow_mut()),
+        |index, offset| read_cbuf_value(&mut cbuf_address, index, offset, &read_u32),
         |binding, offset| {
             let base = storage_base(binding);
-            if base != 0 { read_u32.borrow_mut()(base + u64::from(offset)) } else { 0 }
+            if base != 0 { read_u32(base + u64::from(offset)) } else { 0 }
         },
         element,
     )
@@ -1779,30 +1794,34 @@ pub fn evaluate_texture_handle_cached<'a>(
 /// The handles of elements 0 to count - 1 of a descriptor array of handle program results, as
 /// evaluate_texture_handle_cached computes each, passed to output(element, handle). The constant
 /// buffer words and storage buffer addresses the program reads are read once for all the elements.
+#[inline]
 pub fn evaluate_texture_handles_cached<'a>(
     info: &Info,
     program: u32,
-    cbuf_address: &mut dyn FnMut(u32) -> CbufBinding<'a>,
-    read_u32: &std::cell::RefCell<&mut dyn FnMut(GPUVAddr) -> u32>,
-    storage_base: &mut dyn FnMut(u32) -> GPUVAddr,
+    mut cbuf_address: impl FnMut(u32) -> CbufBinding<'a>,
+    read_u32: impl Fn(GPUVAddr) -> u32,
+    mut storage_base: impl FnMut(u32) -> GPUVAddr,
     count: u32,
-    output: &mut dyn FnMut(u32, u32),
+    mut output: impl FnMut(u32, u32),
 ) {
-    let mut words = [(0u32, 0u32, 0u32); 16];
-    let mut num_words = 0;
-    let mut bases = [0; Info::MAX_SSBOS];
+    let mut words = [const { std::mem::MaybeUninit::<(u32, u32, u32)>::uninit() }; 16];
+    let mut num_words = 0usize;
+    let mut bases = [const { std::mem::MaybeUninit::<u64>::uninit() }; Info::MAX_SSBOS];
     // One bit per binding read so far: native programs bind up to MAX_SSBOS storage buffers,
     // so the mask needs all 64 bits.
     const { assert!(Info::MAX_SSBOS <= 64) };
     let mut known_bases = 0u64;
     let mut read_cbuf = |index: u32, offset: u32| -> u32 {
-        let known = words[..num_words].iter().find(|word| word.0 == index && word.1 == offset);
-        if let Some(word) = known {
-            return word.2;
+        for word in &words[..num_words] {
+            // SAFETY: `words[..num_words]` was initialized before `num_words` incremented.
+            let (wi, wo, wv) = unsafe { word.assume_init() };
+            if wi == index && wo == offset {
+                return wv;
+            }
         }
-        let value = read_cbuf_value(cbuf_address, index, offset, &mut **read_u32.borrow_mut());
+        let value = read_cbuf_value(&mut cbuf_address, index, offset, &read_u32);
         if num_words < words.len() {
-            words[num_words] = (index, offset, value);
+            words[num_words].write((index, offset, value));
             num_words += 1;
         }
         value
@@ -1812,11 +1831,16 @@ pub fn evaluate_texture_handles_cached<'a>(
         if index >= bases.len() {
             return 0;
         }
-        if known_bases & 1 << binding == 0 {
-            bases[index] = storage_base(binding);
+        let base = if (known_bases >> binding) & 1 == 0 {
+            let resolved = storage_base(binding);
+            bases[index].write(resolved);
             known_bases |= 1 << binding;
-        }
-        if bases[index] != 0 { read_u32.borrow_mut()(bases[index] + u64::from(offset)) } else { 0 }
+            resolved
+        } else {
+            // SAFETY: bit `binding` in `known_bases` was set only after writing `bases[index]`.
+            unsafe { bases[index].assume_init() }
+        };
+        if base != 0 { read_u32(base + u64::from(offset)) } else { 0 }
     };
     let code = &info.handle_programs[program as usize];
     for element in 0..count {

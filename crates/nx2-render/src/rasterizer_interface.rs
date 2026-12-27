@@ -33,9 +33,49 @@ pub enum LoadCallbackStage {
 }
 pub type DiskResourceLoadCallback = Box<dyn FnMut(LoadCallbackStage, usize, usize) + Send>;
 
-/// What a fence runs once the host GPU has passed it (`std::function<void()>`). The C++ functions capture the rasterizer or
-/// a cache of it by pointer. These get the rasterizer as an argument.
-pub type Operation = Box<dyn FnMut(&mut RasterizerVulkan) + Send>;
+/// What a fence runs once the host GPU has passed it (`std::function<void()>`). Hot query cache
+/// operations execute inline without heap allocation.
+pub enum Operation {
+    /// No-op fence marker (avoids allocating a closure for reference / barrier fences).
+    Noop,
+    /// Inline query report operation (avoids per-report `Box` allocation on the hot path).
+    Report(crate::query_cache::query_cache_::ReportOp),
+    /// Unregisters queries queued for retirement when the fence completes.
+    UnregisterPendingQueries,
+    /// Resets `SamplesStreamer` amend/accumulation state.
+    ResetSamplesState,
+    /// Finalizes a replicated sample query slot and updates the accumulation value.
+    FinalizeSampleQuery(usize),
+    /// Copies `SamplesStreamer` accumulation value into `amend_value`.
+    AmendSamplesState,
+    /// General closure callback for syncpoints, downloads, and forced waits.
+    Closure(Box<dyn FnMut(&mut RasterizerVulkan) + Send>),
+}
+
+impl Operation {
+    /// Runs this operation on `rasterizer`.
+    #[inline]
+    pub fn run(&mut self, rasterizer: &mut RasterizerVulkan) {
+        match self {
+            Self::Noop => {}
+            Self::Report(op) => crate::query_cache::query_cache_::run_report(rasterizer, *op),
+            Self::UnregisterPendingQueries => {
+                rasterizer.query_cache.unregister_pending(&mut rasterizer.query_cache_runtime);
+            }
+            Self::ResetSamplesState => {
+                rasterizer.query_cache_runtime.reset_samples_state();
+            }
+            Self::FinalizeSampleQuery(index) => {
+                rasterizer.query_cache_runtime.finalize_sample_query(*index);
+            }
+            Self::AmendSamplesState => {
+                rasterizer.query_cache_runtime.amend_samples_state();
+            }
+            Self::Closure(func) => func(rasterizer),
+        }
+    }
+}
+
 /// `FenceManager::OperationList`.
 pub type OperationList = Vec<Operation>;
 
@@ -46,12 +86,14 @@ thread_local! {
 }
 
 /// `VideoCore::g_read_downloads != 0`
+#[inline(always)]
 #[must_use]
 pub fn has_read_downloads() -> bool {
     G_READ_DOWNLOADS.load(Ordering::Acquire) != 0
 }
 
 /// `VideoCore::ReadDownloadsMayCover`: the downloads take only GPU-modified bytes, whose pages are marked.
+#[inline(always)]
 #[must_use]
 pub fn read_downloads_may_cover(addr: DAddr, size: u64) -> bool {
     has_read_downloads() && nx2_may_be_gpu_written(addr, size)

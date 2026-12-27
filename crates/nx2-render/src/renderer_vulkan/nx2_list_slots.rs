@@ -348,9 +348,16 @@ impl Nx2ListSlots {
         }
     }
 
+    #[inline(always)]
     #[must_use]
     pub fn has_owed(&self) -> bool {
         !self.owed.empty()
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn owed_serial(&self) -> u64 {
+        self.owed.serial()
     }
 
     /// Whether [device_addr, +size) holds an owed word.

@@ -6,7 +6,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -71,11 +71,13 @@ struct PendingReportsState {
 }
 
 /// Thread-safe tracker for query reports whose writes have not yet landed (`QueryFlushesOnBack`,
-/// The upstream reference `query_cache_base.h:141-225`). An atomic total count makes the common empty case
-/// lock-free on `Front` and `GPUBack`.
+/// The upstream reference `query_cache_base.h:141-225`). An atomic total count and lock-free
+/// [`ActivePageFilter`] reject non-query pages lock-free, while per-page 16-byte slot bitmasks
+/// answer same-page queries in O(1).
 #[derive(Default)]
 pub struct PendingReports {
     pending_total: AtomicUsize,
+    pending_page_filter: ActivePageFilter,
     state: Mutex<PendingReportsState>,
 }
 
@@ -84,7 +86,7 @@ impl PendingReports {
     fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
         let slot =
             |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
-        let (first, second) = (slot(addr), slot(addr + 15));
+        let (first, second) = (slot(addr), slot(addr.saturating_add(15)));
         [Some(first), (first != second).then_some(second)]
     }
 
@@ -103,6 +105,9 @@ impl PendingReports {
                     entry.mask[slot >> 6] |= 1 << (slot & 63);
                 }
                 entry.page_count += 1;
+                if entry.page_count == 1 {
+                    self.pending_page_filter.set_page(page);
+                }
             }
             self.pending_total.fetch_add(1, Ordering::Release);
         }
@@ -122,11 +127,13 @@ impl PendingReports {
                     entry.mask[slot >> 6] &= !(1 << (slot & 63));
                 }
                 entry.page_count -= 1;
-                if entry.page_count == 0
-                    && let Some(recycled) = pending_pages.remove(&page)
-                    && free_pages.len() < 64
-                {
-                    free_pages.push(recycled);
+                if entry.page_count == 0 {
+                    self.pending_page_filter.clear_page(page);
+                    if let Some(recycled) = pending_pages.remove(&page)
+                        && free_pages.len() < 64
+                    {
+                        free_pages.push(recycled);
+                    }
                 }
             }
             self.pending_total.fetch_sub(1, Ordering::Release);
@@ -138,10 +145,13 @@ impl PendingReports {
     /// is still to land.
     #[must_use]
     pub fn has_pending_reports(&self, addr: DAddr, size: u64) -> bool {
-        if size == 0 || self.pending_total.load(Ordering::Acquire) == 0 {
+        if size == 0
+            || self.pending_total.load(Ordering::Acquire) == 0
+            || !self.pending_page_filter.any(addr, size)
+        {
             return false;
         }
-        let end = addr + size;
+        let end = addr.saturating_add(size);
         let first_page = addr >> DEVICE_PAGEBITS;
         let last_page = (end - 1) >> DEVICE_PAGEBITS;
         let page_overlaps = |page: DAddr, entry: &PendingPage| {
@@ -187,7 +197,9 @@ pub struct QueryCacheBase {
 
     pub(super) cached_queries: ContentCache,
     /// Report base -> timestamp. Query slots can be reused before WFI, so keep values independent of streamer-local query IDs.
-    pub(super) pending_timestamps: BTreeMap<DAddr, u64>,
+    pub(super) pending_timestamps: FastHashMap<DAddr, u64>,
+    /// True once any non-16-byte-aligned report base has been inserted into `pending_timestamps`.
+    pub(super) has_unaligned_timestamps: bool,
 
     // QueryCacheBaseImpl
     /// The runtime's streamers have the ids of their query types: `runtime.get_streamer_interface(..)` stands for the array of
@@ -397,21 +409,44 @@ impl QueryCacheBase {
         !self.pending_timestamps.is_empty()
     }
 
+    /// Inserts or replaces a deferred report timestamp. When `cpu_addr` is 16-byte aligned and
+    /// all tracked timestamps are 16-byte aligned (the common case), performs a single O(1) map
+    /// update without scanning for partial overlaps.
+    #[inline]
+    pub(super) fn insert_pending_timestamp(&mut self, cpu_addr: DAddr, timestamp: u64) {
+        if (cpu_addr & 15) == 0 && !self.has_unaligned_timestamps {
+            self.pending_timestamps.insert(cpu_addr, timestamp);
+            return;
+        }
+        if (cpu_addr & 15) != 0 {
+            self.has_unaligned_timestamps = true;
+        }
+        self.pending_timestamps.entry(cpu_addr).or_insert(timestamp);
+    }
+
     /// A wide report occupies [base, base + 16).
     /// Payload writes replace only the bytes they touch. Explicit invalidation
     /// retires the whole report, including the first eight bytes.
     pub(super) fn cancel_pending_timestamps(&mut self, addr: DAddr, size: u64, field_offset: u64) {
-        let end = addr + size;
+        if self.pending_timestamps.is_empty() || size == 0 {
+            return;
+        }
+        let end = addr.saturating_add(size);
         if end <= field_offset {
             return;
         }
-        let first = if addr >= 15 { addr - 15 } else { 0 };
-        if first >= end - field_offset {
+        // Fast O(1) path for 16-byte aligned single-report cancellations when all entries are aligned.
+        if !self.has_unaligned_timestamps && (addr & 15) == 0 && size <= 16 {
+            if field_offset < size {
+                self.pending_timestamps.remove(&addr);
+            }
             return;
         }
-        while let Some((&base, _)) = self.pending_timestamps.range(first..end - field_offset).next()
-        {
-            self.pending_timestamps.remove(&base);
+        let first = addr.saturating_sub(15);
+        let limit = end - field_offset;
+        if first >= limit {
+            return;
         }
+        self.pending_timestamps.retain(|&base, _| !(base >= first && base < limit));
     }
 }

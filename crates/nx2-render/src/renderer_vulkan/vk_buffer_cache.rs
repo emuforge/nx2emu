@@ -950,23 +950,12 @@ const RENDER_GPU_PAGE_CACHE_SLOTS: usize = 256;
 #[derive(Clone, Copy)]
 struct RenderGpuPageEntry {
     gpu_page: u64,
-    memory_id: usize,
-    map_serial: u64,
-    trans_gen: u64,
     host_ptr: *const u8,
-    valid: bool,
 }
 
 impl Default for RenderGpuPageEntry {
     fn default() -> Self {
-        Self {
-            gpu_page: 0,
-            memory_id: 0,
-            map_serial: 0,
-            trans_gen: 0,
-            host_ptr: std::ptr::null(),
-            valid: false,
-        }
+        Self { gpu_page: !0, host_ptr: std::ptr::null() }
     }
 }
 
@@ -982,6 +971,8 @@ pub struct RenderUniformResolver {
     large_slots: Box<[RenderLargeUniformSlot; RENDER_LARGE_UNIFORM_SLOTS]>,
     large_scratch: Vec<u8>,
     gpu_page_cache: Box<[RenderGpuPageEntry; RENDER_GPU_PAGE_CACHE_SLOTS]>,
+    gpu_page_cache_epoch: (usize, u64, u64),
+    gpu_page_cache_valid: bool,
 }
 
 impl RenderUniformResolver {
@@ -999,7 +990,87 @@ impl RenderUniformResolver {
             large_slots: Box::new(std::array::from_fn(|_| RenderLargeUniformSlot::default())),
             large_scratch: Vec::new(),
             gpu_page_cache: Box::new([RenderGpuPageEntry::default(); RENDER_GPU_PAGE_CACHE_SLOTS]),
+            gpu_page_cache_epoch: (0, 0, 0),
+            gpu_page_cache_valid: false,
         }
+    }
+
+    /// Validates `gpu_page_cache` once per draw against `(memory_id, map_serial, trans_gen)` so
+    /// per-handle lookups only compare `entry.gpu_page == gpu_page`.
+    #[inline]
+    pub fn prepare_gpu_page_cache(&mut self, memory_id: usize, map_serial: u64, trans_gen: u64) {
+        let epoch = (memory_id, map_serial, trans_gen);
+        if !self.gpu_page_cache_valid || self.gpu_page_cache_epoch != epoch {
+            self.gpu_page_cache.fill(RenderGpuPageEntry::default());
+            self.gpu_page_cache_epoch = epoch;
+            self.gpu_page_cache_valid = true;
+        }
+    }
+
+    /// Reads an aligned or single-page `u32` after [`Self::prepare_gpu_page_cache`].
+    #[inline(always)]
+    pub fn read_gpu_u32_prepared(
+        &mut self,
+        gpu_memory: &crate::memory_manager::MemoryManager,
+        device_memory: &MaxwellDeviceMemoryManager,
+        addr: u64,
+    ) -> u32 {
+        const PAGE_MASK: u64 = 0xfff;
+        let offset = addr & PAGE_MASK;
+        if offset <= 0xffc {
+            let gpu_page = addr & !PAGE_MASK;
+            let idx = (((gpu_page >> 12) ^ (gpu_page >> 20)) as usize)
+                & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
+            let entry = &mut self.gpu_page_cache[idx];
+            if entry.gpu_page == gpu_page {
+                // SAFETY: `entry.host_ptr` points to a valid 4 KiB guest page and `offset <= 0xffc`.
+                return unsafe {
+                    entry.host_ptr.add(offset as usize).cast::<u32>().read_unaligned()
+                };
+            }
+            if let Some(dev_page) = gpu_memory.gpu_to_cpu_address(gpu_page)
+                && let Some(host_ptr) = device_memory.get_direct_page_ptr(dev_page)
+            {
+                *entry = RenderGpuPageEntry { gpu_page, host_ptr };
+                // SAFETY: `host_ptr` points to a valid 4 KiB guest page and `offset <= 0xffc`.
+                return unsafe { host_ptr.add(offset as usize).cast::<u32>().read_unaligned() };
+            }
+        }
+        u32::from_le_bytes(gpu_memory.read::<4>(addr))
+    }
+
+    /// Reads an aligned or single-page `u64` after [`Self::prepare_gpu_page_cache`].
+    #[inline(always)]
+    pub fn read_gpu_u64_prepared(
+        &mut self,
+        gpu_memory: &crate::memory_manager::MemoryManager,
+        device_memory: &MaxwellDeviceMemoryManager,
+        addr: u64,
+    ) -> u64 {
+        const PAGE_MASK: u64 = 0xfff;
+        let offset = addr & PAGE_MASK;
+        if offset <= 0xff8 {
+            let gpu_page = addr & !PAGE_MASK;
+            let idx = (((gpu_page >> 12) ^ (gpu_page >> 20)) as usize)
+                & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
+            let entry = &mut self.gpu_page_cache[idx];
+            if entry.gpu_page == gpu_page {
+                // SAFETY: `entry.host_ptr` points to a valid 4 KiB guest page and `offset <= 0xff8`.
+                return u64::from_le(unsafe {
+                    entry.host_ptr.add(offset as usize).cast::<u64>().read_unaligned()
+                });
+            }
+            if let Some(dev_page) = gpu_memory.gpu_to_cpu_address(gpu_page)
+                && let Some(host_ptr) = device_memory.get_direct_page_ptr(dev_page)
+            {
+                *entry = RenderGpuPageEntry { gpu_page, host_ptr };
+                // SAFETY: `host_ptr` points to a valid 4 KiB guest page and `offset <= 0xff8`.
+                return u64::from_le(unsafe {
+                    entry.host_ptr.add(offset as usize).cast::<u64>().read_unaligned()
+                });
+            }
+        }
+        u64::from_le_bytes(gpu_memory.read::<8>(addr))
     }
 
     /// `LookupRenderGpuPageHost`: 256-entry GPURender-private GPU page -> direct host page pointer
@@ -1015,40 +1086,24 @@ impl RenderUniformResolver {
         trans_gen: u64,
         addr: u64,
     ) -> u32 {
-        const PAGE_MASK: u64 = 0xfff;
-        let offset = addr & PAGE_MASK;
-        if offset <= 0xffc {
-            let gpu_page = addr & !PAGE_MASK;
-            let idx = (((gpu_page >> 12) ^ (gpu_page >> 20)) as usize)
-                & (RENDER_GPU_PAGE_CACHE_SLOTS - 1);
-            let entry = &mut self.gpu_page_cache[idx];
-            if entry.valid
-                && entry.gpu_page == gpu_page
-                && entry.memory_id == memory_id
-                && entry.map_serial == map_serial
-                && entry.trans_gen == trans_gen
-            {
-                // SAFETY: `entry.host_ptr` points to a valid 4 KiB guest page and `offset <= 0xffc`.
-                return unsafe {
-                    entry.host_ptr.add(offset as usize).cast::<u32>().read_unaligned()
-                };
-            }
-            if let Some(dev_page) = gpu_memory.gpu_to_cpu_address(gpu_page)
-                && let Some(host_ptr) = device_memory.get_direct_page_ptr(dev_page)
-            {
-                *entry = RenderGpuPageEntry {
-                    gpu_page,
-                    memory_id,
-                    map_serial,
-                    trans_gen,
-                    host_ptr,
-                    valid: true,
-                };
-                // SAFETY: `host_ptr` points to a valid 4 KiB guest page and `offset <= 0xffc`.
-                return unsafe { host_ptr.add(offset as usize).cast::<u32>().read_unaligned() };
-            }
-        }
-        u32::from_le_bytes(gpu_memory.read::<4>(addr))
+        self.prepare_gpu_page_cache(memory_id, map_serial, trans_gen);
+        self.read_gpu_u32_prepared(gpu_memory, device_memory, addr)
+    }
+
+    /// Reads an aligned or single-page `u64` from GPU virtual memory on `"GPURender"` using the
+    /// render thread's direct-mapped host RAM page cache.
+    #[inline(always)]
+    pub fn read_gpu_u64_fast(
+        &mut self,
+        gpu_memory: &crate::memory_manager::MemoryManager,
+        device_memory: &MaxwellDeviceMemoryManager,
+        memory_id: usize,
+        map_serial: u64,
+        trans_gen: u64,
+        addr: u64,
+    ) -> u64 {
+        self.prepare_gpu_page_cache(memory_id, map_serial, trans_gen);
+        self.read_gpu_u64_prepared(gpu_memory, device_memory, addr)
     }
 
     /// Convenience wrapper over [`Self::read_gpu_u32_fast`].

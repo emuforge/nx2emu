@@ -21,7 +21,7 @@ use crate::shader_environment::shader_info::{
 pub const MAX_WRITTEN_SSBOS: usize = 16;
 pub const MAX_NULL_POINTER_SLOTS: usize = 8;
 pub const TABLE_SETS: usize = 2048;
-pub const TABLE_WAYS: usize = 2;
+pub const TABLE_WAYS: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct WrittenSsboSlot {
@@ -60,6 +60,10 @@ pub struct Schema {
     pub null_slots: [NullPointerSlot; MAX_NULL_POINTER_SLOTS],
 }
 
+pub fn invalidate_all() {
+    GENERATION.fetch_add(1, Ordering::Release);
+}
+
 type Set = [Schema; TABLE_WAYS];
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static TABLE: LazyLock<Vec<Mutex<Set>>> =
@@ -68,10 +72,6 @@ static TABLE: LazyLock<Vec<Mutex<Set>>> =
 #[must_use]
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Acquire)
-}
-
-pub fn invalidate_all() {
-    GENERATION.fetch_add(1, Ordering::Release);
 }
 
 const fn set_index(address_space: u64, code_addr: u64) -> usize {
@@ -83,9 +83,13 @@ const fn set_index(address_space: u64, code_addr: u64) -> usize {
 pub fn publish(address_space: u64, code_addr: u64, info: &Info, null_pointer_slots: &[(u32, u32)]) {
     let mut schema =
         Schema { address_space, code_addr, generation: generation(), ..Schema::default() };
-    let mut ok = null_pointer_slots.len() <= MAX_NULL_POINTER_SLOTS
-        && !info.stores_global_memory
-        && !info.image_buffer_descriptors.iter().any(|desc| desc.is_written);
+    let mut ok = true;
+    if info.stores_global_memory
+        || info.image_buffer_descriptors.iter().any(|desc| desc.is_written)
+        || null_pointer_slots.len() > MAX_NULL_POINTER_SLOTS
+    {
+        ok = false;
+    }
     if ok {
         for (cbuf_index, cbuf_offset) in null_pointer_slots {
             if *cbuf_index >= 8 || *cbuf_offset > 0xffff {
@@ -157,8 +161,21 @@ pub fn place(
     qmd: &Descriptor,
     read: &dyn Fn(GPUVAddr, &mut [u8]) -> bool,
 ) -> Option<Vec<(DAddr, u64)>> {
+    let is_listed = qmd[12..15].iter().any(|&word| is_placeholder(word));
+    let block = [qmd[18] >> 16, qmd[19] & 0xffff, qmd[19] >> 16];
+    let grid = [qmd[12], qmd[13] & 0xffff, qmd[14] & 0xffff];
+    if block[0] == 0
+        || block[1] == 0
+        || block[2] == 0
+        || (!is_listed && (grid[0] == 0 || grid[1] == 0 || grid[2] == 0))
+    {
+        return Some(Vec::new());
+    }
     let program = GPUVAddr::from(qmd[49] & 0x1_ffff) << 32 | GPUVAddr::from(qmd[48]);
-    let schema = lookup(space.into(), program).filter(|schema| schema.placeable)?;
+    let schema = lookup(space.into(), program)?;
+    if !schema.placeable {
+        return None;
+    }
     let pointer = |at: GPUVAddr| {
         let mut bytes = [0; 8];
         read(at, &mut bytes).then(|| u64::from_le_bytes(bytes))
@@ -166,34 +183,40 @@ pub fn place(
     let is_bound = |index: u8| qmd[20] >> index & 1 != 0;
     for slot in &schema.null_slots[..schema.null_count.into()] {
         if is_bound(slot.cbuf_index) {
-            let at = const_buffer(qmd, slot.cbuf_index)? + GPUVAddr::from(slot.cbuf_offset);
-            if pointer(at)? != 0 {
+            let base = const_buffer(qmd, slot.cbuf_index)?;
+            let val = pointer(base + GPUVAddr::from(slot.cbuf_offset))?;
+            if val != 0 {
                 return None;
             }
         }
     }
-    let is_listed = qmd[12..15].iter().any(|&word| is_placeholder(word));
-    let block = [qmd[18] >> 16, qmd[19] & 0xffff, qmd[19] >> 16];
-    let grid = [qmd[12], qmd[13] & 0xffff, qmd[14] & 0xffff];
     let mut places = Vec::new();
     for slot in &schema.slots[..schema.count.into()] {
         if !is_bound(slot.cbuf_index) {
             continue;
         }
-        let mut at = const_buffer(qmd, slot.cbuf_index)? + GPUVAddr::from(slot.cbuf_offset);
+        let cb_base = const_buffer(qmd, slot.cbuf_index)?;
+        let mut at = cb_base + GPUVAddr::from(slot.cbuf_offset);
         if slot.indirect_offset != !0 {
-            match pointer(at)? {
-                0 => continue,
-                holder => at = holder + GPUVAddr::from(slot.indirect_offset),
+            let holder = pointer(at)?;
+            if holder == 0 {
+                continue;
             }
+            at = holder + GPUVAddr::from(slot.indirect_offset);
         }
-        let (buffer, next) = (pointer(at)?, pointer(at + 8)?);
+        let (Some(buffer), Some(next)) = (pointer(at), pointer(at + 8)) else {
+            return None;
+        };
         let aligned = buffer & !0xff;
         let Some(device) = memory.gpu_to_cpu_address(aligned).filter(|_| buffer != 0) else {
             continue;
         };
         // As the buffer cache binds it.
-        let layout_size = (memory.get_memory_layout_size(aligned) as u64).min(u32::MAX.into());
+        let layout_cap =
+            if next != 0 && next <= u64::from(u32::MAX) { next.max(8 << 20) } else { 8 << 20 };
+        let layout_size = (memory.get_memory_layout_size_capped(aligned, layout_cap as usize)
+            as u64)
+            .min(u32::MAX.into());
         let bare = layout_size.min(8 << 20);
         let is_size = next != 0 && next <= layout_size;
         let size = match is_size && next > bare {
