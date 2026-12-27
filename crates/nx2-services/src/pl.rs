@@ -2,8 +2,7 @@
 //!
 //! Uses open-source replacement TrueType fonts carried by the upstream reference (`src/core/file_sys/system_archive/data/`):
 //! - `fonts/standard.ttf`: Open Sans Regular (Apache-2.0, via the upstream reference `font_standard.cpp`, GPL-2.0-or-later)
-//! - `fonts/extended.ttf`: YuzuOSSExtension controller button glyphs (via the upstream reference `font_nintendo_extended.cpp`,
-//!   GPL-2.0-or-later)
+//! - `fonts/extended.ttf`: open-source controller button glyphs (GPL-2.0-or-later, see `ATTRIBUTION.md`)
 //!
 //! No proprietary console firmware dump is needed.
 
@@ -19,7 +18,7 @@ use crate::saves::lock;
 
 /// Open Sans Regular replacement standard font (from the upstream reference `font_standard.cpp`).
 const FONT_STANDARD: &[u8] = include_bytes!("fonts/standard.ttf");
-/// YuzuOSSExtension replacement Nintendo Extended button-icon font (from the upstream reference `font_nintendo_extended.cpp`).
+/// Open-source replacement Nintendo Extended button-icon font (see `ATTRIBUTION.md`).
 const FONT_EXTENDED: &[u8] = include_bytes!("fonts/extended.ttf");
 
 /// Switch 1 BFTTF encrypted magic (upstream `EXPECTED_MAGIC`).

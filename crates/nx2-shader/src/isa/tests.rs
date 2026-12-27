@@ -145,7 +145,7 @@ fn an_unknown_opcode_is_an_error() {
 
 /// The opcodes that the reference `lower_to_maxwell.h` has a case for.
 #[test]
-fn everything_that_lichii_lowers_is_known() {
+fn every_lowered_ampere_opcode_is_known() {
     const OPCODES: &str = include_str!("../../tests/isa/ampere-opcodes.txt");
     let opcodes =
         OPCODES.lines().filter(|line| !line.starts_with('#')).flat_map(str::split_whitespace);

@@ -15,7 +15,7 @@ const GOOD: [&str; 17] = [
     "empty_files",
     "interrupted_commit",
     "jpeg_icon",
-    "lichii_synthetic",
+    "synthetic",
     "localized_metadata_icons",
     "lost_header_page_0",
     "minimal_valid",
@@ -94,7 +94,7 @@ fn generated(mut x: u64, count: usize) -> Vec<u8> {
 
 #[test]
 fn starts_the_newest_update_with_its_own_files() {
-    let title = crate::open(&path("lichii_synthetic")).unwrap();
+    let title = crate::open(&path("synthetic")).unwrap();
     assert_eq!((title.program_id >> 16, title.version), (0x0100_1234_5678, 1));
     assert_eq!(title.romfs.read("shadowed.bin").unwrap(), b"update version");
     assert_eq!(title.romfs.read("added.bin").unwrap(), b"new in the update");
@@ -106,7 +106,7 @@ fn starts_the_newest_update_with_its_own_files() {
 
 #[test]
 fn reads_any_part_of_packed_and_raw_files() {
-    let title = crate::open(&path("lichii_synthetic")).unwrap();
+    let title = crate::open(&path("synthetic")).unwrap();
     let period = generated(0x9e37_79b9_7f4a_7c15, 1021);
     let big: Vec<u8> = period.iter().copied().cycle().take((17 << 20) + 12345).collect();
     let random = generated(0x2545_f491_4f6c_dd1d, 160 * 1024 + 77);
@@ -203,9 +203,7 @@ fn survives_tables_that_lie() {
         (random >> 16) as usize % below
     };
     let (mut opened, mut refused) = (0, 0);
-    for name in
-        GOOD.into_iter().filter(|name| !["lichii_synthetic", "standalone_update"].contains(name))
-    {
+    for name in GOOD.into_iter().filter(|name| !["synthetic", "standalone_update"].contains(name)) {
         let good = bytes(name);
         // Everything but the data: the two headers' fields, and the tables at the end.
         let tables = good.len().saturating_sub(4000).max(8192);

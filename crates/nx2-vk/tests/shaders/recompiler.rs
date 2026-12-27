@@ -590,7 +590,7 @@ fn compare(
 }
 
 #[test]
-fn the_draws_of_lichiis_sample() {
+fn the_draws_of_synthetic_sample() {
     let Some(folder) = std::env::var_os("NX2_SYNTHETIC_TRACE") else {
         eprintln!(
             "SKIPPED: NX2_SYNTHETIC_TRACE does not name a folder with the upstream reference's draws.lxtrace"

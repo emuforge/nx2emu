@@ -95,10 +95,10 @@ pub const fn vertex_repack_input_supported(dynamic_input: bool, experimental_sta
 }
 
 /// Pipelines without dynamic vertex input repack when the device cannot fetch the 69-byte stride.
-/// EGLANTINE_EXPERIMENTAL_STATIC_VERTEX_REPACK=1 forces the repack on, =0 forces it off.
+/// NX2EMU_EXPERIMENTAL_STATIC_VERTEX_REPACK=1 forces the repack on, =0 forces it off.
 #[must_use]
 pub fn static_vertex_repack_enabled(stride_alignment: u32) -> bool {
-    match std::env::var("EGLANTINE_EXPERIMENTAL_STATIC_VERTEX_REPACK").as_deref() {
+    match std::env::var("NX2EMU_EXPERIMENTAL_STATIC_VERTEX_REPACK").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
         _ => stride_alignment > 1 && 69 % stride_alignment != 0,
@@ -108,7 +108,7 @@ pub fn static_vertex_repack_enabled(stride_alignment: u32) -> bool {
 #[must_use]
 pub fn vertex_repack_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("EGLANTINE_TEST_VERTEX_REPACK").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| std::env::var("NX2EMU_TEST_VERTEX_REPACK").as_deref() != Ok("0"))
 }
 
 /// `VertexRepackMask`

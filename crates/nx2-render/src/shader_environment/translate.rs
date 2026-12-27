@@ -64,13 +64,13 @@ fn cfg_start_offset(env: &dyn Environment) -> u32 {
     }
 }
 
-fn to_lichii_sph(sph: &ProgramHeader) -> sr::program_header::ProgramHeader {
+fn to_sr_sph(sph: &ProgramHeader) -> sr::program_header::ProgramHeader {
     let mut words = [0u32; 20];
     words.copy_from_slice(&sph.raw[..20]);
     sr::program_header::ProgramHeader::from_words(words)
 }
 
-fn to_lichii_stage(stage: Stage) -> sr::stage::Stage {
+fn to_sr_stage(stage: Stage) -> sr::stage::Stage {
     match stage {
         Stage::VertexB => sr::stage::Stage::VertexB,
         Stage::TessellationControl => sr::stage::Stage::TessellationControl,
@@ -84,7 +84,7 @@ fn to_lichii_stage(stage: Stage) -> sr::stage::Stage {
     }
 }
 
-fn from_lichii_stage(stage: sr::stage::Stage) -> Stage {
+fn from_sr_stage(stage: sr::stage::Stage) -> Stage {
     match stage {
         sr::stage::Stage::VertexB => Stage::VertexB,
         sr::stage::Stage::TessellationControl => Stage::TessellationControl,
@@ -98,15 +98,15 @@ fn from_lichii_stage(stage: sr::stage::Stage) -> Stage {
     }
 }
 
-fn to_lichii_output_topology(topo: OutputTopology) -> sr::program_header::OutputTopology {
+fn to_sr_output_topology(topo: OutputTopology) -> sr::program_header::OutputTopology {
     sr::program_header::OutputTopology::from_raw(topo.0)
 }
 
-fn from_lichii_output_topology(topo: sr::program_header::OutputTopology) -> OutputTopology {
+fn from_sr_output_topology(topo: sr::program_header::OutputTopology) -> OutputTopology {
     OutputTopology(topo as u32)
 }
 
-fn to_lichii_texture_type(ty: TextureType) -> sr::shader_info::TextureType {
+fn to_sr_texture_type(ty: TextureType) -> sr::shader_info::TextureType {
     match ty {
         TextureType::Color1D => sr::shader_info::TextureType::Color1D,
         TextureType::ColorArray1D => sr::shader_info::TextureType::ColorArray1D,
@@ -120,7 +120,7 @@ fn to_lichii_texture_type(ty: TextureType) -> sr::shader_info::TextureType {
     }
 }
 
-fn from_lichii_texture_type(ty: sr::shader_info::TextureType) -> TextureType {
+fn from_sr_texture_type(ty: sr::shader_info::TextureType) -> TextureType {
     match ty {
         sr::shader_info::TextureType::Color1D => TextureType::Color1D,
         sr::shader_info::TextureType::ColorArray1D => TextureType::ColorArray1D,
@@ -134,7 +134,7 @@ fn from_lichii_texture_type(ty: sr::shader_info::TextureType) -> TextureType {
     }
 }
 
-fn from_lichii_image_format(fmt: sr::shader_info::ImageFormat) -> ImageFormat {
+fn from_sr_image_format(fmt: sr::shader_info::ImageFormat) -> ImageFormat {
     match fmt {
         sr::shader_info::ImageFormat::Typeless => ImageFormat::Typeless,
         sr::shader_info::ImageFormat::R8_UINT => ImageFormat::R8_UINT,
@@ -147,7 +147,7 @@ fn from_lichii_image_format(fmt: sr::shader_info::ImageFormat) -> ImageFormat {
     }
 }
 
-fn from_lichii_interpolation(interp: sr::shader_info::Interpolation) -> Interpolation {
+fn from_sr_interpolation(interp: sr::shader_info::Interpolation) -> Interpolation {
     match interp {
         sr::shader_info::Interpolation::Smooth => Interpolation::Smooth,
         sr::shader_info::Interpolation::Flat => Interpolation::Flat,
@@ -155,7 +155,7 @@ fn from_lichii_interpolation(interp: sr::shader_info::Interpolation) -> Interpol
     }
 }
 
-fn to_lichii_replace_constant(rc: ReplaceConstant) -> sr::shader_info::ReplaceConstant {
+fn to_sr_replace_constant(rc: ReplaceConstant) -> sr::shader_info::ReplaceConstant {
     match rc {
         ReplaceConstant::BaseInstance => sr::shader_info::ReplaceConstant::BaseInstance,
         ReplaceConstant::BaseVertex => sr::shader_info::ReplaceConstant::BaseVertex,
@@ -163,7 +163,7 @@ fn to_lichii_replace_constant(rc: ReplaceConstant) -> sr::shader_info::ReplaceCo
     }
 }
 
-fn to_lichii_texture_pixel_format(fmt: TexturePixelFormat) -> sr::shader_info::TexturePixelFormat {
+fn to_sr_texture_pixel_format(fmt: TexturePixelFormat) -> sr::shader_info::TexturePixelFormat {
     use sr::shader_info::TexturePixelFormat as Tpf;
     match PixelFormat::from_number(fmt.0) {
         PixelFormat::A8B8G8R8_UNORM => Tpf::A8B8G8R8_UNORM,
@@ -272,9 +272,7 @@ fn to_lichii_texture_pixel_format(fmt: TexturePixelFormat) -> sr::shader_info::T
     }
 }
 
-fn from_lichii_texture_pixel_format(
-    fmt: sr::shader_info::TexturePixelFormat,
-) -> TexturePixelFormat {
+fn from_sr_texture_pixel_format(fmt: sr::shader_info::TexturePixelFormat) -> TexturePixelFormat {
     use sr::shader_info::TexturePixelFormat as Tpf;
     let pf = match fmt {
         Tpf::A8B8G8R8_UNORM => PixelFormat::A8B8G8R8_UNORM,
@@ -383,15 +381,15 @@ fn from_lichii_texture_pixel_format(
     TexturePixelFormat(pf as u32)
 }
 
-fn to_lichii_varying_state(state: &VaryingState) -> sr::varying_state::VaryingState {
+fn to_sr_varying_state(state: &VaryingState) -> sr::varying_state::VaryingState {
     sr::varying_state::VaryingState { mask: state.mask }
 }
 
-fn from_lichii_varying_state(state: &sr::varying_state::VaryingState) -> VaryingState {
+fn from_sr_varying_state(state: &sr::varying_state::VaryingState) -> VaryingState {
     VaryingState { mask: state.mask }
 }
 
-fn from_lichii_storage_write_extent(
+fn from_sr_storage_write_extent(
     ext: sr::storage_write_extent::StorageWriteExtent,
 ) -> StorageWriteExtent {
     StorageWriteExtent {
@@ -406,7 +404,7 @@ fn from_lichii_storage_write_extent(
     }
 }
 
-fn from_lichii_mesh_info(mesh: &sr::shader_info::MeshInfo) -> MeshInfo {
+fn from_sr_mesh_info(mesh: &sr::shader_info::MeshInfo) -> MeshInfo {
     MeshInfo {
         payload_words: mesh.payload_words,
         max_vertices: mesh.max_vertices,
@@ -417,7 +415,7 @@ fn from_lichii_mesh_info(mesh: &sr::shader_info::MeshInfo) -> MeshInfo {
     }
 }
 
-fn to_lichii_mesh_info(mesh: &MeshInfo) -> sr::shader_info::MeshInfo {
+fn to_sr_mesh_info(mesh: &MeshInfo) -> sr::shader_info::MeshInfo {
     sr::shader_info::MeshInfo {
         payload_words: mesh.payload_words,
         max_vertices: mesh.max_vertices,
@@ -428,7 +426,7 @@ fn to_lichii_mesh_info(mesh: &MeshInfo) -> sr::shader_info::MeshInfo {
     }
 }
 
-fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
+fn from_sr_info(src: &sr::shader_info::Info) -> Info {
     let mut legacy_stores_mapping = BTreeMap::new();
     for (&k, &v) in &src.legacy_stores_mapping {
         legacy_stores_mapping.insert(Attribute(k as u64), Attribute(v as u64));
@@ -446,11 +444,11 @@ fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
         uses_subgroup_shuffles: src.uses_subgroup_shuffles,
         uses_quad_shuffles: src.uses_quad_shuffles,
         uses_patches: src.uses_patches,
-        interpolation: std::array::from_fn(|i| from_lichii_interpolation(src.interpolation[i])),
-        loads: from_lichii_varying_state(&src.loads),
-        stores: from_lichii_varying_state(&src.stores),
-        indexed_stores: from_lichii_varying_state(&src.indexed_stores),
-        passthrough: from_lichii_varying_state(&src.passthrough),
+        interpolation: std::array::from_fn(|i| from_sr_interpolation(src.interpolation[i])),
+        loads: from_sr_varying_state(&src.loads),
+        stores: from_sr_varying_state(&src.stores),
+        indexed_stores: from_sr_varying_state(&src.indexed_stores),
+        passthrough: from_sr_varying_state(&src.passthrough),
         legacy_stores_mapping,
         loads_indexed_attributes: src.loads_indexed_attributes,
         stores_frag_color: src.stores_frag_color,
@@ -500,7 +498,7 @@ fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
                 count: d.count,
                 is_written: d.is_written,
                 indirect_offset: d.indirect_offset,
-                write_extent: from_lichii_storage_write_extent(d.write_extent),
+                write_extent: from_sr_storage_write_extent(d.write_extent),
                 is_bindless_cbuf: d.is_bindless_cbuf,
             })
             .collect(),
@@ -524,7 +522,7 @@ fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
             .image_buffer_descriptors
             .iter()
             .map(|d| ImageBufferDescriptor {
-                format: from_lichii_image_format(d.format),
+                format: from_sr_image_format(d.format),
                 is_written: d.is_written,
                 is_read: d.is_read,
                 is_integer: d.is_integer,
@@ -539,7 +537,7 @@ fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
             .texture_descriptors
             .iter()
             .map(|d| TextureDescriptor {
-                type_: from_lichii_texture_type(d.ty),
+                type_: from_sr_texture_type(d.ty),
                 is_depth: d.is_depth,
                 is_multisample: d.is_multisample,
                 is_integer: d.is_integer,
@@ -562,8 +560,8 @@ fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
             .image_descriptors
             .iter()
             .map(|d| ImageDescriptor {
-                type_: from_lichii_texture_type(d.ty),
-                format: from_lichii_image_format(d.format),
+                type_: from_sr_texture_type(d.ty),
+                format: from_sr_image_format(d.format),
                 is_written: d.is_written,
                 is_read: d.is_read,
                 is_integer: d.is_integer,
@@ -573,46 +571,44 @@ fn from_lichii_info(src: &sr::shader_info::Info) -> Info {
                 size_shift: d.size_shift,
                 is_byte_addressed: d.is_byte_addressed,
                 handle_program: d.handle_program,
-                read_format: d.read_format.map(from_lichii_texture_pixel_format),
+                read_format: d.read_format.map(from_sr_texture_pixel_format),
             })
             .collect(),
     }
 }
 
-fn from_lichii_program(inner: sr::frontend::ir::program::Program) -> Program {
+fn from_sr_program(inner: sr::frontend::ir::program::Program) -> Program {
     Program {
-        info: from_lichii_info(&inner.info),
-        stage: from_lichii_stage(inner.stage),
+        info: from_sr_info(&inner.info),
+        stage: from_sr_stage(inner.stage),
         workgroup_size: inner.workgroup_size,
-        output_topology: from_lichii_output_topology(inner.output_topology),
+        output_topology: from_sr_output_topology(inner.output_topology),
         output_vertices: inner.output_vertices,
         invocations: inner.invocations,
         local_memory_size: inner.local_memory_size,
         shared_memory_size: inner.shared_memory_size,
         is_geometry_passthrough: inner.is_geometry_passthrough,
-        mesh: from_lichii_mesh_info(&inner.mesh),
+        mesh: from_sr_mesh_info(&inner.mesh),
         body: Some(Arc::new(inner)),
     }
 }
 
 fn sync_from_body(program: &mut Program) {
     if let Some(body) = program.body.as_deref() {
-        program.info = from_lichii_info(&body.info);
-        program.stage = from_lichii_stage(body.stage);
+        program.info = from_sr_info(&body.info);
+        program.stage = from_sr_stage(body.stage);
         program.workgroup_size = body.workgroup_size;
-        program.output_topology = from_lichii_output_topology(body.output_topology);
+        program.output_topology = from_sr_output_topology(body.output_topology);
         program.output_vertices = body.output_vertices;
         program.invocations = body.invocations;
         program.local_memory_size = body.local_memory_size;
         program.shared_memory_size = body.shared_memory_size;
         program.is_geometry_passthrough = body.is_geometry_passthrough;
-        program.mesh = from_lichii_mesh_info(&body.mesh);
+        program.mesh = from_sr_mesh_info(&body.mesh);
     }
 }
 
-fn to_lichii_host_info(
-    host_info: &HostTranslateInfo,
-) -> sr::host_translate_info::HostTranslateInfo {
+fn to_sr_host_info(host_info: &HostTranslateInfo) -> sr::host_translate_info::HostTranslateInfo {
     let ResolutionScalingInfo { up_scale, down_shift, up_factor, down_factor, active, .. } =
         settings::values.resolution_info;
     sr::host_translate_info::HostTranslateInfo {
@@ -659,7 +655,7 @@ fn to_lichii_host_info(
     }
 }
 
-fn to_lichii_profile(profile: &Profile) -> sr::profile::Profile {
+fn to_sr_profile(profile: &Profile) -> sr::profile::Profile {
     sr::profile::Profile {
         supported_spirv: profile.supported_spirv,
         unified_descriptor_binding: profile.unified_descriptor_binding,
@@ -752,7 +748,7 @@ fn to_lichii_profile(profile: &Profile) -> sr::profile::Profile {
     }
 }
 
-fn to_lichii_attribute_type(ty: AttributeType) -> sr::runtime_info::AttributeType {
+fn to_sr_attribute_type(ty: AttributeType) -> sr::runtime_info::AttributeType {
     match ty {
         AttributeType::Float => sr::runtime_info::AttributeType::Float,
         AttributeType::SignedInt => sr::runtime_info::AttributeType::SignedInt,
@@ -763,7 +759,7 @@ fn to_lichii_attribute_type(ty: AttributeType) -> sr::runtime_info::AttributeTyp
     }
 }
 
-fn to_lichii_compare_function(func: CompareFunction) -> sr::runtime_info::CompareFunction {
+fn to_sr_compare_function(func: CompareFunction) -> sr::runtime_info::CompareFunction {
     match func {
         CompareFunction::Never => sr::runtime_info::CompareFunction::Never,
         CompareFunction::Less => sr::runtime_info::CompareFunction::Less,
@@ -776,7 +772,7 @@ fn to_lichii_compare_function(func: CompareFunction) -> sr::runtime_info::Compar
     }
 }
 
-fn to_lichii_tess_primitive(p: TessPrimitive) -> sr::runtime_info::TessPrimitive {
+fn to_sr_tess_primitive(p: TessPrimitive) -> sr::runtime_info::TessPrimitive {
     match p {
         TessPrimitive::Isolines => sr::runtime_info::TessPrimitive::Isolines,
         TessPrimitive::Triangles => sr::runtime_info::TessPrimitive::Triangles,
@@ -784,7 +780,7 @@ fn to_lichii_tess_primitive(p: TessPrimitive) -> sr::runtime_info::TessPrimitive
     }
 }
 
-fn to_lichii_tess_spacing(s: TessSpacing) -> sr::runtime_info::TessSpacing {
+fn to_sr_tess_spacing(s: TessSpacing) -> sr::runtime_info::TessSpacing {
     match s {
         TessSpacing::Equal => sr::runtime_info::TessSpacing::Equal,
         TessSpacing::FractionalOdd => sr::runtime_info::TessSpacing::FractionalOdd,
@@ -792,7 +788,7 @@ fn to_lichii_tess_spacing(s: TessSpacing) -> sr::runtime_info::TessSpacing {
     }
 }
 
-fn to_lichii_input_topology(t: InputTopology) -> sr::runtime_info::InputTopology {
+fn to_sr_input_topology(t: InputTopology) -> sr::runtime_info::InputTopology {
     match t {
         InputTopology::Points => sr::runtime_info::InputTopology::Points,
         InputTopology::Lines => sr::runtime_info::InputTopology::Lines,
@@ -802,7 +798,7 @@ fn to_lichii_input_topology(t: InputTopology) -> sr::runtime_info::InputTopology
     }
 }
 
-fn to_lichii_runtime_info(rt: &RuntimeInfo) -> sr::runtime_info::RuntimeInfo {
+fn to_sr_runtime_info(rt: &RuntimeInfo) -> sr::runtime_info::RuntimeInfo {
     let mut legacy_map = BTreeMap::new();
     for (&k, &v) in &rt.previous_stage_legacy_stores_mapping {
         if let (Some(lk), Some(lv)) = (
@@ -826,9 +822,9 @@ fn to_lichii_runtime_info(rt: &RuntimeInfo) -> sr::runtime_info::RuntimeInfo {
     }
     sr::runtime_info::RuntimeInfo {
         generic_input_types: std::array::from_fn(|i| {
-            to_lichii_attribute_type(rt.generic_input_types[i])
+            to_sr_attribute_type(rt.generic_input_types[i])
         }),
-        previous_stage_stores: to_lichii_varying_state(&rt.previous_stage_stores),
+        previous_stage_stores: to_sr_varying_state(&rt.previous_stage_stores),
         per_primitive_generics: rt.per_primitive_generics,
         per_primitive_flat: rt.per_primitive_flat,
         primitive_id_location: rt.primitive_id_location,
@@ -839,19 +835,17 @@ fn to_lichii_runtime_info(rt: &RuntimeInfo) -> sr::runtime_info::RuntimeInfo {
         convert_depth_mode: rt.convert_depth_mode,
         force_early_z: rt.force_early_z,
         quantize_frag_depth_d24: rt.quantize_frag_depth_d24,
-        tess_primitive: to_lichii_tess_primitive(rt.tess_primitive),
-        tess_spacing: to_lichii_tess_spacing(rt.tess_spacing),
+        tess_primitive: to_sr_tess_primitive(rt.tess_primitive),
+        tess_spacing: to_sr_tess_spacing(rt.tess_spacing),
         tess_clockwise: rt.tess_clockwise,
-        input_topology: to_lichii_input_topology(rt.input_topology),
+        input_topology: to_sr_input_topology(rt.input_topology),
         fixed_state_point_size: rt.fixed_state_point_size,
-        alpha_test_func: rt.alpha_test_func.map(to_lichii_compare_function),
+        alpha_test_func: rt.alpha_test_func.map(to_sr_compare_function),
         alpha_test_reference: rt.alpha_test_reference,
         y_negate: rt.y_negate,
         xfb_varyings,
         xfb_count: rt.xfb_count,
-        color_output_types: std::array::from_fn(|i| {
-            to_lichii_attribute_type(rt.color_output_types[i])
-        }),
+        color_output_types: std::array::from_fn(|i| to_sr_attribute_type(rt.color_output_types[i])),
         dual_source_blend: rt.dual_source_blend,
         mesh_as_compute: rt.mesh_as_compute,
         mesh_output_binding: rt.mesh_output_binding,
@@ -862,7 +856,7 @@ fn to_lichii_runtime_info(rt: &RuntimeInfo) -> sr::runtime_info::RuntimeInfo {
     }
 }
 
-fn to_lichii_bindings(b: &Bindings) -> sr::backend::bindings::Bindings {
+fn to_sr_bindings(b: &Bindings) -> sr::backend::bindings::Bindings {
     sr::backend::bindings::Bindings {
         unified: b.unified,
         uniform_buffer: b.uniform_buffer,
@@ -875,7 +869,7 @@ fn to_lichii_bindings(b: &Bindings) -> sr::backend::bindings::Bindings {
     }
 }
 
-fn copy_from_lichii_bindings(dst: &mut Bindings, src: sr::backend::bindings::Bindings) {
+fn copy_from_sr_bindings(dst: &mut Bindings, src: sr::backend::bindings::Bindings) {
     dst.unified = src.unified;
     dst.uniform_buffer = src.uniform_buffer;
     dst.storage_buffer = src.storage_buffer;
@@ -907,8 +901,8 @@ struct EnvBridge<'a> {
 
 impl<'a> EnvBridge<'a> {
     fn new(env: &'a mut dyn Environment) -> Self {
-        let sph = to_lichii_sph(env.sph());
-        let mesh_primitive_header = to_lichii_sph(env.mesh_primitive_header());
+        let sph = to_sr_sph(env.sph());
+        let mesh_primitive_header = to_sr_sph(env.mesh_primitive_header());
         Self {
             env,
             sph,
@@ -983,7 +977,7 @@ impl sr::environment::Environment for EnvBridge<'_> {
 
     fn read_texture_type(&mut self, raw_handle: u32) -> sr::shader_info::TextureType {
         let res = self.env.read_texture_type(raw_handle);
-        to_lichii_texture_type(self.unwrap_or_abort(res))
+        to_sr_texture_type(self.unwrap_or_abort(res))
     }
 
     fn read_texture_pixel_format(
@@ -991,7 +985,7 @@ impl sr::environment::Environment for EnvBridge<'_> {
         raw_handle: u32,
     ) -> sr::shader_info::TexturePixelFormat {
         let res = self.env.read_texture_pixel_format(raw_handle);
-        to_lichii_texture_pixel_format(self.unwrap_or_abort(res))
+        to_sr_texture_pixel_format(self.unwrap_or_abort(res))
     }
 
     fn is_texture_pixel_format_integer(&mut self, raw_handle: u32) -> bool {
@@ -1041,7 +1035,7 @@ impl sr::environment::Environment for EnvBridge<'_> {
         bank: u32,
         offset: u32,
     ) -> Option<sr::shader_info::ReplaceConstant> {
-        self.env.get_replace_const_buffer(bank, offset).map(to_lichii_replace_constant)
+        self.env.get_replace_const_buffer(bank, offset).map(to_sr_replace_constant)
     }
 
     fn dump(&mut self, _pipeline_hash: u64, _shader_hash: u64) {}
@@ -1055,7 +1049,7 @@ impl sr::environment::Environment for EnvBridge<'_> {
     }
 
     fn shader_stage(&self) -> sr::stage::Stage {
-        to_lichii_stage(self.env.shader_stage())
+        to_sr_stage(self.env.shader_stage())
     }
 
     fn start_address(&self) -> u32 {
@@ -1098,13 +1092,13 @@ pub fn translate_program(
 ) -> ShaderResult<Program> {
     let start_offset = cfg_start_offset(env);
     let exits_to_dispatcher = env.shader_stage() == Stage::VertexA;
-    let lichii_host = to_lichii_host_info(host_info);
+    let sr_host = to_sr_host_info(host_info);
     let inner = run_with_bridge(env, |bridge| {
         let loc = sr::frontend::maxwell::Location::new(start_offset);
         let cfg = sr::frontend::maxwell::Cfg::new(bridge, loc, exits_to_dispatcher);
-        sr::frontend::maxwell::translate_program(bridge, &cfg, &lichii_host)
+        sr::frontend::maxwell::translate_program(bridge, &cfg, &sr_host)
     })?;
-    Ok(from_lichii_program(inner))
+    Ok(from_sr_program(inner))
 }
 
 /// `Shader::Optimization::LimitPipelineSampledTextureArrays`
@@ -1112,7 +1106,7 @@ pub fn limit_pipeline_sampled_texture_arrays(
     programs: &mut [&mut Program],
     host_info: &HostTranslateInfo,
 ) -> ShaderResult<()> {
-    let lichii_host = to_lichii_host_info(host_info);
+    let sr_host = to_sr_host_info(host_info);
     let mut refs: Vec<&mut sr::frontend::ir::program::Program> = programs
         .iter_mut()
         .map(|p| {
@@ -1124,7 +1118,7 @@ pub fn limit_pipeline_sampled_texture_arrays(
         })
         .collect::<ShaderResult<_>>()?;
     sr::exception::catch_shader_error(|| {
-        sr::ir_opt::limit_pipeline_sampled_texture_arrays(&mut refs, &lichii_host);
+        sr::ir_opt::limit_pipeline_sampled_texture_arrays(&mut refs, &sr_host);
     })
     .map_err(convert_sr_error)?;
     drop(refs);
@@ -1140,7 +1134,7 @@ pub fn limit_shared_stage_sampled_texture_arrays(
     host_info: &HostTranslateInfo,
     auxiliary_resources: u32,
 ) -> ShaderResult<()> {
-    let lichii_host = to_lichii_host_info(host_info);
+    let sr_host = to_sr_host_info(host_info);
     let mut refs: Vec<&mut sr::frontend::ir::program::Program> = programs
         .iter_mut()
         .map(|p| {
@@ -1154,7 +1148,7 @@ pub fn limit_shared_stage_sampled_texture_arrays(
     sr::exception::catch_shader_error(|| {
         sr::ir_opt::limit_shared_stage_sampled_texture_arrays(
             &mut refs,
-            &lichii_host,
+            &sr_host,
             auxiliary_resources,
         );
     })
@@ -1193,9 +1187,9 @@ pub fn trim_geometry_passthrough(
         .as_mut()
         .ok_or_else(|| ShaderError::Logic("Trimming geometry passthrough without IR".to_owned()))?;
     let inner = Arc::make_mut(arc);
-    let lichii_stores = to_lichii_varying_state(previous_stores);
+    let sr_stores = to_sr_varying_state(previous_stores);
     sr::exception::catch_shader_error(|| {
-        sr::frontend::maxwell::trim_geometry_passthrough(inner, &lichii_stores);
+        sr::frontend::maxwell::trim_geometry_passthrough(inner, &sr_stores);
     })
     .map_err(convert_sr_error)?;
     sync_from_body(program);
@@ -1231,12 +1225,12 @@ pub fn emit_mesh_emulation_vertex(
     point_size: f32,
     primitive_id_location: u32,
 ) -> ShaderResult<Vec<u32>> {
-    let lichii_profile = to_lichii_profile(profile);
-    let lichii_mesh = to_lichii_mesh_info(mesh);
+    let sr_profile = to_sr_profile(profile);
+    let sr_mesh = to_sr_mesh_info(mesh);
     sr::exception::catch_shader_error(|| {
         sr::backend::spirv::emit_mesh_emulation_vertex(
-            &lichii_profile,
-            &lichii_mesh,
+            &sr_profile,
+            &sr_mesh,
             binding,
             args_binding,
             convert_depth,
@@ -1249,9 +1243,9 @@ pub fn emit_mesh_emulation_vertex(
 
 /// `Shader::Backend::SPIRV::EmitMeshEmulationDistribution`
 pub fn emit_mesh_emulation_distribution(profile: &Profile) -> ShaderResult<Vec<u32>> {
-    let lichii_profile = to_lichii_profile(profile);
+    let sr_profile = to_sr_profile(profile);
     sr::exception::catch_shader_error(|| {
-        sr::backend::spirv::emit_mesh_emulation_distribution(&lichii_profile)
+        sr::backend::spirv::emit_mesh_emulation_distribution(&sr_profile)
     })
     .map_err(convert_sr_error)
 }
@@ -1273,11 +1267,11 @@ pub fn merge_dual_vertex_programs(
         .ok_or_else(|| ShaderError::Logic("Merging VertexB without IR".to_owned()))?;
     let inner_a = Arc::make_mut(arc_a);
     let inner_b = Arc::make_mut(arc_b);
-    let lichii_host = to_lichii_host_info(host_info);
+    let sr_host = to_sr_host_info(host_info);
     let merged = run_with_bridge(env_vertex_b, |bridge| {
-        sr::frontend::maxwell::merge_dual_vertex_programs(inner_a, inner_b, bridge, &lichii_host)
+        sr::frontend::maxwell::merge_dual_vertex_programs(inner_a, inner_b, bridge, &sr_host)
     })?;
-    Ok(from_lichii_program(merged))
+    Ok(from_sr_program(merged))
 }
 
 /// `Shader::Maxwell::GenerateGeometryPassthrough`
@@ -1289,13 +1283,13 @@ pub fn generate_geometry_passthrough(
     let src = source_program.body.as_deref().ok_or_else(|| {
         ShaderError::Logic("Generating geometry passthrough without source IR".to_owned())
     })?;
-    let lichii_host = to_lichii_host_info(host_info);
-    let lichii_topo = to_lichii_output_topology(output_topology);
+    let sr_host = to_sr_host_info(host_info);
+    let sr_topo = to_sr_output_topology(output_topology);
     let generated = sr::exception::catch_shader_error(|| {
-        sr::frontend::maxwell::generate_geometry_passthrough(&lichii_host, src, lichii_topo)
+        sr::frontend::maxwell::generate_geometry_passthrough(&sr_host, src, sr_topo)
     })
     .map_err(convert_sr_error)?;
-    Ok(from_lichii_program(generated))
+    Ok(from_sr_program(generated))
 }
 
 /// `Shader::Maxwell::ConvertLegacyToGeneric`
@@ -1304,9 +1298,9 @@ pub fn convert_legacy_to_generic(program: &mut Program, runtime_info: &RuntimeIn
         return;
     };
     let inner = Arc::make_mut(arc);
-    let lichii_rt = to_lichii_runtime_info(runtime_info);
+    let sr_rt = to_sr_runtime_info(runtime_info);
     let _ = sr::exception::catch_shader_error(|| {
-        sr::frontend::maxwell::convert_legacy_to_generic(inner, &lichii_rt);
+        sr::frontend::maxwell::convert_legacy_to_generic(inner, &sr_rt);
     });
     sync_from_body(program);
 }
@@ -1327,14 +1321,14 @@ pub fn emit_spirv_mut(
     // Propagate any outer pipeline-cache adjustments (e.g. geometry output pruning, shared memory clamp).
     inner.info.stores.mask = program.info.stores.mask;
     inner.shared_memory_size = program.shared_memory_size;
-    let lichii_profile = to_lichii_profile(profile);
-    let lichii_rt = to_lichii_runtime_info(runtime_info);
-    let mut lichii_bindings = to_lichii_bindings(bindings);
+    let sr_profile = to_sr_profile(profile);
+    let sr_rt = to_sr_runtime_info(runtime_info);
+    let mut sr_bindings = to_sr_bindings(bindings);
     let spirv = sr::exception::catch_shader_error(|| {
-        sr::backend::spirv::emit_spirv(&lichii_profile, &lichii_rt, inner, &mut lichii_bindings)
+        sr::backend::spirv::emit_spirv(&sr_profile, &sr_rt, inner, &mut sr_bindings)
     })
     .map_err(convert_sr_error)?;
-    copy_from_lichii_bindings(bindings, lichii_bindings);
+    copy_from_sr_bindings(bindings, sr_bindings);
     program.info.uses_cooperative_matrix = inner.info.uses_cooperative_matrix;
     Ok(spirv)
 }
@@ -1354,19 +1348,14 @@ pub fn emit_spirv(
     // Propagate any outer pipeline-cache adjustments (e.g. geometry output pruning, shared memory clamp).
     inner.info.stores.mask = program.info.stores.mask;
     inner.shared_memory_size = program.shared_memory_size;
-    let lichii_profile = to_lichii_profile(profile);
-    let lichii_rt = to_lichii_runtime_info(runtime_info);
-    let mut lichii_bindings = to_lichii_bindings(bindings);
+    let sr_profile = to_sr_profile(profile);
+    let sr_rt = to_sr_runtime_info(runtime_info);
+    let mut sr_bindings = to_sr_bindings(bindings);
     let spirv = sr::exception::catch_shader_error(|| {
-        sr::backend::spirv::emit_spirv(
-            &lichii_profile,
-            &lichii_rt,
-            &mut inner,
-            &mut lichii_bindings,
-        )
+        sr::backend::spirv::emit_spirv(&sr_profile, &sr_rt, &mut inner, &mut sr_bindings)
     })
     .map_err(convert_sr_error)?;
-    copy_from_lichii_bindings(bindings, lichii_bindings);
+    copy_from_sr_bindings(bindings, sr_bindings);
     Ok(spirv)
 }
 

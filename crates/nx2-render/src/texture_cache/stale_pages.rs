@@ -37,7 +37,7 @@ impl<F: FnMut(DAddr, u64)> Run<'_, F> {
 }
 
 impl StalePages {
-    /// Device memory pages (Core::Memory::LICHII_PAGEBITS), not the texture cache's lookup pages.
+    /// Device memory pages (DEVICE_PAGEBITS), not the texture cache's lookup pages.
     pub const PAGE_BITS: u64 = 12;
     pub const PAGE_SIZE: u64 = 1 << Self::PAGE_BITS;
 

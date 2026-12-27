@@ -4,7 +4,7 @@ Small `.nx` files with made-up contents. No game, key or console data is in them
 All are copied unchanged from [Lichii](https://github.com/zortos293/Lichii) at commit `3fe63813e4`,
 `src/tests/core/nx_fixtures`. The README there says how they were made.
 
-- `lichii_synthetic.nx`, `standalone_update.nx`, `native_external_base.nx` and `native_embedded_update.nx` are
+- `synthetic.nx`, `standalone_update.nx`, `native_external_base.nx` and `native_embedded_update.nx` are
   Lichii's own (GPL-3.0-or-later).
 - All others are the conformance files of [nxformat](https://github.com/fab918/nxformat) 1.0.0 by fab918, under
   the MIT license in [LICENSE-nxformat](../../LICENSE-nxformat).

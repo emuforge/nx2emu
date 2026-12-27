@@ -42,8 +42,8 @@ use crate::shader_environment::{
     read_native_guard_constant,
 };
 
-const LICHII_PAGEBITS: u64 = 14;
-const LICHII_PAGESIZE: u64 = 1 << LICHII_PAGEBITS;
+const SHADER_PAGEBITS: u64 = 14;
+const SHADER_PAGESIZE: u64 = 1 << SHADER_PAGEBITS;
 
 pub const NUM_PROGRAMS: usize = 6;
 
@@ -783,8 +783,8 @@ impl ShaderCache {
         self.lookup_cache.entry(addr).or_insert(entry);
         self.page_filter.mark(addr, size as u64);
 
-        let page_end = (addr_end + LICHII_PAGESIZE - 1) >> LICHII_PAGEBITS;
-        for page in addr >> LICHII_PAGEBITS..page_end {
+        let page_end = (addr_end + SHADER_PAGESIZE - 1) >> SHADER_PAGEBITS;
+        for page in addr >> SHADER_PAGEBITS..page_end {
             self.invalidation_cache.entry(page).or_default().push(addr);
         }
 
@@ -814,8 +814,8 @@ impl ShaderCache {
                 self.removal_serial += 1;
             }
         }
-        let page_end = (addr_end + LICHII_PAGESIZE - 1) >> LICHII_PAGEBITS;
-        for page in addr >> LICHII_PAGEBITS..page_end {
+        let page_end = (addr_end + SHADER_PAGESIZE - 1) >> SHADER_PAGEBITS;
+        for page in addr >> SHADER_PAGEBITS..page_end {
             if self.invalidation_cache.contains_key(&page) {
                 self.invalidate_page_entries(page, addr, addr_end);
             }
@@ -855,8 +855,8 @@ impl ShaderCache {
     /// Removes all references to an entry in the invalidation cache
     fn remove_entry_from_invalidation_cache(&mut self, entry: VAddr) {
         let addr_end = self.lookup_cache[&entry].addr_end;
-        let page_end = (addr_end + LICHII_PAGESIZE - 1) >> LICHII_PAGEBITS;
-        for page in entry >> LICHII_PAGEBITS..page_end {
+        let page_end = (addr_end + SHADER_PAGESIZE - 1) >> SHADER_PAGEBITS;
+        for page in entry >> SHADER_PAGEBITS..page_end {
             let entries = self.invalidation_cache.get_mut(&page).expect("a registered page");
             let at = entries.iter().position(|other| *other == entry).expect("a registered entry");
             entries.remove(at);

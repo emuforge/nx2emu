@@ -622,7 +622,7 @@ impl Runtime<'_> {
 }
 
 /// Address shift for caching images into a hash table
-pub(super) const LICHII_PAGEBITS: u64 = 20;
+pub(super) const TEXTURE_PAGEBITS: u64 = 20;
 
 /// Enables debugging features to the texture cache
 pub(super) const ENABLE_VALIDATION: bool = TextureCacheParams::ENABLE_VALIDATION;
@@ -1416,8 +1416,8 @@ impl TextureCache {
 
     /// `ForEachCPUPage` and `ForEachGPUPage`: all page indices in a range.
     pub(super) fn pages(addr: u64, size: usize) -> std::ops::RangeInclusive<u64> {
-        let page_end = addr.wrapping_add(size as u64).wrapping_sub(1) >> LICHII_PAGEBITS;
-        (addr >> LICHII_PAGEBITS)..=page_end
+        let page_end = addr.wrapping_add(size as u64).wrapping_sub(1) >> TEXTURE_PAGEBITS;
+        (addr >> TEXTURE_PAGEBITS)..=page_end
     }
 
     /// Whether the image's guest memory is the one range at its cpu_addr, which write-backs

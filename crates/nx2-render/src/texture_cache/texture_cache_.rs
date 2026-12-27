@@ -4418,7 +4418,7 @@ impl TextureCache {
     ) -> Option<(ImageViewId, bool)> {
         use crate::framebuffer_config::{BlendMode, PixelFormat as AndroidPixelFormat};
         // TODO: Properly implement this
-        let image_map_ids = self.page_table.get(&(cpu_addr >> LICHII_PAGEBITS))?;
+        let image_map_ids = self.page_table.get(&(cpu_addr >> TEXTURE_PAGEBITS))?;
         let view_format = match config.pixel_format {
             AndroidPixelFormat::Rgb565 => PixelFormat::R5G6B5_UNORM,
             AndroidPixelFormat::Bgra8888 => PixelFormat::B8G8R8A8_UNORM,
@@ -7679,7 +7679,7 @@ impl TextureCache {
             info.resources.levels,
             info.resources.layers,
             image.flags,
-            page << LICHII_PAGEBITS,
+            page << TEXTURE_PAGEBITS,
             image.channel,
             image.address_space,
             self.current_channel_id,
@@ -7706,7 +7706,7 @@ impl TextureCache {
                 debug_assert!(
                     false,
                     "Unregistering unregistered page={:#x}",
-                    page << LICHII_PAGEBITS
+                    page << TEXTURE_PAGEBITS
                 );
                 continue;
             };
@@ -7714,7 +7714,7 @@ impl TextureCache {
                 debug_assert!(
                     false,
                     "Unregistering unregistered image in page={:#x}",
-                    page << LICHII_PAGEBITS
+                    page << TEXTURE_PAGEBITS
                 );
                 continue;
             };
@@ -7747,7 +7747,7 @@ impl TextureCache {
                     debug_assert!(
                         false,
                         "Unregistering unregistered page={:#x}",
-                        page << LICHII_PAGEBITS
+                        page << TEXTURE_PAGEBITS
                     );
                     continue;
                 };
@@ -7755,7 +7755,7 @@ impl TextureCache {
                     debug_assert!(
                         false,
                         "Unregistering unregistered image in page={:#x}",
-                        page << LICHII_PAGEBITS
+                        page << TEXTURE_PAGEBITS
                     );
                     continue;
                 };
@@ -7773,7 +7773,7 @@ impl TextureCache {
                     debug_assert!(
                         false,
                         "Unregistering unregistered page={:#x}",
-                        page << LICHII_PAGEBITS
+                        page << TEXTURE_PAGEBITS
                     );
                     continue;
                 };
