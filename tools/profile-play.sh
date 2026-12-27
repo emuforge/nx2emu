@@ -11,17 +11,17 @@ if [[ $# -lt 1 || "$1" == "-h" || "$1" == "--help" ]]; then
   cat <<'EOF'
 usage: tools/profile-play.sh GAME [options] [-- EXTRA_NX2EMU_ARGS...]
 
-Launches nx2emu with EDEN_NX2_GPU_PROFILE=1 and NX2EMU_TIMES while recording live per-thread CPU
+Launches nx2emu with NX2EMU_GPU_PROFILE=1 and NX2EMU_TIMES while recording live per-thread CPU
 usage (top -H), perf samples, and nvidia-smi GPU metrics until you close the window. Prints a
 combined bottleneck summary on exit.
 
-By default, EDEN_DKB_FRAME_TRACE is OFF so GPURender unlent draws stay active (full 4-stage
+By default, NX2EMU_FRAME_TRACE is OFF so GPURender unlent draws stay active (full 4-stage
 pipeline speed). Pass --frame-trace to enable per-pass Vulkan hardware GPU timestamps (note that
 frame-trace forces draws onto the draws thread).
 
 Options:
-  --frame-trace  Enable EDEN_DKB_FRAME_TRACE=1 (GPU pass timestamps; disables unlent GPURender)
-  --gpu-sites    Enable EDEN_DKB_FRAME_TRACE=1 + EDEN_DKB_GPU_SITES=1 (per-command GPU timestamps)
+  --frame-trace  Enable NX2EMU_FRAME_TRACE=1 (GPU pass timestamps; disables unlent GPURender)
+  --gpu-sites    Enable NX2EMU_FRAME_TRACE=1 + NX2EMU_GPU_SITES=1 (per-command GPU timestamps)
   --out DIR      Directory for session logs and report (default: /tmp/nx2-profile-<ts>)
   --no-perf      Skip perf record
 EOF
@@ -68,13 +68,13 @@ REPORT_FILE="$OUT_DIR/report.txt"
 
 ENV_ARGS=(
   "NX2EMU_TIMES=$TIMES_FILE"
-  "EDEN_NX2_GPU_PROFILE=1"
+  "NX2EMU_GPU_PROFILE=1"
 )
 if [[ "$FRAME_TRACE" -eq 1 ]]; then
-  ENV_ARGS+=("EDEN_DKB_FRAME_TRACE=1")
+  ENV_ARGS+=("NX2EMU_FRAME_TRACE=1")
 fi
 if [[ "$GPU_SITES" -eq 1 ]]; then
-  ENV_ARGS+=("EDEN_DKB_GPU_SITES=1")
+  ENV_ARGS+=("NX2EMU_GPU_SITES=1")
 fi
 
 echo "profile-play: launching $BIN"
@@ -211,14 +211,14 @@ if os.path.exists(threads_file):
         for avg, mx, name in ranked[:12]:
             print(f"  {name:18s} avg={avg:5.1f}%  max={mx:5.1f}%")
 
-# 4. Internal GPU profile + DKB trace from nx2emu.log
+# 4. Internal GPU profile + frame trace from nx2emu.log
 if os.path.exists(log_file):
     log = open(log_file, errors="replace").read().splitlines()
     print("\n[GPU Profile & Trace Highlights]")
     for pat, label, limit, last_block in [
-        ("DKB gpu_frame ", "DKB gpu_frame (last 10)", 10, False),
-        ("DKB gpu_passes ", "DKB gpu_passes (last 6)", 6, False),
-        ("DKB gpu_pass ", "Slowest DKB gpu_pass lines (last 8)", 8, False),
+        ("Frame trace gpu_frame ", "Frame trace gpu_frame (last 10)", 10, False),
+        ("Frame trace gpu_passes ", "Frame trace gpu_passes (last 6)", 6, False),
+        ("Frame trace gpu_pass ", "Slowest frame trace gpu_pass lines (last 8)", 8, False),
         ("Scheduler per second:", "Scheduler per second (last 6)", 6, False),
         ("Render pass ends ", "Render pass end callers (last window)", 20, True),
         ("Submits ", "Submit callers (last window)", 16, True),

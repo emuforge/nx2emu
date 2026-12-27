@@ -460,7 +460,7 @@ fn can_compact_layers(
 }
 
 /// How SparseTiles images leave the blocks without data: unbound (reads give zero), or all bound to one zeroed block
-/// where the driver can't sample unbound memory (AMD) but lets blocks share memory. EDEN_NX2_SPARSE_ALIASED=1 takes the
+/// where the driver can't sample unbound memory (AMD) but lets blocks share memory. NX2EMU_SPARSE_ALIASED=1 takes the
 /// shared block wherever it is supported, =0 never.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SparseTilesMode {
@@ -473,7 +473,7 @@ enum SparseTilesMode {
 fn sparse_tiles_mode_of(device: &Device) -> SparseTilesMode {
     static FORCE_ALIASED: OnceLock<u8> = OnceLock::new();
     let force_aliased = *FORCE_ALIASED.get_or_init(|| {
-        getenv("EDEN_NX2_SPARSE_ALIASED").and_then(|value| value.bytes().next()).unwrap_or(0)
+        getenv("NX2EMU_SPARSE_ALIASED").and_then(|value| value.bytes().next()).unwrap_or(0)
     });
     if !device.is_sparse_residency_image_2d_supported() {
         return SparseTilesMode::None;
@@ -615,13 +615,12 @@ fn will_use_accelerated_astc_decode(device: &Device, info: &ImageInfo) -> bool {
 }
 
 /// The most a trimmed ASTC array keeps on the host: 512 MiB, 256 MiB on GPUs with less than 7 GiB.
-/// EDEN_NX2_ASTC_ARRAY_MIB=<MiB> sets it.
+/// NX2EMU_ASTC_ARRAY_MIB=<MiB> sets it.
 #[must_use]
 fn trimmed_astc_array_limit(device: &Device) -> u64 {
     static FORCED: OnceLock<u64> = OnceLock::new();
-    let forced = *FORCED.get_or_init(|| {
-        getenv("EDEN_NX2_ASTC_ARRAY_MIB").map_or(0, |value| strtoull(&value) << 20)
-    });
+    let forced = *FORCED
+        .get_or_init(|| getenv("NX2EMU_ASTC_ARRAY_MIB").map_or(0, |value| strtoull(&value) << 20));
     if forced != 0 {
         return forced;
     }
@@ -816,26 +815,26 @@ fn make_transient_image_reuse_key(
     }
 }
 
-/// EDEN_NX2_IMAGE_POOL=1: the host images of destroyed cache images (the texture cache sentenced them until the host
+/// NX2EMU_IMAGE_POOL=1: the host images of destroyed cache images (the texture cache sentenced them until the host
 /// GPU was done) are kept for a few seconds, and a new image with the same create info takes one instead of a new
 /// VkImage and allocation. A taken image starts with an undefined layout and its previous user's contents; where its
 /// first use defines none of it, the texture cache gives it zeros (`define_recycled_contents`).
-/// EDEN_NX2_IMAGE_POOL_MIB caps retained allocation bytes including deferred frees (initially 256 MiB, maximum 1024 MiB).
+/// NX2EMU_IMAGE_POOL_MIB caps retained allocation bytes including deferred frees (initially 256 MiB, maximum 1024 MiB).
 #[must_use]
 fn image_pool_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| getenv("EDEN_NX2_IMAGE_POOL").is_some_and(|v| v.starts_with('1')))
+    *ENABLED.get_or_init(|| getenv("NX2EMU_IMAGE_POOL").is_some_and(|v| v.starts_with('1')))
 }
 
 type ImagePool = ImagePoolBase<vkw::Image, ImagePoolKey>;
 
-/// The pool, made on first use (only with EDEN_NX2_IMAGE_POOL: every caller checks `image_pool_enabled` first) and kept
+/// The pool, made on first use (only with NX2EMU_IMAGE_POOL: every caller checks `image_pool_enabled` first) and kept
 /// for the process. C++ goes on without it when there is no memory to make it; Rust has no such failure to catch.
 #[must_use]
 fn get_image_pool() -> &'static ImagePool {
     static STORAGE: OnceLock<ImagePool> = OnceLock::new();
     STORAGE.get_or_init(|| {
-        let mib = getenv("EDEN_NX2_IMAGE_POOL_MIB").map_or(0, |value| strtoull(&value));
+        let mib = getenv("NX2EMU_IMAGE_POOL_MIB").map_or(0, |value| strtoull(&value));
         ImagePool::new(mib.min(ImagePool::MAX_POOL_BYTES >> 20) << 20)
     })
 }
@@ -1638,13 +1637,13 @@ fn use_bc3_for_switch2_on_small_cards(device: &Device) {
     }
     let budget = device.get_device_memory_budget();
     let memory = if budget != 0 { budget } else { device.get_device_local_memory() };
-    let keep = getenv("EDEN_NX2_KEEP_ASTC");
+    let keep = getenv("NX2EMU_KEEP_ASTC");
     if memory >= (20 << 30) || keep.is_some_and(|keep| keep.starts_with('1')) {
         return;
     }
     log_info!(
         "Switch 2 program with a {} MiB video memory budget: ASTC textures are re-compressed to BC3 for this session \
-         (uncompressed ASTC needs a 20 GiB budget). Set EDEN_NX2_KEEP_ASTC=1 to keep them uncompressed",
+         (uncompressed ASTC needs a 20 GiB budget). Set NX2EMU_KEEP_ASTC=1 to keep them uncompressed",
         memory >> 20
     );
     settings::set_astc_recompression_override(Some(AstcRecompression::Bc3));
@@ -1968,7 +1967,7 @@ impl TextureCacheRuntime {
                     descriptor_pool,
                     compute_pass_descriptor_queue,
                 ));
-                if getenv("EDEN_NX2_ASTC_FUSED").as_deref() == Some("1") {
+                if getenv("NX2EMU_ASTC_FUSED").as_deref() == Some("1") {
                     runtime.astc_bc_pass = Some(AstcBcPass::new(
                         Arc::clone(device),
                         scheduler,
@@ -3980,7 +3979,7 @@ impl TextureCacheRuntime {
         self.device.get_device_local_memory()
     }
 
-    /// EDEN_NX2_IMAGE_POOL: the bytes of the destroyed host images kept for reuse.
+    /// NX2EMU_IMAGE_POOL: the bytes of the destroyed host images kept for reuse.
     #[must_use]
     pub fn pooled_image_bytes(&self) -> u64 {
         if !image_pool_enabled() {
@@ -3989,7 +3988,7 @@ impl TextureCacheRuntime {
         get_image_pool().retained_bytes()
     }
 
-    /// The most bytes the pool keeps (EDEN_NX2_IMAGE_POOL_MIB, when set, wins).
+    /// The most bytes the pool keeps (NX2EMU_IMAGE_POOL_MIB, when set, wins).
     pub fn set_image_pool_cap(&self, cap_bytes: u64) {
         if image_pool_enabled() {
             get_image_pool().set_cap(cap_bytes);
@@ -4063,7 +4062,7 @@ impl TextureCacheRuntime {
         vulkan_memory_allocator::log_memory_statistics(&self.device);
     }
 
-    /// EDEN_NX2_MEM_TRACE: staging buffers, then the process, DXGI and VMA (`log_memory_trace`).
+    /// NX2EMU_MEM_TRACE: staging buffers, then the process, DXGI and VMA (`log_memory_trace`).
     pub fn log_memory_trace(&self, staging_buffer_pool: &mut StagingBufferPool) {
         log_info!(
             "Memory trace: staging upload {} MiB, download {} MiB, device {} MiB",
@@ -4077,10 +4076,10 @@ impl TextureCacheRuntime {
     /// True when ASTC is re-compressed to BC3 and opaque images may use BC1 instead.
     #[must_use]
     pub fn use_opaque_astc_format(&self) -> bool {
-        // EDEN_NX2_ASTC_BC1=0 keeps every re-compressed ASTC image in BC3.
+        // NX2EMU_ASTC_BC1=0 keeps every re-compressed ASTC image in BC3.
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        let enabled = *ENABLED
-            .get_or_init(|| !getenv("EDEN_NX2_ASTC_BC1").is_some_and(|v| v.starts_with('0')));
+        let enabled =
+            *ENABLED.get_or_init(|| !getenv("NX2EMU_ASTC_BC1").is_some_and(|v| v.starts_with('0')));
         enabled
             && !self.device.is_optimal_astc_supported()
             && settings::get_astc_recompression() == AstcRecompression::Bc3
@@ -4865,7 +4864,7 @@ impl TextureCacheRuntime {
         chunked: bool,
     ) {
         static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !*ENABLED.get_or_init(|| getenv("EDEN_NX2_TRANSCODE_LOG").as_deref() == Some("1")) {
+        if !*ENABLED.get_or_init(|| getenv("NX2EMU_TRANSCODE_LOG").as_deref() == Some("1")) {
             return;
         }
         let meter = &mut self.astc_transcode_meter;
@@ -6013,7 +6012,7 @@ impl Framebuffer {
     }
 }
 
-/// What a host image was made from, for EDEN_NX2_IMAGE_POOL: a destroyed image whose key equals a new one's is handed to it
+/// What a host image was made from, for NX2EMU_IMAGE_POOL: a destroyed image whose key equals a new one's is handed to it
 /// instead of a new VkImage and allocation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImagePoolKey {
@@ -6536,7 +6535,7 @@ impl Image {
     }
 
     /// The texture cache sentenced it until the host GPU is done with it: once destroyed, its host image may go to the pool
-    /// (EDEN_NX2_IMAGE_POOL).
+    /// (NX2EMU_IMAGE_POOL).
     pub fn allow_pooling(&mut self) {
         self.pool_allowed = true;
     }
@@ -9548,9 +9547,9 @@ impl Sampler {
         if tsc.mipmap_filter() != TextureMipmapFilter::None {
             min_lod = tsc.min_lod();
             max_lod = tsc.max_lod();
-            // EDEN_NX2_FORCE_LOD0: sample only the top mip level (debug aid for mip layout problems).
+            // NX2EMU_FORCE_LOD0: sample only the top mip level (debug aid for mip layout problems).
             static FORCE_LOD0: OnceLock<bool> = OnceLock::new();
-            if *FORCE_LOD0.get_or_init(|| getenv("EDEN_NX2_FORCE_LOD0").is_some()) {
+            if *FORCE_LOD0.get_or_init(|| getenv("NX2EMU_FORCE_LOD0").is_some()) {
                 min_lod = 0.0;
                 max_lod = 0.25;
             }
@@ -9628,7 +9627,7 @@ impl Sampler {
         self.handle_for_slow(image_view, is_depth)
     }
 
-    /// The guest descriptor and the host state built from it, for EDEN_NX2_FRAME_DUMP_SAMPLED.
+    /// The guest descriptor and the host state built from it, for NX2EMU_FRAME_DUMP_SAMPLED.
     #[must_use]
     pub const fn descriptor(&self) -> &TSCEntry {
         &self.descriptor

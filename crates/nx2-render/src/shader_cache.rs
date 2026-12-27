@@ -5,7 +5,7 @@
 //! graphics processor uses the cache, so its locks are gone; what the workers share is [`AsyncTranslationActivity`].
 //!
 //! Left out: `CaptureGraphicsPrograms` and `CaptureComputeProgram` (shader_cache.cpp:255-321, frame dumps),
-//! `RefreshDebugRejections` (323-357, the debug server), the preflight of `EDEN_NX2_SHADER_DUMP` (468-497), what compute
+//! `RefreshDebugRejections` (323-357, the debug server), the preflight of `NX2EMU_SHADER_DUMP` (468-497), what compute
 //! programs of single games are replaced by (590-613), and `KnownComputeShader` with its checks (617-662, the split).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project

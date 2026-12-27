@@ -18,10 +18,10 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-#[path = "shaders/recompiler.rs"]
-mod recompiler;
 #[path = "shaders/mesh.rs"]
 mod mesh;
+#[path = "shaders/recompiler.rs"]
+mod recompiler;
 #[path = "shaders/state.rs"]
 mod state;
 use state::State;

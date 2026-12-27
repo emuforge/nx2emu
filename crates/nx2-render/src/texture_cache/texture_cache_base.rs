@@ -1290,7 +1290,7 @@ impl TextureCache {
         )
     }
 
-    /// EDEN_NX2_TEXTURE_MEMO_VERIFY: PrepareImage adds the images it is asked to prepare to the log
+    /// NX2EMU_TEXTURE_MEMO_VERIFY: PrepareImage adds the images it is asked to prepare to the log
     /// (None stops it, and gives the one that was kept) and, with `dry`, does nothing else.
     pub fn log_prepares(&mut self, log: Option<Vec<ImageId>>, dry: bool) -> Option<Vec<ImageId>> {
         self.prepare_log_dry = dry;

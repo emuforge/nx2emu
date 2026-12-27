@@ -1059,7 +1059,7 @@ pub mod render_trace {
 
     pub fn enabled() -> bool {
         static ENABLED: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_RENDER_TRACE").is_some());
+            LazyLock::new(|| std::env::var_os("NX2EMU_RENDER_TRACE").is_some());
         *ENABLED
     }
 
@@ -1068,10 +1068,10 @@ pub mod render_trace {
     }
 }
 
-/// EDEN_NX2_DRAW_REUSE_PROBE
+/// NX2EMU_DRAW_REUSE_PROBE
 fn draw_reuse_probe_enabled() -> bool {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| env_first("EDEN_NX2_DRAW_REUSE_PROBE").is_some_and(|first| first != b'0'));
+        LazyLock::new(|| env_first("NX2EMU_DRAW_REUSE_PROBE").is_some_and(|first| first != b'0'));
     *ENABLED
 }
 
@@ -1223,7 +1223,7 @@ struct FastDrawStats {
     /// PrepareDraw time and draws per path.
     prepare_ns: [u64; DrawPath::Count as usize],
     prepare_draws: [u64; DrawPath::Count as usize],
-    /// EDEN_NX2_FAST_DRAW_VERIFY
+    /// NX2EMU_FAST_DRAW_VERIFY
     verified: u64,
     pipeline_mismatches: u64,
     view_mismatches: u64,
@@ -1259,7 +1259,7 @@ impl FastDrawStats {
     }
 }
 
-/// EDEN_NX2_DRAW_REUSE_PROBE: a configured draw's key (state that rarely changes between
+/// NX2EMU_DRAW_REUSE_PROBE: a configured draw's key (state that rarely changes between
 /// frames, leaving out uniform buffers) was in the previous frame, only earlier in this one,
 /// or in neither.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1414,7 +1414,7 @@ pub struct RasterizerVulkan {
     /// Previous value of `nx2_fast_draw::G_ENABLED` saved when `start_render_follower` switched
     /// to uniform-delta-only tracking (`gpu_split.cpp:419-420`).
     fast_draw_restore: bool,
-    /// EDEN_NX2_FAST_DRAW_VERIFY: this draw passed delta_still_holds, so update_vertex_input compares
+    /// NX2EMU_FAST_DRAW_VERIFY: this draw passed delta_still_holds, so update_vertex_input compares
     /// the vertex input recorded last with what the registers give now.
     verify_vertex_input: bool,
     /// The draw's pipeline puts every vertex on the far plane and the game set no polygon offset
@@ -1938,18 +1938,18 @@ impl Drop for SwapFlagsGuard {
 
 fn render_follower_enabled() -> bool {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| env_first("EDEN_NX2_RENDER_FOLLOWER") != Some(b'0'));
+        LazyLock::new(|| env_first("NX2EMU_RENDER_FOLLOWER") != Some(b'0'));
     *ENABLED
 }
 
-/// EDEN_NX2_NO_MESH=1: skip task/mesh draws as before they were supported (A/B comparisons).
-/// EDEN_NX2_NO_MESH_FILE=<path>: skip them while that file exists (checked every 1024 draws),
+/// NX2EMU_NO_MESH=1: skip task/mesh draws as before they were supported (A/B comparisons).
+/// NX2EMU_NO_MESH_FILE=<path>: skip them while that file exists (checked every 1024 draws),
 /// to compare the same scene with and without them in one run.
 fn mesh_draws_disabled() -> bool {
     static NO_MESH_ALWAYS: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH").is_some());
+        LazyLock::new(|| std::env::var_os("NX2EMU_NO_MESH").is_some());
     static NO_MESH_FILE: LazyLock<Option<std::ffi::OsString>> =
-        LazyLock::new(|| std::env::var_os("EDEN_NX2_NO_MESH_FILE"));
+        LazyLock::new(|| std::env::var_os("NX2EMU_NO_MESH_FILE"));
     static NO_MESH: AtomicBool = AtomicBool::new(false);
     static NO_MESH_CHECK: AtomicU64 = AtomicU64::new(0);
     if let Some(file) = &*NO_MESH_FILE
@@ -2504,7 +2504,7 @@ impl RasterizerVulkan {
         self.null_buffer_address = buffer_runtime!(self).null_buffer_address();
     }
 
-    /// Spawns the `"GPURender"` thread when `EDEN_NX2_RENDER_FOLLOWER != "0"` and the buffer arena
+    /// Spawns the `"GPURender"` thread when `NX2EMU_RENDER_FOLLOWER != "0"` and the buffer arena
     /// is enabled. Must only be called once `RasterizerVulkan` resides at a stable heap address.
     pub fn start_render_follower(&mut self) {
         if self.render_follower.is_some()
@@ -4337,7 +4337,7 @@ impl RasterizerVulkan {
         memory: &[u8],
     ) {
         static INLINE_TRACE_ACTIVE: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_SEM_WATCH").is_some());
+            LazyLock::new(|| std::env::var_os("NX2EMU_SEM_WATCH").is_some());
         if *INLINE_TRACE_ACTIVE {
             Self::trace_inline_to_memory(address, memory);
         }
@@ -5788,7 +5788,7 @@ impl RasterizerVulkan {
             );
         }
         static PROBE: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_MESH_EMULATION_PROBE").is_some());
+            LazyLock::new(|| std::env::var_os("NX2EMU_MESH_EMULATION_PROBE").is_some());
         let probe_frame = *PROBE && self.render_trace_frame % 60 == 0;
         let arena = has_task.then(|| {
             let index = self.acquire_mesh_arena();
@@ -6217,7 +6217,7 @@ impl RasterizerVulkan {
         if now - stats.window_start < 10_000_000_000 {
             return;
         }
-        // Logged only with EDEN_NX2_FAST_DRAW_VERIFY.
+        // Logged only with NX2EMU_FAST_DRAW_VERIFY.
         if !self.fast_draw_verify {
             self.fast_draw_stats = FastDrawStats::new(now);
             return;
@@ -6504,7 +6504,7 @@ impl RasterizerVulkan {
         } else {
             None
         };
-        // EDEN_NX2_FAST_DRAW_VERIFY: resolve in full and compare with what the delta path keeps.
+        // NX2EMU_FAST_DRAW_VERIFY: resolve in full and compare with what the delta path keeps.
         let verify_pipeline = if self.fast_draw_verify { delta_pipeline } else { None };
         let current = if delta_pipeline.is_some() && verify_pipeline.is_none() {
             delta_pipeline
@@ -6561,7 +6561,7 @@ impl RasterizerVulkan {
             self.report_draw_failure(
                 channel.maxwell3d,
                 if no_mesh {
-                    "EDEN_NX2_NO_MESH"
+                    "NX2EMU_NO_MESH"
                 } else if emulated_mesh {
                     "indirect emulated mesh draw"
                 } else {
@@ -6618,7 +6618,7 @@ impl RasterizerVulkan {
         }
         let path =
             if delta_holds && verify_pipeline.is_none() { DrawPath::Delta } else { DrawPath::Full };
-        // EDEN_NX2_FAST_DRAW_VERIFY compares only draws that would have taken the delta path.
+        // NX2EMU_FAST_DRAW_VERIFY compares only draws that would have taken the delta path.
         let verify_kept = verify_views && delta_holds;
         self.verify_vertex_input = verify_kept;
         // Every draw keeps the uniform buffers no write reached since they were streamed.
@@ -6780,7 +6780,7 @@ impl RasterizerVulkan {
         ];
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let enabled = *ENABLED.get_or_init(|| {
-            !std::env::var("EDEN_NX2_INDIRECT_RESET").is_ok_and(|value| value.starts_with('0'))
+            !std::env::var("NX2EMU_INDIRECT_RESET").is_ok_and(|value| value.starts_with('0'))
         });
         let regs = &channel.maxwell3d.regs;
         let draw = &channel.maxwell3d.draw_manager.draw_state;
@@ -7195,7 +7195,7 @@ impl RasterizerVulkan {
             }
         });
         log_info!(
-            "DKB draw skipped frame={} reason={} stages[0..5]={:#x?} rt0={:#x} {}x{}",
+            "Frame trace draw skipped frame={} reason={} stages[0..5]={:#x?} rt0={:#x} {}x{}",
             self.trace_frame,
             reason,
             stages,
@@ -9421,9 +9421,8 @@ impl RasterizerVulkan {
             flags |= vk::PipelineStageFlags::TRANSFORM_FEEDBACK_EXT;
         }
 
-        static DEFER_CLEAN_WFI: LazyLock<bool> = LazyLock::new(|| {
-            std::env::var_os("EDEN_NX2_DEFER_WFI").is_none_or(|value| value != "0")
-        });
+        static DEFER_CLEAN_WFI: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("NX2EMU_DEFER_WFI").is_none_or(|value| value != "0"));
 
         let molten_defer = self.device.is_molten_vk() && self.scheduler.is_render_pass_active();
         let synced_queries = if self.posted_fence_playing {
@@ -9617,13 +9616,13 @@ impl RasterizerVulkan {
         );
     }
 
-    /// Logs, with EDEN_NX2_PENDING_WRITE_TRACE set, the draw or dispatch's buffers that overlap CPU
+    /// Logs, with NX2EMU_PENDING_WRITE_TRACE set, the draw or dispatch's buffers that overlap CPU
     /// writes still held back.
     fn trace_pending_cpu_writes(&self, compute: bool, shader_hashes: &[u64]) {
         // Guest CPU writes into GPU-written buffer memory are collected, and applied to the host
         // buffers only at the next fence or cache invalidation. A hit here reads the older bytes.
         static ENABLED: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_PENDING_WRITE_TRACE").is_some());
+            LazyLock::new(|| std::env::var_os("NX2EMU_PENDING_WRITE_TRACE").is_some());
         if !*ENABLED {
             return;
         }
@@ -9665,10 +9664,10 @@ impl RasterizerVulkan {
     }
 }
 
-/// EDEN_NX2_INLINE_DEFER=0: invalidate every cache at once (for comparisons).
+/// NX2EMU_INLINE_DEFER=0: invalidate every cache at once (for comparisons).
 fn inline_defers() -> bool {
     static DEFER: LazyLock<bool> =
-        LazyLock::new(|| env_first("EDEN_NX2_INLINE_DEFER").is_none_or(|first| first != b'0'));
+        LazyLock::new(|| env_first("NX2EMU_INLINE_DEFER").is_none_or(|first| first != b'0'));
     *DEFER
 }
 
@@ -9694,7 +9693,7 @@ impl RasterizerVulkan {
             self.trace_window_frames += 1;
             if self.trace_sample_frame {
                 log_info!(
-                    "DKB draws through_frame={} frames={} attempts={} skipped={} zero_direct={} \
+                    "Frame trace draws through_frame={} frames={} attempts={} skipped={} zero_direct={} \
                      attempts_per_frame={:.1} zero_direct_per_frame={:.1} (totals since previous \
                      line)",
                     self.trace_frame,
@@ -10111,7 +10110,7 @@ impl RasterizerVulkan {
 
     fn trace_inline_to_memory(address: GPUVAddr, memory: &[u8]) {
         static WATCH: LazyLock<u64> = LazyLock::new(|| {
-            std::env::var("EDEN_NX2_SEM_WATCH").ok().map_or(0, |value| {
+            std::env::var("NX2EMU_SEM_WATCH").ok().map_or(0, |value| {
                 u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap_or(0)
             })
         });
@@ -10189,7 +10188,7 @@ impl RasterizerVulkan {
         memory: &[u8],
     ) {
         static INLINE_TRACE_ACTIVE: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NX2_SEM_WATCH").is_some());
+            LazyLock::new(|| std::env::var_os("NX2EMU_SEM_WATCH").is_some());
         if *INLINE_TRACE_ACTIVE {
             Self::trace_inline_to_memory(address, memory);
         }
@@ -10240,7 +10239,7 @@ impl RasterizerVulkan {
         let image_view = textures!(self, try_find_framebuffer_image_view(config, framebuffer_addr));
         static DISPLAY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
         static FRAME_CAPTURE: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("EDEN_NATIVE_FRAME_CAPTURE").is_some());
+            LazyLock::new(|| std::env::var_os("NX2EMU_NATIVE_FRAME_CAPTURE").is_some());
         if *FRAME_CAPTURE && DISPLAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 64 {
             log_info!(
                 "Native display source: address={:#x}, offset={:#x}, dimensions={}x{}, stride={}, \
@@ -10296,11 +10295,11 @@ impl RasterizerVulkan {
             return;
         }
         static CONFIGURED_BUDGET: LazyLock<Option<u32>> = LazyLock::new(|| {
-            let value = std::env::var("EDEN_NX2_FLUSH_DRAWS").ok()?;
+            let value = std::env::var("NX2EMU_FLUSH_DRAWS").ok()?;
             let parsed = submission_policy::parse_budget(&value);
             if parsed.is_none() {
                 log_warning!(
-                    "Invalid EDEN_NX2_FLUSH_DRAWS; expected an integer from 1 to {}",
+                    "Invalid NX2EMU_FLUSH_DRAWS; expected an integer from 1 to {}",
                     u32::MAX
                 );
             }
@@ -11469,7 +11468,7 @@ impl RasterizerVulkan {
             (NUM_VERTEX_ARRAYS as u32).min(self.device.get_max_vertex_input_bindings());
 
         if !record {
-            // EDEN_NX2_FAST_DRAW_VERIFY: no dirty flag asked for it, so the vertex input recorded
+            // NX2EMU_FAST_DRAW_VERIFY: no dirty flag asked for it, so the vertex input recorded
             // last must be what the registers give.
             let state = self.build_vertex_input(&maxwell3d.regs, max_attributes, max_bindings);
             if self.vertex_input_recorded && !state.same_state(&self.recorded_vertex_input) {

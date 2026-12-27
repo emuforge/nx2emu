@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nx2_cpu::Interpreter;
 use nx2_gpu::{DeviceRanges, Display, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
-use nx2_render::VulkanRenderer;
 use nx2_mem::PhysicalMemory;
+use nx2_render::VulkanRenderer;
 use nx2_services::{Console, Journal, Profile};
 use nx2_types::{COUNTER_HZ, Clock};
 

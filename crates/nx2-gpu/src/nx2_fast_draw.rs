@@ -104,12 +104,12 @@ pub fn set_enabled_for_test(on: bool) {
     G_ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// EDEN_NX2_FAST_DRAW_VERIFY=1, read once.
+/// NX2EMU_FAST_DRAW_VERIFY=1, read once.
 #[must_use]
 pub fn verify_enabled() -> bool {
     static VERIFY: OnceLock<bool> = OnceLock::new();
     *VERIFY.get_or_init(|| {
-        std::env::var("EDEN_NX2_FAST_DRAW_VERIFY").is_ok_and(|value| value.starts_with('1'))
+        std::env::var("NX2EMU_FAST_DRAW_VERIFY").is_ok_and(|value| value.starts_with('1'))
     })
 }
 

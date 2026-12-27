@@ -1,7 +1,7 @@
 //! `video_core/buffer_cache/word_manager` (.h) of Lichii.
 //!
 //! The template's sizes are those of its one use, a 4 MiB manager. The second way of joining ranges
-//! that EDEN_NX2_PERF_VERIFY compares with is not here.
+//! that NX2EMU_PERF_VERIFY compares with is not here.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

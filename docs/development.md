@@ -183,7 +183,7 @@ tools/profile-play.sh path/to/game.nx --out /tmp/nx2-profile
 
 Play normally through the target scenes and close the window when finished. The wrapper records
 frame handover timestamps (`NX2EMU_TIMES`), built-in zero-cost-when-off GPU counters
-(`EDEN_NX2_GPU_PROFILE=1`), live per-thread CPU utilization (`top -H`), host GPU utilization and
+(`NX2EMU_GPU_PROFILE=1`), live per-thread CPU utilization (`top -H`), host GPU utilization and
 clocks (`nvidia-smi`), and `perf record` samples, then prints and saves a combined bottleneck
 report to `/tmp/nx2-profile/report.txt`. Pass `--frame-trace` (or `--gpu-sites`) only when GPU
 hardware pass timestamps are needed, as frame tracing disables unlent `GPURender` draws.

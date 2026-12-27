@@ -65,7 +65,7 @@ enum GpuFenceBehavior {
 /// `settings.h:631`
 const GPU_FENCE_BEHAVIOR: GpuFenceBehavior = GpuFenceBehavior::Default;
 /// `Settings::IsGPULevelHigh()`: follows `Settings::gpu_accuracy` (default `High`) with
-/// `EDEN_NX2_GPU_LEVEL_HIGH=0|1` as an optional override.
+/// `NX2EMU_GPU_LEVEL_HIGH=0|1` as an optional override.
 #[inline]
 pub(crate) fn is_gpu_level_high() -> bool {
     crate::common::settings::is_gpu_level_high()
@@ -698,10 +698,10 @@ impl FenceManager {
     ///
     /// Every fence the host GPU has already passed is released together: Switch 2 titles
     /// signal thousands a second and the host GPU completes them in bursts.
-    /// EDEN_NX2_FENCE_BATCH=0: one fence at a time (for comparisons).
+    /// NX2EMU_FENCE_BATCH=0: one fence at a time (for comparisons).
     fn release_batch(rasterizer: &mut RasterizerVulkan, wait: bool) -> bool {
         static MAX_BATCH: LazyLock<usize> =
-            LazyLock::new(|| match std::env::var("EDEN_NX2_FENCE_BATCH") {
+            LazyLock::new(|| match std::env::var("NX2EMU_FENCE_BATCH") {
                 Ok(value) if value.starts_with('0') => 1,
                 _ => 64,
             });

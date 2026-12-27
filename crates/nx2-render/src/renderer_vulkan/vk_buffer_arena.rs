@@ -9,8 +9,8 @@
 //! `Scheduler::join_recorders` plays its queue. [`BufferArena`] has the rest, and shares the clock with it.
 //!
 //! The queue works without the split: `GpuSplit::OwnsScheduler()` is true for the one graphics thread (gpu_split.h:228), so
-//! no record runs at once with the arena on, and `direct_records` is left out. EDEN_NX2_BUFFER_ARENA=0 or
-//! EDEN_NX2_RENDER_FOLLOWER=0 turns it off: each command runs at once then, and stamps are the scheduler's ticks.
+//! no record runs at once with the arena on, and `direct_records` is left out. NX2EMU_BUFFER_ARENA=0 or
+//! NX2EMU_RENDER_FOLLOWER=0 turns it off: each command runs at once then, and stamps are the scheduler's ticks.
 //!
 //! Left out is what only the split's back thread (gpu_split.cpp:2308) reaches:
 //! - `Collect`, `Collecting`, `CloseCollected`, `PlayCollected`, `RebindVerticesIfNewCommandBuffer` with its
@@ -126,11 +126,11 @@ const POST_COPY_BARRIER: vk::MemoryBarrier<'static> = memory_barrier(
     ),
 );
 
-/// `VideoCommon::Nx2Perf::Verify()` (nx2_perf.h): `EDEN_NX2_PERF_VERIFY=1`, read once
+/// `VideoCommon::Nx2Perf::Verify()` (nx2_perf.h): `NX2EMU_PERF_VERIFY=1`, read once
 fn verify() -> bool {
     static VERIFY: OnceLock<bool> = OnceLock::new();
     *VERIFY.get_or_init(|| {
-        std::env::var("EDEN_NX2_PERF_VERIFY").is_ok_and(|value| value.starts_with('1'))
+        std::env::var("NX2EMU_PERF_VERIFY").is_ok_and(|value| value.starts_with('1'))
     })
 }
 
@@ -251,7 +251,7 @@ pub enum CopyMode {
     UploadBuffer,
 }
 
-/// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers a draw's vertex input reads. When it plays,
+/// NX2EMU_VERTEX_BIND_CHECK: the vertex buffers a draw's vertex input reads. When it plays,
 /// those not bound in the current command buffer are logged with the draw's pipeline.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VertexReads {
@@ -409,7 +409,7 @@ pub(super) struct ArenaPlayer {
     last_vertex_epoch: u64,
     bound_in_epoch_mask: u32,
 
-    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
+    /// NX2EMU_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
     /// what the check found.
     vertex_binds: VertexBindTracker,
     vertex_checks: u64,
@@ -1189,7 +1189,7 @@ impl Body for VertexReads {
 }
 
 /// Every Vulkan command the buffer cache runtime records goes through here. With
-/// EDEN_NX2_BUFFER_ARENA=1, the default, the scheduler's owner queues them by value in a command arena and
+/// NX2EMU_BUFFER_ARENA=1, the default, the scheduler's owner queues them by value in a command arena and
 /// plays them at its next use of the scheduler (`Scheduler::join_recorders`), so they keep their
 /// place in the command stream. Otherwise each command runs at once.
 /// Design after Fritchii's memory stage recorder and player (c351072099, 0225a76fbb).
@@ -1235,7 +1235,7 @@ impl BufferArena {
             played_records: 0,
         }));
         if enabled {
-            log_info!("EDEN_NX2_BUFFER_ARENA: buffer commands queued by value");
+            log_info!("NX2EMU_BUFFER_ARENA: buffer commands queued by value");
         }
         Self {
             enabled,
@@ -1429,7 +1429,7 @@ impl BufferArena {
     pub fn checks_vertex_reads() -> bool {
         static CHECKS: OnceLock<bool> = OnceLock::new();
         *CHECKS.get_or_init(|| {
-            std::env::var("EDEN_NX2_VERTEX_BIND_CHECK")
+            std::env::var("NX2EMU_VERTEX_BIND_CHECK")
                 .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
         })
     }

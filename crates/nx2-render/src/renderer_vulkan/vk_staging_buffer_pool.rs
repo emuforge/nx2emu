@@ -602,7 +602,7 @@ unsafe impl Send for StagingBufferPool {}
 impl StagingBufferPool {
     pub const NUM_SYNCS: usize = 16;
 
-    /// `clock`: the buffer side's pool (`EDEN_NX2_BUFFER_ARENA`) tags its memory with the arena's
+    /// `clock`: the buffer side's pool (`NX2EMU_BUFFER_ARENA`) tags its memory with the arena's
     /// stamps instead of scheduler ticks. Two pools share one stream buffer's size (divisor 2).
     #[must_use]
     pub fn new(
@@ -1058,7 +1058,7 @@ impl StagingBufferPool {
         }
     }
 
-    /// Bytes of the cached staging buffers of a kind, idle or in use (`EDEN_NX2_MEM_TRACE`).
+    /// Bytes of the cached staging buffers of a kind, idle or in use (`NX2EMU_MEM_TRACE`).
     #[must_use]
     pub fn cached_bytes(&self, usage: MemoryUsage) -> u64 {
         let cache = match usage {

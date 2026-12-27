@@ -1421,11 +1421,11 @@ impl ASTCDecoderPass {
                 &image_barrier,
             );
         });
-        // Each decode ends with a submit to the host GPU. Measured here (count and time per 5 s); EDEN_NX2_ASTC_FLUSH=0
+        // Each decode ends with a submit to the host GPU. Measured here (count and time per 5 s); NX2EMU_ASTC_FLUSH=0
         // waits for the host GPU to go idle instead.
         static FLUSH_ONLY: OnceLock<bool> = OnceLock::new();
         let flush_only = *FLUSH_ONLY.get_or_init(|| {
-            std::env::var("EDEN_NX2_ASTC_FLUSH").map_or(true, |value| !value.starts_with('0'))
+            std::env::var("NX2EMU_ASTC_FLUSH").map_or(true, |value| !value.starts_with('0'))
         });
         if !target.wait {
             return;

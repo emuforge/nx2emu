@@ -348,12 +348,12 @@ pub fn num_descriptor_entries(info: &Info) -> u32 {
 }
 
 /// Whether graphics programs keep large texture arrays in descriptor set 1 ([`shader_info::is_separate_texture_array`]): the
-/// shader profile and every layout follow this. EDEN_NX2_NO_SEPARATE_ARRAYS=1 keeps them in set 0. Not with
+/// shader profile and every layout follow this. NX2EMU_NO_SEPARATE_ARRAYS=1 keeps them in set 0. Not with
 /// update-after-bind pools, whose limits are counted over the whole layout.
 #[must_use]
 pub fn uses_separate_texture_arrays(device: &Device) -> bool {
     static DISABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("EDEN_NX2_NO_SEPARATE_ARRAYS")
+        std::env::var("NX2EMU_NO_SEPARATE_ARRAYS")
             .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
     });
     !*DISABLED && device.update_after_bind_sampled_limits().is_none()

@@ -306,7 +306,7 @@ impl BufferCache {
     #[must_use]
     pub fn inlines_page_write(&self, device_addr: DAddr, size: u64) -> bool {
         static FORCED: OnceLock<Option<bool>> = OnceLock::new();
-        FORCED.get_or_init(|| env_switch("EDEN_NX2_INLINE_PAGE_WRITES")).unwrap_or(true)
+        FORCED.get_or_init(|| env_switch("NX2EMU_INLINE_PAGE_WRITES")).unwrap_or(true)
             && self.is_region_registered(device_addr, size as usize)
     }
 
@@ -3436,7 +3436,7 @@ impl BufferCache {
             let mut streamed = false;
             // The same bytes as this slot's previous bind, in the same command buffer: bind that
             // stream allocation again instead of allocating and copying (uniform_stream_reuse).
-            // EDEN_NX2_UBOREUSE=0 turns it off.
+            // NX2EMU_UBOREUSE=0 turns it off.
             if uniform_stream_reuse_enabled() && !range_owes {
                 let mut kept_size = size;
                 let reuse = &mut self.channel_storage[self.current_channel_id].uniform_reuse;
@@ -4852,10 +4852,9 @@ impl BufferCache {
                 return Nx2ListRead::Unknown;
             };
             if entry.draw_written {
-                // EDEN_NX2_CMDPAGE_DRAIN=1: drain and flush for every list on such pages.
+                // NX2EMU_CMDPAGE_DRAIN=1: drain and flush for every list on such pages.
                 static ALWAYS_DRAIN: OnceLock<bool> = OnceLock::new();
-                if *ALWAYS_DRAIN
-                    .get_or_init(|| std::env::var_os("EDEN_NX2_CMDPAGE_DRAIN").is_some())
+                if *ALWAYS_DRAIN.get_or_init(|| std::env::var_os("NX2EMU_CMDPAGE_DRAIN").is_some())
                 {
                     return Nx2ListRead::Unknown;
                 }

@@ -63,13 +63,13 @@ pub mod vk_wait_stall {
     }
 }
 
-/// `VideoCommon::Nx2Profile`: whether `EDEN_NX2_GPU_PROFILE` asks for counts, and its clock.
+/// `VideoCommon::Nx2Profile`: whether `NX2EMU_GPU_PROFILE` asks for counts, and its clock.
 pub mod nx2_profile {
     use std::sync::LazyLock;
     use std::time::Instant;
 
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var("EDEN_NX2_GPU_PROFILE")
+        std::env::var("NX2EMU_GPU_PROFILE")
             .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
     });
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -121,9 +121,9 @@ fn steady_ns() -> i64 {
     nx2_profile::now() as i64
 }
 
-/// `EDEN_NX2_GPU_WATCHDOG=<seconds>`, at least 30; any other value means 45.
+/// `NX2EMU_GPU_WATCHDOG=<seconds>`, at least 30; any other value means 45.
 fn watchdog_from_environment() -> Duration {
-    let Ok(value) = std::env::var("EDEN_NX2_GPU_WATCHDOG") else {
+    let Ok(value) = std::env::var("NX2EMU_GPU_WATCHDOG") else {
         return Duration::ZERO;
     };
     let seconds: u32 = value.parse().unwrap_or(45);
@@ -187,7 +187,7 @@ pub struct MasterSemaphore {
     debug_thread: Option<JoinHandle<()>>,
     /// Helper thread that waits for submitted fences.
     wait_thread: Option<JoinHandle<()>>,
-    /// `EDEN_NX2_GPU_WATCHDOG`: how long a timeline wait may see no progress on submitted work
+    /// `NX2EMU_GPU_WATCHDOG`: how long a timeline wait may see no progress on submitted work
     /// before the process ends; zero leaves it off.
     watchdog: Duration,
     /// Latest tick the driver accepted a submission for.
@@ -261,7 +261,7 @@ impl MasterSemaphore {
         );
         if !this.watchdog.is_zero() {
             log_info!(
-                "EDEN_NX2_GPU_WATCHDOG: closing after {} s without GPU progress",
+                "NX2EMU_GPU_WATCHDOG: closing after {} s without GPU progress",
                 this.watchdog.as_secs()
             );
         }
@@ -736,7 +736,7 @@ impl MasterSemaphore {
         );
     }
 
-    /// Logs the stall and ends the process (`EDEN_NX2_GPU_WATCHDOG`).
+    /// Logs the stall and ends the process (`NX2EMU_GPU_WATCHDOG`).
     fn report_unresponsive(&self, tick: u64, stalled: Duration) -> ! {
         let now = steady_ns();
         log_error!(

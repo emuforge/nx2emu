@@ -23,7 +23,7 @@ const EVENTS: usize = Event::Count as usize;
 /// `DkbFrameTrace::Enabled`.
 pub fn enabled() -> bool {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("EDEN_DKB_FRAME_TRACE").is_ok_and(|on| on == "1"));
+        LazyLock::new(|| std::env::var("NX2EMU_FRAME_TRACE").is_ok_and(|on| on == "1"));
     *ENABLED
 }
 

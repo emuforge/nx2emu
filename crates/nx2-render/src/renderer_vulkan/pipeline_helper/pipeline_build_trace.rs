@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-/// EDEN_NX2_PIPELINE_BUILD_TRACE=<file>: appends a line before and after every driver pipeline
+/// NX2EMU_PIPELINE_BUILD_TRACE=<file>: appends a line before and after every driver pipeline
 /// build, flushed at once, so the last BEGIN without an END names the shaders a driver crashed on.
 /// END lines carry the build's wall time (ms=), which includes time spent waiting on other builds.
 pub fn trace_pipeline_build(
@@ -20,7 +20,7 @@ pub fn trace_pipeline_build(
 ) {
     static FILE: LazyLock<Option<Mutex<File>>> = LazyLock::new(|| {
         let path =
-            std::env::var_os("EDEN_NX2_PIPELINE_BUILD_TRACE").filter(|path| !path.is_empty())?;
+            std::env::var_os("NX2EMU_PIPELINE_BUILD_TRACE").filter(|path| !path.is_empty())?;
         File::options().append(true).create(true).open(path).ok().map(Mutex::new)
     });
     let Some(file) = &*FILE else {

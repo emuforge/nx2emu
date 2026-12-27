@@ -203,16 +203,16 @@ impl StreamerInterface for StubStreamer {
     }
 }
 
-/// EDEN_NX2_SEM_WATCH
+/// NX2EMU_SEM_WATCH
 static SEM_WATCH: LazyLock<GPUVAddr> = LazyLock::new(|| {
-    std::env::var("EDEN_NX2_SEM_WATCH")
+    std::env::var("NX2EMU_SEM_WATCH")
         .ok()
         .and_then(|value| GPUVAddr::from_str_radix(value.trim_start_matches("0x"), 16).ok())
         .unwrap_or(0)
 });
-/// EDEN_NX2_QUERY_TRACE
+/// NX2EMU_QUERY_TRACE
 static QUERY_TRACE: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os("EDEN_NX2_QUERY_TRACE").is_some());
+    LazyLock::new(|| std::env::var_os("NX2EMU_QUERY_TRACE").is_some());
 
 /// The page and the offset in it.
 fn gen_caching_indexing(cur_addr: VAddr) -> (u64, u32) {
@@ -555,7 +555,7 @@ impl QueryCacheBase {
     }
 
     /// Any thread: a payload release with no fence flag below High accuracy, written now (on the
-    /// back with EDEN_NX2_RENDER_PAYLOAD_E). The caller syncs its value to the host, and only its
+    /// back with NX2EMU_RENDER_PAYLOAD_E). The caller syncs its value to the host, and only its
     /// value: a deferred timestamp stays here, where a later write can still cancel it.
     pub fn write_immediate(
         &mut self,

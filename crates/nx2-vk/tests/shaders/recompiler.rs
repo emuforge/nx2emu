@@ -502,7 +502,7 @@ impl Gpu {
             }
             device.end_command_buffer(list).expect("commands end");
             let submit = [vk::SubmitInfo::default().command_buffers(&commands)];
-            self.submit(&submit, "Lichii's trace of draws");
+            self.submit(&submit, "recorded trace of draws");
 
             let pictures = results
                 .iter()

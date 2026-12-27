@@ -95,7 +95,7 @@ In standalone `nx2emu`, setting `NX2EMU_TIMES=/tmp/app-times.txt` logs clock sta
 and `shown` presentation timestamps across the full `forge-app` presentation loop (including
 `Screen::share` zero-copy or CPU readback).
 
-For interactive gameplay profiling that pairs `NX2EMU_TIMES` with `EDEN_NX2_GPU_PROFILE=1`, live
+For interactive gameplay profiling that pairs `NX2EMU_TIMES` with `NX2EMU_GPU_PROFILE=1`, live
 per-thread CPU sampling (`top -H`), host GPU metrics (`nvidia-smi`), and `perf record`, run:
 
 ```text

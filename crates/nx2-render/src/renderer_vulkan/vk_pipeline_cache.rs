@@ -10,8 +10,8 @@
 //! - `CurrentDepthFeedback` (3229-3257), the shaders of one title: every pipeline has `DepthFeedback::None`.
 //! - `MaskLegendsZAPadding` (5044) and the two shader hashes of pipeline_shader_emission.h, which are for one game each.
 //! - The cooperative matrix tests and profile fields (876-905), which are for upscalers.
-//! - `UnlentComputePipeline` (1527-1572), `LendRender` (3487-3494) and the calls of `GpuSplit`: only EDEN_NX2_SPLIT uses them.
-//! - `SaveShader`, `GPU::Logging`, EDEN_NX2_SHADER_DUMP, EDEN_NX2_MESH_EMULATION_DUMP and `dump_guest_shaders`, the shader
+//! - `UnlentComputePipeline` (1527-1572), `LendRender` (3487-3494) and the calls of `GpuSplit`: only NX2EMU_SPLIT uses them.
+//! - `SaveShader`, `GPU::Logging`, NX2EMU_SHADER_DUMP, NX2EMU_MESH_EMULATION_DUMP and `dump_guest_shaders`, the shader
 //!   dumps; `StutterTrace`, `Nx2Profile` and `Nx2Activity`, the traces; the reference emission of `Nx2Perf::Verify`.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
@@ -399,7 +399,7 @@ const CACHE_VERSION: u32 = VULKAN_PIPELINE_CACHE_VERSION;
 
 fn vulkan_cache_flush_pipelines() -> usize {
     static PIPELINES: LazyLock<usize> = LazyLock::new(|| {
-        let value = std::env::var("EDEN_NX2_VULKAN_CACHE_FLUSH").ok();
+        let value = std::env::var("NX2EMU_VULKAN_CACHE_FLUSH").ok();
         value.and_then(|text| text.parse().ok()).filter(|value| *value > 0).unwrap_or(128)
     });
     *PIPELINES
@@ -1120,11 +1120,11 @@ fn make_profile(device: &Device, bindless_bda: bool) -> (Profile, bool) {
     let guest_float16 = device.is_float16_supported()
         || (device.is_host_float16_supported()
             && driver_id == vk::DriverId::NVIDIA_PROPRIETARY
-            && std::env::var("EDEN_NX2_NVIDIA_FP16").is_ok_and(|value| value.starts_with('1'))
+            && std::env::var("NX2EMU_NVIDIA_FP16").is_ok_and(|value| value.starts_with('1'))
             && {
                 log_info!(
                     "Enabling experimental native shaderFloat16 for Switch 2 on NVIDIA Ampere+ \
-                     (EDEN_NX2_NVIDIA_FP16=1)"
+                     (NX2EMU_NVIDIA_FP16=1)"
                 );
                 true
             });
@@ -1783,7 +1783,7 @@ impl PipelineCache {
     }
 
     /// key_unchanged: no register the key reads changed since this cache's last lookup, which
-    /// the caller made (EDEN_NX2_RENDER_UNLEND_FAST_DELTA).
+    /// the caller made (NX2EMU_RENDER_UNLEND_FAST_DELTA).
     ///
     /// The pipeline lies in a box of the cache until tick_frame evicts it.
     pub fn current_graphics_pipeline(
@@ -3473,11 +3473,11 @@ impl PipelineCache {
     }
 }
 
-/// EDEN_NX2_PIPELINE_DIFF: logs what differs in the state of a new pipeline whose shaders another
+/// NX2EMU_PIPELINE_DIFF: logs what differs in the state of a new pipeline whose shaders another
 /// one had
 fn report_new_pipeline_key(key: &GraphicsPipelineCacheKey) {
     static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("EDEN_NX2_PIPELINE_DIFF").is_some());
+        LazyLock::new(|| std::env::var_os("NX2EMU_PIPELINE_DIFF").is_some());
     static LAST_BY_SHADERS: LazyLock<Mutex<(HashMap<u64, GraphicsPipelineCacheKey>, u32)>> =
         LazyLock::new(Mutex::default);
     if !*ENABLED {
@@ -4069,14 +4069,14 @@ impl PipelineCache {
     }
 
     fn native_mode() -> NativePendingMode {
-        // EDEN_NX2_ASYNC_DISCARD=1: skip native work whose pipeline is still building instead of
+        // NX2EMU_ASYNC_DISCARD=1: skip native work whose pipeline is still building instead of
         // waiting for it (experimental; the draw may be missing for a frame or more).
         // Reads it once and logs when it is on.
         static DISCARD_NATIVE: LazyLock<bool> = LazyLock::new(|| {
             let enabled =
-                std::env::var("EDEN_NX2_ASYNC_DISCARD").is_ok_and(|value| value.starts_with('1'));
+                std::env::var("NX2EMU_ASYNC_DISCARD").is_ok_and(|value| value.starts_with('1'));
             if enabled {
-                log_info!("EDEN_NX2_ASYNC_DISCARD: native draws skip unbuilt pipelines");
+                log_info!("NX2EMU_ASYNC_DISCARD: native draws skip unbuilt pipelines");
             }
             enabled
         });

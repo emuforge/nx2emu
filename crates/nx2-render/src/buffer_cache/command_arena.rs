@@ -6,7 +6,7 @@
 use std::mem::{MaybeUninit, align_of, size_of};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Commands recorded by value, played in order later (EDEN_NX2_BUFFER_ARENA). Each record is a
+/// Commands recorded by value, played in order later (NX2EMU_BUFFER_ARENA). Each record is a
 /// header, a trivially copyable body and an optional array, 8-byte aligned. `clear` keeps the
 /// storage, so a steady stream of records allocates nothing.
 #[derive(Default)]

@@ -849,7 +849,7 @@ fn get_process_memory_usage() -> (u64, u64, u64) {
 }
 
 /// One line each for the process's memory, and VMA's heaps and memory types against what the driver reports
-/// (EDEN_NX2_MEM_TRACE).
+/// (NX2EMU_MEM_TRACE).
 pub fn describe_memory(device: &Device) -> Vec<String> {
     let mut lines = Vec::new();
     let (commit, working_set, private_working_set) = get_process_memory_usage();

@@ -99,7 +99,7 @@ loop backed by `tools/profile-play.sh`:
 
 1. **Build the standard release binary:** `cargo build --release --bin nx2emu`.
 2. **Launch with profiling hooked in:** run `tools/profile-play.sh path/to/game.nx --out DIR`.
-   This wraps the release binary with `NX2EMU_TIMES` (frame timestamps), `EDEN_NX2_GPU_PROFILE=1`
+   This wraps the release binary with `NX2EMU_TIMES` (frame timestamps), `NX2EMU_GPU_PROFILE=1`
    (scheduler submits, render pass end callers, follower drains, fence decisions, split waits, and
    pipeline build summaries; zero cost when unset), live per-thread CPU sampling (`top -H`), host
    GPU metrics (`nvidia-smi`), and `perf record`. Pass `--frame-trace` only when per-pass GPU

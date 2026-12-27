@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 /// - `depth_enabled`: the depth test is on for the draw. For a native draw also: it writes color
 ///   only into render targets first written in an earlier frame.
 /// - `index_count`, `vertex_count`: of the draw.
-/// - `discard_native`: allow skipping depth-tested native draws (`EDEN_NX2_ASYNC_DISCARD=1`).
+/// - `discard_native`: allow skipping depth-tested native draws (`NX2EMU_ASYNC_DISCARD=1`).
 #[must_use]
 pub const fn can_discard_pending_draw(
     native: bool,
@@ -21,7 +21,7 @@ pub const fn can_discard_pending_draw(
     discard_native: bool,
 ) -> bool {
     // Native draws can produce persistent resources, even with depth enabled. They are only
-    // skipped when the user opts in (EDEN_NX2_ASYNC_DISCARD=1), trading a possible missing
+    // skipped when the user opts in (NX2EMU_ASYNC_DISCARD=1), trading a possible missing
     // effect for no stall while a new pipeline builds.
     if native {
         // Eglantine #785 (7a940ca19d): Star Fox builds persistent font atlases with no
@@ -86,7 +86,7 @@ pub enum NativeDrawAction {
     Skip,
 }
 
-/// - `mode`: Wait, Bounded or Skip (`EDEN_NX2_ASYNC_DISCARD=1` passes Skip).
+/// - `mode`: Wait, Bounded or Skip (`NX2EMU_ASYNC_DISCARD=1` passes Skip).
 /// - `can_discard`: the legacy heuristic allows skipping this draw.
 /// - `budget_left_us`: microseconds left of this frame's wait budget.
 #[must_use]

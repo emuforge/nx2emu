@@ -281,7 +281,7 @@ impl QueryCacheBase {
         false
     }
 
-    /// EDEN_NX2_RENDER_QUERY_FLUSH_E: a report whose value is still to land, from before it is
+    /// NX2EMU_RENDER_QUERY_FLUSH_E: a report whose value is still to land, from before it is
     /// recorded until its operation wrote or discarded it.
     pub fn note_pending_report(&self, addr: DAddr) {
         self.pending_reports.note_pending_report(addr);

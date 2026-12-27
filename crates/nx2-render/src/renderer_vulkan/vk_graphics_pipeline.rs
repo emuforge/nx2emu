@@ -8,7 +8,7 @@
 //! Left out:
 //! - `ConfigureBack`, `ConfigureRender`, `CanUnlend`, `BackHalf` and their caches and masks (vk_graphics_pipeline.cpp:736-873
 //!   in part, 1206-2246), and the deferred bindings (`RecordPreparedBinding`, 3863-3890 in part, 3894-3896):
-//!   only the recorders of EDEN_NX2_SPLIT use them.
+//!   only the recorders of NX2EMU_SPLIT use them.
 //! - `OcarinaFsrLodBias` (3253), one game's setting.
 //! - `HandleTableNotes` (2639-2648), the shader dumps.
 //! - The zones of `Nx2Profile` with the counts that only they report (2556, 2700-2715, 2791), `BufferArena::SideScope`,
@@ -179,11 +179,11 @@ impl Hash for GraphicsPipelineCacheKey {
     }
 }
 
-/// EDEN_NX2_DRAW_REUSE_PROBE=1: how many draws repeat the previous frame's slowly changing state,
+/// NX2EMU_DRAW_REUSE_PROBE=1: how many draws repeat the previous frame's slowly changing state,
 /// and what preparing them costs (`RasterizerVulkan::note_draw_reuse`).
 #[must_use]
 pub fn draw_reuse_probe_enabled() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| starts_with_1("EDEN_NX2_DRAW_REUSE_PROBE"));
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| starts_with_1("NX2EMU_DRAW_REUSE_PROBE"));
     *ENABLED
 }
 
@@ -725,18 +725,18 @@ impl Spec {
 
 static HOLD_TIME_NS: AtomicU64 = AtomicU64::new(0);
 
-/// EDEN_NX2_TEXTURE_MEMO_VERIFY=1, read once: draws resolved from a memo are also resolved in full
+/// NX2EMU_TEXTURE_MEMO_VERIFY=1, read once: draws resolved from a memo are also resolved in full
 /// and compared.
 fn texture_memo_verify() -> bool {
-    static VERIFY: LazyLock<bool> = LazyLock::new(|| starts_with_1("EDEN_NX2_TEXTURE_MEMO_VERIFY"));
+    static VERIFY: LazyLock<bool> = LazyLock::new(|| starts_with_1("NX2EMU_TEXTURE_MEMO_VERIFY"));
     *VERIFY
 }
 
-/// EDEN_NX2_DELTA_DESCRIPTORS_VERIFY=1: delta draws resolve their image descriptors as before and
+/// NX2EMU_DELTA_DESCRIPTORS_VERIFY=1: delta draws resolve their image descriptors as before and
 /// compare them with the kept ones.
 fn delta_descriptors_verify() -> bool {
     static VERIFY: LazyLock<bool> =
-        LazyLock::new(|| starts_with_1("EDEN_NX2_DELTA_DESCRIPTORS_VERIFY"));
+        LazyLock::new(|| starts_with_1("NX2EMU_DELTA_DESCRIPTORS_VERIFY"));
     *VERIFY
 }
 
@@ -4230,7 +4230,7 @@ impl GraphicsPipeline {
         self.current_separate_set.is_some()
     }
 
-    /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
+    /// NX2EMU_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
     pub fn check_vertex_reads(
         &self,
         scheduler: &mut Scheduler,
@@ -5813,7 +5813,7 @@ fn same_images(lhs: &[vk::DescriptorImageInfo], rhs: &[vk::DescriptorImageInfo])
     lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(lhs, rhs)| same_image(lhs, rhs))
 }
 
-/// The entries kept before a delta draw resolved its views again (EDEN_NX2_DELTA_DESCRIPTORS_VERIFY)
+/// The entries kept before a delta draw resolved its views again (NX2EMU_DELTA_DESCRIPTORS_VERIFY)
 struct KeptImages {
     entries: Vec<DescriptorUpdateEntry>,
     ranges: [(u32, u32); NUM_STAGES],
@@ -5851,7 +5851,7 @@ impl GraphicsPipeline {
         let mut views_it = &*delta_views;
         let mut fragment_entry = 0;
         // Push the entries kept for delta_views instead of resolving every view and sampler again;
-        // with EDEN_NX2_DELTA_DESCRIPTORS_VERIFY resolve them and compare.
+        // with NX2EMU_DELTA_DESCRIPTORS_VERIFY resolve them and compare.
         let kept_usable =
             self.kept_images_valid && self.kept_scale_epoch == context.texture_cache.scale_epoch();
         self.current_separate_set = self.delta_separate_set.upgrade();
@@ -5965,7 +5965,7 @@ impl GraphicsPipeline {
         )
     }
 
-    /// EDEN_NX2_DELTA_DESCRIPTORS_VERIFY: whether the draw pushed what the draw before it kept
+    /// NX2EMU_DELTA_DESCRIPTORS_VERIFY: whether the draw pushed what the draw before it kept
     fn verify_kept_images(&self, kept: &KeptImages) {
         let separate_matches = kept.separate.as_ref().is_none_or(|separate| {
             self.current_separate_set

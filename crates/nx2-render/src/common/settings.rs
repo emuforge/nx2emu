@@ -214,11 +214,11 @@ pub fn reactive_flushing() -> bool {
 }
 
 /// `Settings::IsGPULevelHigh()`: defaults to `GpuAccuracy::High` (from `Settings::gpu_accuracy`),
-/// with `EDEN_NX2_GPU_LEVEL_HIGH=0|1` acting as an optional environment override.
+/// with `NX2EMU_GPU_LEVEL_HIGH=0|1` acting as an optional environment override.
 #[inline]
 pub fn is_gpu_level_high() -> bool {
     static ENV_OVERRIDE: LazyLock<Option<bool>> = LazyLock::new(|| {
-        std::env::var("EDEN_NX2_GPU_LEVEL_HIGH")
+        std::env::var("NX2EMU_GPU_LEVEL_HIGH")
             .ok()
             .filter(|value| !value.is_empty())
             .map(|value| !value.starts_with('0'))

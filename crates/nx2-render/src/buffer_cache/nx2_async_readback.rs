@@ -1,7 +1,7 @@
 //! `video_core/nx2_async_readback` (.h) and `video_core/rasterizer_download_area` (.h) of Lichii.
 //!
-//! The per-second totals of EDEN_NX2_GPU_PROFILE and the checks of EDEN_NX2_READ_CHECK and
-//! EDEN_NX2_DMA_READ_VERIFY are not here.
+//! The per-second totals of NX2EMU_GPU_PROFILE and the checks of NX2EMU_READ_CHECK and
+//! NX2EMU_DMA_READ_VERIFY are not here.
 //!
 //! SPDX-License-Identifier: GPL-3.0-or-later
 

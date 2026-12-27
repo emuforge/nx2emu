@@ -27,14 +27,14 @@ struct State<Image, Key> {
     cap: u64,
 }
 
-/// The pool behind EDEN_NX2_IMAGE_POOL: host images of destroyed cache images, kept for a few
+/// The pool behind NX2EMU_IMAGE_POOL: host images of destroyed cache images, kept for a few
 /// seconds so that a new image with the same key can take one instead of being made. Generic over
 /// the image (moved, destroyed by its destructor).
 ///
 /// The byte counters always equal the bytes of the entries they count.
 pub struct ImagePool<Image, Key> {
     state: Mutex<State<Image, Key>>,
-    /// EDEN_NX2_IMAGE_POOL_MIB fixes the cap; else the texture cache sets it (set_image_pool_cap).
+    /// NX2EMU_IMAGE_POOL_MIB fixes the cap; else the texture cache sets it (set_image_pool_cap).
     fixed_cap: u64,
 }
 

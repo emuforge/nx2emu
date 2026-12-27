@@ -2,7 +2,7 @@
 //!
 //! `BufferArena::Collecting()` is false without the split, so the copies are recorded on the
 //! scheduler, which plays what the arena queued first, and an owed word waits for a tick. The
-//! statistics and checks of EDEN_NX2_LIST_INDIRECT_CHECK are not here.
+//! statistics and checks of NX2EMU_LIST_INDIRECT_CHECK are not here.
 //!
 //! SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 //! SPDX-License-Identifier: GPL-3.0-or-later

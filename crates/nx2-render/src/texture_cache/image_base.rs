@@ -151,7 +151,7 @@ pub struct ImageBase {
     pub channel: usize,
     pub address_space: usize,
 
-    /// The host image came from the image pool (EDEN_NX2_IMAGE_POOL) and still holds its previous
+    /// The host image came from the image pool (NX2EMU_IMAGE_POOL) and still holds its previous
     /// user's contents: cleared at the image's first definition (its first refresh, or the join's
     /// clear or copies that write it whole). A refresh whose definition throws keeps it set.
     pub recycled: bool,

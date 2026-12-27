@@ -8,7 +8,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Left out: the third thread (`EDEN_NX2_RENDER_THREAD`), macros that the back runs (`FrontRunOnBack`), and the values that the
+// Left out: the third thread (`NX2EMU_RENDER_THREAD`), macros that the back runs (`FrontRunOnBack`), and the values that the
 // front knows of releases of compute launches: the back says them with [`crate::nx2::Semaphores::promise`].
 
 mod back;
@@ -410,7 +410,7 @@ impl Split {
     }
 }
 
-/// `EDEN_NX2_SPLIT=0`: one thread does all of the work. For comparing the two.
+/// `NX2EMU_SPLIT=0`: one thread does all of the work. For comparing the two.
 pub(crate) fn is_wanted() -> bool {
-    !std::env::var("EDEN_NX2_SPLIT").is_ok_and(|value| value == "0")
+    !std::env::var("NX2EMU_SPLIT").is_ok_and(|value| value == "0")
 }

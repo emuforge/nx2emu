@@ -526,9 +526,9 @@ impl Instance {
         // DO NOT TOUCH, breaks RNDA3!!
         // Don't know why, but gloom + yellow line glitch appears
         let application_info = vk::ApplicationInfo::default()
-            .application_name(c"yuzu Emulator")
+            .application_name(c"nx2emu")
             .application_version(vk::make_api_version(0, 1, 3, 0))
-            .engine_name(c"yuzu Emulator")
+            .engine_name(c"nx2emu")
             .engine_version(vk::make_api_version(0, 1, 3, 0))
             .api_version(vk::API_VERSION_1_3);
         let layers: Vec<_> = layers.iter().map(|name| name.as_ptr()).collect();
@@ -2284,7 +2284,7 @@ pub fn get_driver_name(driver: &vk::PhysicalDeviceDriverProperties<'_>) -> Strin
 }
 
 /// Lichii: `video_core/vulkan_common/vulkan_instance.h`, `vulkan_instance.cpp`. Left out: what Streamline asks for (DLSS), and
-/// the address map (`EDEN_NX2_FAULT_MAP`).
+/// the address map (`NX2EMU_FAULT_MAP`).
 pub mod vulkan_instance {
     use super::*;
 

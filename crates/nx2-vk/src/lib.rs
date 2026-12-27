@@ -1708,8 +1708,7 @@ impl Inner {
         }
         if texture.tiles.old {
             self.say(
-                "graphics card: textures have the first Switch's order inside of GOBs, as Lichii reads the headers"
-                    .to_owned(),
+                "graphics card: textures use Switch 1 GOB order from header metadata".to_owned(),
             );
         }
         let Some(place) = self.place(state, texture.at, &shape) else {

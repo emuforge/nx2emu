@@ -778,7 +778,7 @@ pub(crate) fn try_read_list_copy_direct(
     };
     if entry.draw_written {
         static ALWAYS_DRAIN: OnceLock<bool> = OnceLock::new();
-        if *ALWAYS_DRAIN.get_or_init(|| std::env::var_os("EDEN_NX2_CMDPAGE_DRAIN").is_some()) {
+        if *ALWAYS_DRAIN.get_or_init(|| std::env::var_os("NX2EMU_CMDPAGE_DRAIN").is_some()) {
             return Some(Nx2ListRead::Unknown);
         }
         if !past_sync {
@@ -990,7 +990,7 @@ pub struct BufferCache {
     pub(super) last_graphics_ssbo_deletions: u64,
     pub(super) draw_generation: u64,
 
-    /// EDEN_NX2_UBO_KEEP_VERIFY=1: binds what a keep would skip the original way and logs where
+    /// NX2EMU_UBO_KEEP_VERIFY=1: binds what a keep would skip the original way and logs where
     /// guest memory changed.
     pub(super) ubo_keep_verify: bool,
     pub(super) uniform_keep: UniformKeep,
@@ -1926,12 +1926,12 @@ impl BufferCache {
     /// Whether GPU-written buffer ranges are copied back to guest memory at the next fence;
     /// otherwise only when something flushes them (as upstream yuzu below High GPU accuracy). Not
     /// for Switch 2 titles, whose CPU rarely reads GPU-written memory, while the copies of every
-    /// fence cost bandwidth and hold the cache. EDEN_NX2_BUFFER_DOWNLOADS=0/1 forces it.
+    /// fence cost bandwidth and hold the cache. NX2EMU_BUFFER_DOWNLOADS=0/1 forces it.
     #[must_use]
     pub(super) fn async_buffer_downloads(&self) -> bool {
         static FORCED: OnceLock<Option<bool>> = OnceLock::new();
         let forced = *FORCED.get_or_init(|| {
-            std::env::var("EDEN_NX2_BUFFER_DOWNLOADS").ok().map(|value| !value.starts_with('0'))
+            std::env::var("NX2EMU_BUFFER_DOWNLOADS").ok().map(|value| !value.starts_with('0'))
         });
         forced.unwrap_or(!self.has_channel())
     }
@@ -1979,7 +1979,7 @@ impl BufferCache {
     pub(super) fn queue_fence_download(&mut self, device_addr: DAddr, size: u64) {
         static EXACT: OnceLock<bool> = OnceLock::new();
         let exact = *EXACT.get_or_init(|| {
-            !std::env::var("EDEN_NX2_EXACT_PREFLUSH").is_ok_and(|value| value.starts_with('0'))
+            !std::env::var("NX2EMU_EXACT_PREFLUSH").is_ok_and(|value| value.starts_with('0'))
         });
         if self.async_buffer_downloads() {
             self.uncommitted_gpu_modified_ranges.add(device_addr, size);
@@ -2072,7 +2072,7 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
         last_graphics_ssbo_channel: UNSET_CHANNEL,
         last_graphics_ssbo_deletions: !0,
         draw_generation: 1,
-        ubo_keep_verify: std::env::var("EDEN_NX2_UBO_KEEP_VERIFY")
+        ubo_keep_verify: std::env::var("NX2EMU_UBO_KEEP_VERIFY")
             .is_ok_and(|value| value.starts_with('1')),
         uniform_keep: UniformKeep::default(),
         upload_copies: Vec::new(),

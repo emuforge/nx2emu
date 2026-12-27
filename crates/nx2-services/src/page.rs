@@ -21,8 +21,8 @@ games and name the calls in the log, and a test fails when it is not current. To
 NX2_WRITE_DOCS=1 cargo test -p nx2-services page
 ```
 
-The numbers, names and layouts are from Lichii, and so are its marks \"(guessed)\". Nothing on this page was
-compared with a console.
+The numbers, names and layouts come from documented Switch/Switch 2 IPC interfaces; inferred entries are marked
+as guesses. Nothing on this page was compared with a console.
 
 | The answer | What it means |
 |---|---|

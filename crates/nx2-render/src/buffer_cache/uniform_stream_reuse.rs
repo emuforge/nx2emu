@@ -45,12 +45,12 @@ static REUSE_STATE: AtomicU8 = AtomicU8::new(0);
 #[cold]
 #[inline(never)]
 fn init_uniform_stream_reuse() -> bool {
-    let enabled = !std::env::var("EDEN_NX2_UBOREUSE").is_ok_and(|value| value.starts_with('0'));
+    let enabled = !std::env::var("NX2EMU_UBOREUSE").is_ok_and(|value| value.starts_with('0'));
     REUSE_STATE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
     enabled
 }
 
-/// EDEN_NX2_UBOREUSE=0 turns the reuse off (every small uniform buffer is copied, as before).
+/// NX2EMU_UBOREUSE=0 turns the reuse off (every small uniform buffer is copied, as before).
 #[inline(always)]
 #[must_use]
 pub fn uniform_stream_reuse_enabled() -> bool {
@@ -560,7 +560,7 @@ pub fn rebind_kept_uniform(
     true
 }
 
-/// EDEN_NX2_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last bind read
+/// NX2EMU_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last bind read
 /// from the range `rebind_kept_uniform` would reuse, with `verify_keeps` enabled.
 #[must_use]
 pub fn kept_uniform_holds(

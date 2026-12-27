@@ -56,7 +56,7 @@ pub fn name_spirv_program(code: &[u32], hash: u64) -> Vec<u32> {
     if at > code.len() {
         return code.to_vec();
     }
-    let text = format!("lichii {hash:016x}");
+    let text = format!("nx2emu {hash:016x}");
     // The literal string is nul-terminated and padded to whole words.
     let string_words = text.len() / 4 + 1;
     let mut instruction = vec![0u32; 1 + string_words];

@@ -129,16 +129,15 @@ pub mod dkb_frame_trace {
     }
 
     pub fn enabled() -> bool {
-        static ENABLED: LazyLock<bool> = LazyLock::new(|| is_one("EDEN_DKB_FRAME_TRACE"));
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| is_one("NX2EMU_FRAME_TRACE"));
         *ENABLED
     }
 
-    /// `EDEN_DKB_GPU_SITES=1` with `EDEN_DKB_FRAME_TRACE=1`: the Vulkan scheduler timestamps every recorded
+    /// `NX2EMU_GPU_SITES=1` with `NX2EMU_FRAME_TRACE=1`: the Vulkan scheduler timestamps every recorded
     /// command of the sampled frame for the `DKB gpu_sites` report. Off by default because thousands
     /// of timestamps make that frame slower.
     pub fn gpu_sites_enabled() -> bool {
-        static ENABLED: LazyLock<bool> =
-            LazyLock::new(|| enabled() && is_one("EDEN_DKB_GPU_SITES"));
+        static ENABLED: LazyLock<bool> = LazyLock::new(|| enabled() && is_one("NX2EMU_GPU_SITES"));
         *ENABLED
     }
 
@@ -666,7 +665,7 @@ impl WorkerState {
         submit_mutex: &Arc<Mutex<()>>,
     ) -> Self {
         // The submission timestamps also feed the performance overlay's GPU %, so they exist
-        // without EDEN_DKB_FRAME_TRACE; nothing is written to them until a sample is asked for.
+        // without NX2EMU_FRAME_TRACE; nothing is written to them until a sample is asked for.
         let physical = device.get_physical();
         let family = device.get_graphics_family() as usize;
         let mut this = Self {
@@ -719,11 +718,11 @@ impl WorkerState {
             && this.trace_timestamp_period > 0.0
         {
             if let Err(error) = this.create_trace_pools() {
-                log_warning!("DKB gpu_timestamp unavailable: {error}");
+                log_warning!("GPU timestamp unavailable: {error}");
             }
         } else if dkb_frame_trace::enabled() {
             log_info!(
-                "DKB gpu_timestamp unsupported: valid_bits={} period_ns={}",
+                "GPU timestamp unsupported: valid_bits={} period_ns={}",
                 this.trace_timestamp_bits,
                 this.trace_timestamp_period
             );
@@ -1030,7 +1029,7 @@ impl WorkerState {
         }
         segments.sort_by(|a, b| b.ms.total_cmp(&a.ms));
         log_info!(
-            "DKB gpu_passes renderer_frame={} passes={count}{} timed_ms={total_ms:.3}",
+            "Frame trace gpu_passes renderer_frame={} passes={count}{} timed_ms={total_ms:.3}",
             data.trace_sample_frame,
             if count == TRACE_MAX_PASSES { " (full)" } else { "" }
         );
@@ -1051,7 +1050,7 @@ impl WorkerState {
                 format!("pass {}x{}", pass.extent.width, pass.extent.height)
             };
             log_info!(
-                "DKB gpu_pass {ms:.3}ms submission={} {what} draws={} dispatches={} shaders={shaders} \
+                "Frame trace gpu_pass {ms:.3}ms submission={} {what} draws={} dispatches={} shaders={shaders} \
                  untracked_uses={}",
                 pass.submission,
                 pass.draws,
@@ -1114,7 +1113,7 @@ impl WorkerState {
             );
         }
         log_info!(
-            "DKB gpu_work renderer_frame={} timed={count} timed_sum_ms={total_ms:.3} slowest:{slowest}",
+            "Frame trace gpu_work renderer_frame={} timed={count} timed_sum_ms={total_ms:.3} slowest:{slowest}",
             data.trace_sample_frame
         );
     }
@@ -1210,7 +1209,7 @@ impl WorkerState {
         let mut sorted: Vec<(SiteKey, Totals)> = by_site.into_iter().collect();
         sorted.sort_by(|a, b| b.1.ms.total_cmp(&a.1.ms));
         log_info!(
-            "DKB gpu_sites renderer_frame={} markers={count}{} attributed_ms={total_ms:.3} sites={}",
+            "Frame trace gpu_sites renderer_frame={} markers={count}{} attributed_ms={total_ms:.3} sites={}",
             data.trace_sample_frame,
             if full { " (full)" } else { "" },
             sorted.len()
@@ -1218,7 +1217,7 @@ impl WorkerState {
         for ((file, line), totals) in sorted.iter().take(25) {
             let site = if *line == 0 { (*file).to_string() } else { format!("{file}:{line}") };
             log_info!(
-                "DKB gpu_site {:.3}ms {}x max {:.3}ms {site}",
+                "Frame trace gpu_site {:.3}ms {}x max {:.3}ms {site}",
                 totals.ms,
                 totals.count,
                 totals.max_ms
@@ -1270,7 +1269,7 @@ impl WorkerState {
             return false;
         }
         if result != vk::Result::SUCCESS {
-            log_warning!("DKB gpu_timestamp disabled: query result {}", result.as_raw());
+            log_warning!("GPU timestamp disabled: query result {}", result.as_raw());
             data.trace_gpu_failed = true;
             return false;
         }
@@ -1317,7 +1316,7 @@ impl WorkerState {
         };
         if dkb_frame_trace::enabled() {
             log_info!(
-                "DKB gpu_frame renderer_frame={} last_submission_tick={} gpu_frame_span_ms={span_ms:.3} \
+                "Frame trace gpu_frame renderer_frame={} last_submission_tick={} gpu_frame_span_ms={span_ms:.3} \
                  gpu_submission_sum_ms={total_ms:.3} gpu_busy_ms={busy_ms:.3} measured_submissions={} \
                  dropped_submissions={} valid_bits={bits} period_ns={}",
                 data.trace_sample_frame,
@@ -1337,7 +1336,7 @@ impl WorkerState {
                 .map(|shader| format!("s{}:{:016x}", shader.stage, shader.hash))
                 .collect();
             log_info!(
-                "DKB gpu_submission renderer_frame={} tick={} gpu_ms={duration_ms:.3} draw_attempts={} \
+                "Frame trace gpu_submission renderer_frame={} tick={} gpu_ms={duration_ms:.3} draw_attempts={} \
                  dispatch_attempts={} shaders={} untracked_uses={}",
                 data.trace_sample_frame,
                 work.tick,
@@ -1533,9 +1532,9 @@ pub type HoistedCommand = Box<dyn FnOnce(CommandBuffer) + Send>;
 type HoistSlot = Arc<Mutex<Vec<HoistedCommand>>>;
 
 /// `GpuSplit::RenderThreadOn()` (gpu_split.cpp:162): the setting `render_thread` (settings.h:795), which is on by default, or
-/// EDEN_NX2_RENDER_FOLLOWER. Without the split no such thread starts, and what is left of it is the buffer arena.
+/// NX2EMU_RENDER_FOLLOWER. Without the split no such thread starts, and what is left of it is the buffer arena.
 fn render_thread_on() -> bool {
-    render_switch("EDEN_NX2_RENDER_FOLLOWER")
+    render_switch("NX2EMU_RENDER_FOLLOWER")
 }
 
 /// `GpuSplit::RenderSwitch`: on unless the variable begins with 0
@@ -1636,7 +1635,7 @@ impl Scheduler {
             recording_chunk: 0,
             device: Arc::clone(device),
             render_recorders,
-            buffer_arena: render_recorders && render_switch("EDEN_NX2_BUFFER_ARENA"),
+            buffer_arena: render_recorders && render_switch("NX2EMU_BUFFER_ARENA"),
             arena_player: None,
             arena_pending: false,
             master_semaphore,
@@ -1816,7 +1815,7 @@ impl Scheduler {
     pub fn defer_flush(&mut self) -> bool {
         self.join_recorders();
         static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
-            std::env::var("EDEN_NX2_FENCE_FLUSH_US")
+            std::env::var("NX2EMU_FENCE_FLUSH_US")
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(500)
@@ -1852,7 +1851,7 @@ impl Scheduler {
             return None;
         }
         static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
-            std::env::var("EDEN_NX2_FENCE_FLUSH_US")
+            std::env::var("NX2EMU_FENCE_FLUSH_US")
                 .ok()
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(500)
@@ -1994,7 +1993,7 @@ impl Scheduler {
         lock(&self.work.execution_mutex)
     }
 
-    /// GPU thread, once per present: the frame-end mark this present gets. `EDEN_DKB_FRAME_TRACE`
+    /// GPU thread, once per present: the frame-end mark this present gets. `NX2EMU_FRAME_TRACE`
     /// marks every present; otherwise only the two presents after `request_gpu_busy_sample`.
     #[must_use]
     pub fn next_frame_mark(&mut self) -> FrameMark {
@@ -2646,7 +2645,7 @@ impl Scheduler {
         }
     }
 
-    /// `EDEN_DKB_GPU_SITES`: before each recorded command, a marker that timestamps it in
+    /// `NX2EMU_GPU_SITES`: before each recorded command, a marker that timestamps it in
     /// sampled submissions, so the frame's GPU time can be split by the code that recorded it.
     fn record_site_marker(&mut self, location: &'static Location<'static>) {
         let worker = self.worker_state();
@@ -2683,7 +2682,7 @@ impl Scheduler {
         }
     }
 
-    /// Send work to a separate thread; the caller's place labels it in `EDEN_DKB_GPU_SITES`'s `gpu_site` log.
+    /// Send work to a separate thread; the caller's place labels it in `NX2EMU_GPU_SITES`'s `gpu_site` log.
     #[track_caller]
     pub fn record<T>(&mut self, command: T)
     where
@@ -2937,7 +2936,7 @@ impl Scheduler {
             let mut rate = RATE.get();
             if rate.ready(end) {
                 log_info!(
-                    "DKB host_pace target_fps={target_fps} enabled={SPEED_LIMIT_ENABLED} may_flush={may_flush} \
+                    "Frame trace host_pace target_fps={target_fps} enabled={SPEED_LIMIT_ENABLED} may_flush={may_flush} \
                      cpu_wait_wall_ms={:.3} pace_requested_ms={trace_requested_ms:.3} \
                      sleep_requested_ms={trace_sleep_ms:.3} sleep_actual_wall_ms={trace_slept_ms:.3} \
                      pace_actual_wall_ms={:.3}",

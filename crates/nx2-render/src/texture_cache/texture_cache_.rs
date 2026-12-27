@@ -192,7 +192,7 @@ fn color_target_is_modified(
 /// - `0` / `off`: disabled (only BC7 and cube-arrays handled in `ImageInfo::from_tic`)
 /// - `1` / `standard`: standard hinted Maxwell-GOB formats with full native GPU provenance tracking
 /// - `all`: all single-sample block-linear hinted formats with native GPU provenance tracking
-/// Controlled by `EDEN_NX2_HINTED_MAXWELL_GOB` (defaults to `1` / standard).
+/// Controlled by `NX2EMU_HINTED_MAXWELL_GOB` (defaults to `1` / standard).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HintedMaxwellGobMode {
     Off,
@@ -202,7 +202,7 @@ enum HintedMaxwellGobMode {
 
 fn hinted_maxwell_gob_mode() -> HintedMaxwellGobMode {
     static MODE: std::sync::OnceLock<HintedMaxwellGobMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("EDEN_NX2_HINTED_MAXWELL_GOB").as_deref() {
+    *MODE.get_or_init(|| match std::env::var("NX2EMU_HINTED_MAXWELL_GOB").as_deref() {
         Ok("0") | Ok("off") | Ok("false") => HintedMaxwellGobMode::Off,
         Ok("all") | Ok("2") => HintedMaxwellGobMode::AllFormats,
         _ => HintedMaxwellGobMode::Standard,
@@ -1071,7 +1071,7 @@ impl TextureCache {
             pass.collect(self, runtime, 0);
         }
         pass.flush_write_backs(self, runtime);
-        // Host images kept for reuse (EDEN_NX2_IMAGE_POOL), after the collection: all of them when
+        // Host images kept for reuse (NX2EMU_IMAGE_POOL), after the collection: all of them when
         // memory runs out or stays critical. Past the expected budget (where a device with little
         // memory sits while the collector keeps up) the pool keeps at most half the room left under
         // critical: emptying it there would only make the next frame's images again.
@@ -2281,7 +2281,7 @@ impl TextureCache {
                 }
             }
             // The pool's host images are in the driver's usage: they are
-            // images, not other memory (EDEN_NX2_IMAGE_POOL).
+            // images, not other memory (NX2EMU_IMAGE_POOL).
             image_bytes += runtime.pooled_image_bytes();
             let other_memory = self.total_used_memory.saturating_sub(image_bytes);
             let heap_critical = heap_budget - reserved.min(heap_budget / 2);

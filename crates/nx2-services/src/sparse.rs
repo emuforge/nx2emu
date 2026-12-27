@@ -9,7 +9,7 @@
 // processor's thread must not. The system's memory has a lock of its own here, so a block takes its memory at once. What is
 // written to a block while there is no memory is lost, where Lichii keeps it; the next write asks again.
 //
-// Also left out: regions that are backed whole (EDEN_NX2_SPARSE_LAZY=0 and EDEN_NX2_GPU_ONLY_LAZY=0), what is there for
+// Also left out: regions that are backed whole (NX2EMU_SPARSE_LAZY=0 and NX2EMU_GPU_ONLY_LAZY=0), what is there for
 // single titles (nx2_gsv.h:1129-1142), the statistics (`tile_pages`, 1626-1643) and the hints for memory that is
 // not used (1746-1791). `ApplyGpuOnlyRequest`, which gets all but the maps of `is_whole_map` and what follows them, leaves out
 // every map (1465-1470), and what it keeps of tiles there (1471-1510, `RegionSharing`, `OwnBackingOf`, `DropGpuOnlyTiles`,

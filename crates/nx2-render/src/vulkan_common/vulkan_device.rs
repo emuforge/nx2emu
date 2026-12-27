@@ -6,8 +6,8 @@
 //! SPDX-License-Identifier: GPL-2.0-or-later
 //!
 //! Left out: what NVIDIA's DLSS, AMD's FSR 4 and the guest's HMMA on the host's matrices ask of a device, Nsight Aftermath,
-//! `GPU::Logging`, the address map (`EDEN_NX2_FAULT_MAP`), the patched Adreno driver on Android, `VK_KHR_present_id2` with
-//! `VK_KHR_present_wait2`, which `ash` 0.38 does not have, and the timing of memory calls for `EDEN_NX2_STUTTER_TRACE`.
+//! `GPU::Logging`, the address map (`NX2EMU_FAULT_MAP`), the patched Adreno driver on Android, `VK_KHR_present_id2` with
+//! `VK_KHR_present_wait2`, which `ash` 0.38 does not have, and the timing of memory calls for `NX2EMU_STUTTER_TRACE`.
 
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString, c_int, c_void};
@@ -965,7 +965,7 @@ pub struct DeviceInfo {
     valid_heap_memory: Vec<usize>,
     /// Largest device-local heap, where images live.
     main_heap: usize,
-    /// EDEN_NX2_VRAM_LIMIT_MIB for device-local heaps, 0 if unset.
+    /// NX2EMU_VRAM_LIMIT_MIB for device-local heaps, 0 if unset.
     heap_size_limit: u64,
     /// Size of main_heap, with heap_size_limit applied.
     main_heap_size: u64,
@@ -1059,7 +1059,7 @@ impl Device {
         let graphics_queue = logical.get_queue(info.graphics_family);
         let present_queue = logical.get_queue(info.present_family);
 
-        // EDEN_NX2_VRAM_LIMIT_MIB: VMA fails allocations past the limit, like a smaller card.
+        // NX2EMU_VRAM_LIMIT_MIB: VMA fails allocations past the limit, like a smaller card.
         let mut heap_size_limits = [vk::WHOLE_SIZE; vk::MAX_MEMORY_HEAPS];
         if info.heap_size_limit != 0 {
             let memory_properties = physical.get_memory_properties();
@@ -1177,10 +1177,10 @@ impl Device {
     }
 
     /// Ends the process when submitted GPU work stopped making progress without the driver reporting a loss
-    /// (EDEN_NX2_GPU_WATCHDOG). Makes no Vulkan calls.
+    /// (NX2EMU_GPU_WATCHDOG). Makes no Vulkan calls.
     pub fn report_unresponsive(&self) -> ! {
         claim_device_report();
-        log_error!("Closing: the GPU stopped making progress (EDEN_NX2_GPU_WATCHDOG)");
+        log_error!("Closing: the GPU stopped making progress (NX2EMU_GPU_WATCHDOG)");
         exit_now()
     }
 
@@ -2391,8 +2391,7 @@ impl DeviceInfo {
 
         // VK_KHR_cooperative_matrix (16x8x16 FP16 subgroup matrices for guest HMMA.16816.F16)
         {
-            let coop_enabled_env =
-                std::env::var("EDEN_NX2_COOPERATIVE_MATRIX").as_deref() != Ok("0");
+            let coop_enabled_env = std::env::var("NX2EMU_COOPERATIVE_MATRIX").as_deref() != Ok("0");
             let driver_id = properties.driver.driver_id;
             let emulated_amd = (driver_id == vk::DriverId::AMD_PROPRIETARY
                 || driver_id == vk::DriverId::AMD_OPEN_SOURCE)
@@ -2531,10 +2530,10 @@ impl DeviceInfo {
         features.mesh_shader.mesh_shader_queries = vk::FALSE;
         extensions.mesh_shader =
             on(features.mesh_shader.task_shader) && on(features.mesh_shader.mesh_shader);
-        // EDEN_NX2_FORCE_MESH_FALLBACK=1: leave VK_EXT_mesh_shader disabled, so task/mesh draws take the compute fallback a device
+        // NX2EMU_FORCE_MESH_FALLBACK=1: leave VK_EXT_mesh_shader disabled, so task/mesh draws take the compute fallback a device
         // without it uses.
-        if extensions.mesh_shader && std::env::var_os("EDEN_NX2_FORCE_MESH_FALLBACK").is_some() {
-            log_warning!("EDEN_NX2_FORCE_MESH_FALLBACK: VK_EXT_mesh_shader disabled");
+        if extensions.mesh_shader && std::env::var_os("NX2EMU_FORCE_MESH_FALLBACK").is_some() {
+            log_warning!("NX2EMU_FORCE_MESH_FALLBACK: VK_EXT_mesh_shader disabled");
             extensions.mesh_shader = false;
         }
         // Native task/mesh draws hang RDNA2 GPUs, while the compute fallback runs there. RADV faults the TCP at one fixed address
@@ -2736,16 +2735,16 @@ impl DeviceInfo {
         self.device_access_memory = 0;
         let mut device_initial_usage = 0;
         let mut local_memory = 0;
-        // EDEN_NX2_VRAM_LIMIT_MIB=<n>: treat every device-local heap as n MiB (small card tests).
-        if let Ok(value) = std::env::var("EDEN_NX2_VRAM_LIMIT_MIB") {
+        // NX2EMU_VRAM_LIMIT_MIB=<n>: treat every device-local heap as n MiB (small card tests).
+        if let Ok(value) = std::env::var("NX2EMU_VRAM_LIMIT_MIB") {
             self.heap_size_limit = value.parse::<u64>().unwrap_or(0) << 20;
             if self.heap_size_limit != 0 {
                 log_info!(
-                    "EDEN_NX2_VRAM_LIMIT_MIB: device-local heaps limited to {} MiB",
+                    "NX2EMU_VRAM_LIMIT_MIB: device-local heaps limited to {} MiB",
                     self.heap_size_limit >> 20
                 );
             } else {
-                log_warning!("EDEN_NX2_VRAM_LIMIT_MIB={value} is not a size in MiB, ignored");
+                log_warning!("NX2EMU_VRAM_LIMIT_MIB={value} is not a size in MiB, ignored");
             }
         }
         let heap_size_limit = self.heap_size_limit;
@@ -3039,11 +3038,11 @@ impl DeviceInfo {
 
     /// Whether images with no memory bound may be sampled and used as attachments. AMD's drivers fault on it (the GPU hangs
     /// shortly after the first such draw), so large images there are backed normally. RADV is counted in until someone shows it
-    /// doesn't need it. EDEN_NX2_SPARSE_UNBACKED=1 allows unbound images on any driver, =0 on none.
+    /// doesn't need it. NX2EMU_SPARSE_UNBACKED=1 allows unbound images on any driver, =0 on none.
     pub fn can_use_unbacked_sparse_images(&self) -> bool {
         static FORCED: OnceLock<Option<bool>> = OnceLock::new();
         let forced = FORCED.get_or_init(|| {
-            match std::env::var("EDEN_NX2_SPARSE_UNBACKED").ok()?.as_bytes().first()? {
+            match std::env::var("NX2EMU_SPARSE_UNBACKED").ok()?.as_bytes().first()? {
                 b'0' => Some(false),
                 b'1' => Some(true),
                 _ => None,
@@ -3254,12 +3253,12 @@ impl DeviceInfo {
         &self.properties.descriptor_buffer
     }
 
-    /// Returns true if formatless image load is supported. EDEN_NX2_NO_FORMATLESS_READS=1 turns it off, so the path of devices
+    /// Returns true if formatless image load is supported. NX2EMU_NO_FORMATLESS_READS=1 turns it off, so the path of devices
     /// without it (Kepler) runs anywhere, lavapipe included.
     pub fn is_formatless_image_load_supported(&self) -> bool {
         static DISABLED: OnceLock<bool> = OnceLock::new();
         let disabled =
-            *DISABLED.get_or_init(|| std::env::var_os("EDEN_NX2_NO_FORMATLESS_READS").is_some());
+            *DISABLED.get_or_init(|| std::env::var_os("NX2EMU_NO_FORMATLESS_READS").is_some());
         on(self.features.features.shader_storage_image_read_without_format) && !disabled
     }
 
@@ -3545,7 +3544,7 @@ impl DeviceInfo {
         self.device_access_memory
     }
 
-    /// Size of the largest device-local heap (with EDEN_NX2_VRAM_LIMIT_MIB applied). Unlike GetDeviceLocalMemory() this is the
+    /// Size of the largest device-local heap (with NX2EMU_VRAM_LIMIT_MIB applied). Unlike GetDeviceLocalMemory() this is the
     /// card's memory, not a budget with a reserve taken off.
     pub fn get_device_local_heap_size(&self) -> u64 {
         self.main_heap_size

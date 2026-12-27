@@ -10,7 +10,7 @@
 //! - `BuildsUnoptimized` (336-338, pipeline_optimization.h), two shaders of one game on AMD's driver.
 //! - `HandleTableNotes` (648-655) and `RecordingSampledTextures` (686), diagnostics of the shader dumps and frame dumps.
 //! - `ConfigureBack`, `ConfigureRender`, `CanUnlend` and the handle constant buffer ranges (226-281, 830-1044), which only
-//!   EDEN_NX2_SPLIT uses.
+//!   NX2EMU_SPLIT uses.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -861,7 +861,7 @@ impl ComputePipeline {
         &self.sampled_images
     }
 
-    /// Advances the frame window of EDEN_NX2_UPSCALER_TRACE, which is left out
+    /// Advances the frame window of NX2EMU_UPSCALER_TRACE, which is left out
     pub const fn tick_upscaler_trace() {}
 
     /// Whether no build of this pipeline is left queued on a worker thread, which holds it

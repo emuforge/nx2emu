@@ -646,7 +646,7 @@ impl Worker {
             self.settle();
             while self.show() {}
         }
-        if std::env::var("EDEN_NX2_GPU_PROFILE")
+        if std::env::var("NX2EMU_GPU_PROFILE")
             .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
         {
             self.gpu.shared.catch_up();
