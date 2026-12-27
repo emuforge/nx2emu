@@ -2531,13 +2531,11 @@ impl RasterizerVulkan {
                     Some(&wake_flag),
                     || {
                         // Flush any deferred submission or urgent fence release before parking
-                        // (`SetRenderFlushHook`, Lichii `gpu_split.h:964`), eliminating
-                        // "both sleep, and the card has work somebody waits for".
+                        // (`SetRenderFlushHook`, Lichii `gpu_split.h:964`), returning any remaining
+                        // deferred-flush deadline so `GPURender` never sleeps past a queued flush.
                         // SAFETY: `service_render_wake_idle` holds `render_wake_lock` and checks
                         // `render_flush_active` so it never races with `GPUBack` lent operations.
-                        unsafe {
-                            (*ptr.0).service_render_wake_idle(true);
-                        }
+                        unsafe { (*ptr.0).service_render_wake_idle(true) }
                     },
                     |entry| {
                         if let Entry::Packet(slot) = entry {
@@ -3220,23 +3218,24 @@ impl RasterizerVulkan {
         });
     }
 
-    fn service_render_wake_idle(&mut self, before_sleep: bool) {
+    fn service_render_wake_idle(&mut self, before_sleep: bool) -> Option<Duration> {
         if !self.render_flush_active.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         if before_sleep
             && !self.scheduler.has_flush_pending()
             && !self.urgent_flush_requested.load(Ordering::Relaxed)
             && !self.urgent_fence_release.load(Ordering::Relaxed)
         {
-            return;
+            return None;
         }
         let wake_lock = Arc::clone(&self.render_wake_lock);
         let _guard = wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.render_flush_active.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         self.service_render_wake(before_sleep);
+        before_sleep.then(|| self.scheduler.deferred_flush_remaining()).flatten()
     }
 
     fn service_render_wake(&mut self, before_sleep: bool) {

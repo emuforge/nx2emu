@@ -20,10 +20,9 @@ use crate::renderer::View;
 
 /// How long the back sleeps at most while a deferred command list read awaits a GPU tick.
 const LOOK_AGAIN: Duration = Duration::from_micros(50);
-/// How long the back sleeps at most when only pending fences remain (`GPUFencingThread` wakes
-/// `GPURender` and signals timeline completions directly, so sub-millisecond timer wakeups on
-/// `draws` only burn context switches).
-const FENCE_LOOK_AGAIN: Duration = Duration::from_millis(2);
+/// How long the back sleeps at most when only pending fences remain (GPUFencingThread wakes
+/// GPURender on completion, so 50 us polling is unnecessary).
+const FENCE_LOOK_AGAIN: Duration = Duration::from_micros(250);
 
 /// The words of a list, once they are known. `None` in it is that the copy from when the list was handed in is right.
 pub(crate) type ListSlot = Arc<Mutex<Option<Option<ListWords>>>>;

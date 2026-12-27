@@ -97,12 +97,27 @@ impl WakeSignal {
         self.sleeping.store(false, Ordering::Relaxed);
     }
 
-    /// Parks once if `ready()` is still false after marking sleeping.
-    fn park_once_unless(&self, mut ready: impl FnMut() -> bool) {
+    /// Parks once if `ready()` is still false after marking sleeping, waking early on `timeout`
+    /// when a deferred flush deadline is pending so the consumer can never sleep past it.
+    fn park_once_unless(&self, timeout: Option<Duration>, mut ready: impl FnMut() -> bool) {
         let mut guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.sleeping.store(true, Ordering::SeqCst);
+        let deadline = timeout.map(|dur| Instant::now() + dur);
         while self.sleeping.load(Ordering::Relaxed) && !ready() {
-            guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, result) =
+                    self.cv.wait_timeout(guard, remaining).unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+                if result.timed_out() {
+                    break;
+                }
+            } else {
+                guard = self.cv.wait(guard).unwrap_or_else(PoisonError::into_inner);
+            }
         }
         self.sleeping.store(false, Ordering::Relaxed);
     }
@@ -507,7 +522,7 @@ impl<P, L> Receiver<P, L> {
     pub fn play_next(
         &mut self,
         wake_flag: Option<&AtomicBool>,
-        mut before_sleep: impl FnMut(),
+        mut before_sleep: impl FnMut() -> Option<Duration>,
         mut on_entry: impl FnMut(Entry<'_, P, L>),
     ) -> Kind {
         loop {
@@ -587,7 +602,11 @@ impl<P, L> Receiver<P, L> {
         self.out_of_order
     }
 
-    fn render_wait(&self, wake_flag: Option<&AtomicBool>, before_sleep: &mut impl FnMut()) -> bool {
+    fn render_wait(
+        &self,
+        wake_flag: Option<&AtomicBool>,
+        before_sleep: &mut impl FnMut() -> Option<Duration>,
+    ) -> bool {
         let is_ready = || {
             self.shared.sent.0.load(Ordering::Relaxed) != self.read_at
                 || wake_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
@@ -596,8 +615,12 @@ impl<P, L> Receiver<P, L> {
             return wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
                 && self.shared.sent.0.load(Ordering::Acquire) == self.read_at;
         }
-        before_sleep();
-        self.shared.r_wake.park_once_unless(|| {
+        let timeout = before_sleep();
+        if timeout == Some(Duration::ZERO) {
+            return wake_flag.is_some_and(|flag| flag.load(Ordering::Acquire))
+                && self.shared.sent.0.load(Ordering::Acquire) == self.read_at;
+        }
+        self.shared.r_wake.park_once_unless(timeout, || {
             self.shared.sent.0.load(Ordering::SeqCst) != self.read_at
                 || wake_flag.is_some_and(|flag| flag.load(Ordering::SeqCst))
         });
@@ -619,7 +642,7 @@ mod tests {
             loop {
                 let kind = rx.play_next(
                     None,
-                    || {},
+                    || None,
                     |entry| match entry {
                         Entry::Packet(pkt) => log.extend_from_slice(pkt),
                         Entry::Lent(val) => log.push(val),
@@ -669,7 +692,7 @@ mod tests {
                 loop {
                     let kind = rx.play_next(
                         None,
-                        || {},
+                        || None,
                         |entry| match entry {
                             Entry::Packet(val) => sum += u64::from(*val),
                             Entry::Lent(val) => sum += u64::from(val),
@@ -708,7 +731,7 @@ mod tests {
             loop {
                 let kind = rx.play_next(
                     None,
-                    || {},
+                    || None,
                     |entry| match entry {
                         Entry::Packet(val) => {
                             sum += u64::from(*val);
@@ -756,5 +779,52 @@ mod tests {
         tx.wait();
         tx.stop();
         assert_eq!(worker.join().unwrap(), (expected_sum, expected_count));
+    }
+
+    #[test]
+    fn follower_before_sleep_timeout_wakes_for_deferred_flush() {
+        let (mut tx, mut rx) =
+            follower::<u32, u32>(Config { slots: 8, ahead: true, ..Config::default() });
+        let flushed = Arc::new(AtomicBool::new(false));
+        let flushed_worker = Arc::clone(&flushed);
+        let worker = std::thread::spawn(move || {
+            let due_at: std::cell::Cell<Option<Instant>> = std::cell::Cell::new(None);
+            loop {
+                let kind = rx.play_next(
+                    None,
+                    || {
+                        let deadline = due_at.get()?;
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            flushed_worker.store(true, Ordering::Release);
+                            due_at.set(None);
+                            None
+                        } else {
+                            Some(rem)
+                        }
+                    },
+                    |entry| {
+                        if let Entry::Packet(_) = entry {
+                            due_at.set(Some(Instant::now() + Duration::from_millis(2)));
+                        }
+                    },
+                );
+                if kind == Kind::Stop {
+                    break;
+                }
+            }
+        });
+
+        tx.post(1, 42);
+        let start = Instant::now();
+        while !flushed.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "GPURender stayed parked past deferred flush deadline"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tx.stop();
+        worker.join().unwrap();
     }
 }

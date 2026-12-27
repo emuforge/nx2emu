@@ -1843,12 +1843,13 @@ impl Scheduler {
         }
     }
 
-    /// Whether a deferred submission exists and its batching window has elapsed.
+    /// Remaining duration before a pending deferred submission becomes due, or `None` when no
+    /// deferred submission is queued (`Some(Duration::ZERO)` when already due).
     #[inline]
     #[must_use]
-    pub fn is_deferred_flush_due(&self) -> bool {
+    pub fn deferred_flush_remaining(&self) -> Option<Duration> {
         if !self.flush_pending.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
             std::env::var("EDEN_NX2_FENCE_FLUSH_US")
@@ -1857,10 +1858,21 @@ impl Scheduler {
                 .unwrap_or(500)
         });
         let interval_us = *INTERVAL_US;
-        interval_us <= 0
-            || self
-                .last_flush
-                .is_none_or(|last| last.elapsed() >= Duration::from_micros(interval_us as u64))
+        if interval_us <= 0 {
+            return Some(Duration::ZERO);
+        }
+        let target = Duration::from_micros(interval_us as u64);
+        Some(match self.last_flush {
+            None => Duration::ZERO,
+            Some(last) => target.saturating_sub(last.elapsed()),
+        })
+    }
+
+    /// Whether a deferred submission exists and its batching window has elapsed.
+    #[inline]
+    #[must_use]
+    pub fn is_deferred_flush_due(&self) -> bool {
+        self.deferred_flush_remaining() == Some(Duration::ZERO)
     }
 
     /// Submits deferred work only if the deferred batching window has elapsed.
@@ -1877,8 +1889,8 @@ impl Scheduler {
     /// outside a render pass. Called by the recording thread before starting a draw or dispatch,
     /// or after recording list copies.
     pub fn idle_gpu_awaits_work(&mut self, _pass_ending: bool) -> bool {
-        // Keep an idle GPU fed without chopping high-draw-count frames into dozens of micro-submits.
-        const AGE: Duration = Duration::from_micros(1500);
+        // Keep an idle GPU fed without chopping high-draw-count frames into 50+ micro-submits/frame.
+        const AGE: Duration = Duration::from_micros(400);
         // Never chop an active render pass (Lichii `vk_scheduler.cpp:285`). A deferred clear
         // belongs to the next pass.
         if self.state.renderpass != vk::RenderPass::null()

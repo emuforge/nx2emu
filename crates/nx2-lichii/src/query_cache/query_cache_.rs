@@ -662,23 +662,13 @@ impl QueryCacheBase {
             self.add_payload_sync(runtime, base + 8, timestamp, 8);
         }
         let mut should_sync = false;
-        let mut needs_device_read_barrier = false;
-        self.for_each_streamer(runtime, |streamer, _| {
-            if streamer.has_pending_sync() {
-                should_sync = true;
-                if streamer.get_id() != QueryType::Payload.0 as usize {
-                    needs_device_read_barrier = true;
-                }
-            }
-        });
+        self.for_each_streamer(runtime, |streamer, _| should_sync |= streamer.has_pending_sync());
         if !should_sync {
             return false;
         }
 
         self.for_each_streamer(runtime, |streamer, _| streamer.presync_writes(context));
-        if needs_device_read_barrier {
-            runtime.barriers(context, true);
-        }
+        runtime.barriers(context, true);
         self.for_each_streamer(runtime, |streamer, values| streamer.sync_writes(context, values));
         if !skip_post_barrier {
             runtime.barriers(context, false);
@@ -788,11 +778,9 @@ impl QueryCacheBase {
             }
         });
         self.flushes_pending.push_back(mask);
-        if mask != 0 || !self.pending_unregister.is_empty() {
-            context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
-                rasterizer.query_cache.unregister_pending(&mut rasterizer.query_cache_runtime);
-            }));
-        }
+        context.uncommitted_operations.push(Box::new(|rasterizer: &mut RasterizerVulkan| {
+            rasterizer.query_cache.unregister_pending(&mut rasterizer.query_cache_runtime);
+        }));
         let mut ran_mask = !mask;
         while mask != 0 {
             Self::for_each_streamer_in(runtime, mask, |streamer, _| {
