@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::Notes;
-use super::ring::{Back, Batch, Entry, Next};
+use super::ring::{Back, Batch, CbDataMeta, Entry, Next, StateBlockMeta};
 use crate::classes::Class;
 use crate::engines::maxwell_3d::{DirtyState, PrimitiveTopology};
 use crate::gpu::{Context, Gpu};
@@ -235,16 +235,26 @@ impl BackState {
 
     fn take(&mut self, batch: &mut Batch<Self>, ring: &Back<Self>) {
         let is_ending = self.ending.load(Ordering::Relaxed);
+        let entries = &batch.entries[..];
         let mut words = &batch.words[..];
         let state_writes = &batch.state_writes[..];
+        let state_blocks = &batch.state_blocks[..];
         let cb_words = &batch.cb_words[..];
+        let cb_blocks = &batch.cb_blocks[..];
+        let calls = &mut batch.calls[..];
         let mut pos = batch.start;
         let mut last_progress = pos;
-        let mut entries = batch.entries.drain(..);
-        while let Some(entry) = entries.next() {
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            let entry = entries[idx];
+            idx += 1;
             let step = entry.positions();
             match entry {
-                Entry::Call(f) => f(self),
+                Entry::Call(call_idx) => {
+                    if let Some(f) = calls[call_idx as usize].take() {
+                        f(self);
+                    }
+                }
                 Entry::FastDrawBreak => nx2_fast_draw::break_unsplit(Reason::Call),
                 Entry::FastDrawSync => nx2_fast_draw::note_sync(),
                 Entry::EndOfCommandList => {
@@ -276,7 +286,15 @@ impl BackState {
                         continue;
                     };
                     let mut context = Context { shared: &mut self.gpu.shared, channel };
-                    context.do_entry(&first, &mut words, state_writes, cb_words, is_ending);
+                    context.do_entry(
+                        first,
+                        &mut words,
+                        state_writes,
+                        state_blocks,
+                        cb_words,
+                        cb_blocks,
+                        is_ending,
+                    );
                     pos += step;
                     if ring.waiting_target() <= pos {
                         ring.notify_mid_batch(pos);
@@ -285,12 +303,15 @@ impl BackState {
                         ring.publish_progress(pos);
                         last_progress = pos;
                     }
-                    // Single-match inner loop over channel-scoped entries (eliminates double enum
-                    // dispatch into `do_entry` and `positions()`, keeping `Context` live across bursts).
-                    for next in entries.by_ref() {
+                    // Single-match inner loop over channel-scoped 16-byte `Copy` entries.
+                    while idx < entries.len() {
+                        let next = entries[idx];
+                        idx += 1;
                         let next_step = match next {
-                            Entry::Call(f) => {
-                                f(self);
+                            Entry::Call(call_idx) => {
+                                if let Some(f) = calls[call_idx as usize].take() {
+                                    f(self);
+                                }
                                 pos += 1;
                                 if ring.waiting_target() <= pos {
                                     ring.notify_mid_batch(pos);
@@ -344,43 +365,31 @@ impl BackState {
                             }
                             Entry::AddInstances { count, .. } if is_ending => u64::from(count),
                             _ if is_ending => 1,
-                            Entry::StateBlock {
-                                start,
-                                count,
-                                has_fast_draw_break,
-                                first_break_method,
-                                groups,
-                                dirty_bits,
-                            } => {
-                                let slice =
-                                    &state_writes[start as usize..start as usize + count as usize];
+                            Entry::StateBlock { index, .. } => {
+                                let meta = state_blocks[index as usize];
+                                let slice = &state_writes[meta.start as usize
+                                    ..meta.start as usize + meta.count as usize];
                                 context.maxwell_3d_store_state_registers(
                                     slice,
-                                    has_fast_draw_break,
-                                    first_break_method,
-                                    groups,
-                                    dirty_bits,
+                                    meta.has_fast_draw_break,
+                                    meta.first_break_method,
+                                    meta.groups,
+                                    meta.dirty_bits,
                                 );
-                                u64::from(count)
+                                u64::from(meta.count)
                             }
-                            Entry::CbData {
-                                base_offset,
-                                start,
-                                count,
-                                slot_mask,
-                                slot_last,
-                                draw_pending,
-                            } => {
-                                let slice =
-                                    &cb_words[start as usize..start as usize + count as usize];
+                            Entry::CbData { index, .. } => {
+                                let meta = cb_blocks[index as usize];
+                                let slice = &cb_words[meta.start as usize
+                                    ..meta.start as usize + meta.count as usize];
                                 context.maxwell_3d_write_cb_block(
-                                    base_offset,
-                                    slot_mask,
-                                    slot_last,
+                                    meta.base_offset,
+                                    meta.slot_mask,
+                                    meta.slot_last,
                                     slice,
-                                    draw_pending,
+                                    meta.draw_pending,
                                 );
-                                u64::from(count)
+                                u64::from(meta.count)
                             }
                             Entry::CbBind { stage, raw_config, draw_pending } => {
                                 context.maxwell_3d_bind_cb_fast(
@@ -560,15 +569,18 @@ impl BackState {
 
 impl Context<'_> {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn do_entry(
         &mut self,
-        entry: &Entry<BackState>,
+        entry: Entry,
         words: &mut &[u32],
         state_writes: &[u64],
+        state_blocks: &[StateBlockMeta],
         cb_words: &[u32],
+        cb_blocks: &[CbDataMeta],
         is_ending: bool,
     ) {
-        match *entry {
+        match entry {
             Entry::Multi { class, method, count, pending } => {
                 let (these, rest) = words.split_at(count as usize);
                 *words = rest;
@@ -580,31 +592,28 @@ impl Context<'_> {
             Entry::Method { class, method, argument, is_last_call } => {
                 self.do_method(class, method.into(), argument, is_last_call);
             }
-            Entry::StateBlock {
-                start,
-                count,
-                has_fast_draw_break,
-                first_break_method,
-                groups,
-                dirty_bits,
-            } => {
-                let slice = &state_writes[start as usize..start as usize + count as usize];
+            Entry::StateBlock { index, .. } => {
+                let meta = state_blocks[index as usize];
+                let slice =
+                    &state_writes[meta.start as usize..meta.start as usize + meta.count as usize];
                 self.maxwell_3d_store_state_registers(
                     slice,
-                    has_fast_draw_break,
-                    first_break_method,
-                    groups,
-                    dirty_bits,
+                    meta.has_fast_draw_break,
+                    meta.first_break_method,
+                    meta.groups,
+                    meta.dirty_bits,
                 );
             }
-            Entry::CbData { base_offset, start, count, slot_mask, slot_last, draw_pending } => {
-                let slice = &cb_words[start as usize..start as usize + count as usize];
+            Entry::CbData { index, .. } => {
+                let meta = cb_blocks[index as usize];
+                let slice =
+                    &cb_words[meta.start as usize..meta.start as usize + meta.count as usize];
                 self.maxwell_3d_write_cb_block(
-                    base_offset,
-                    slot_mask,
-                    slot_last,
+                    meta.base_offset,
+                    meta.slot_mask,
+                    meta.slot_last,
                     slice,
-                    draw_pending,
+                    meta.draw_pending,
                 );
             }
             Entry::CbBind { stage, raw_config, draw_pending } => {

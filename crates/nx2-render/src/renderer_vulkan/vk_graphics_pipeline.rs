@@ -2803,7 +2803,7 @@ pub struct PreparedBinding {
 
 type SlotRanges = [[(u32, u32); MAX_CONST_BUFFERS]; NUM_STAGES];
 
-const RENDER_IMAGE_CACHE_BUCKETS: usize = 8;
+const RENDER_IMAGE_CACHE_BUCKETS: usize = 32;
 const RENDER_IMAGE_CACHE_WAYS: usize = 2;
 
 #[derive(Default)]
@@ -4363,6 +4363,7 @@ struct ResolvedImages {
     /// The distinct views of each range, for the checks that only ask which images are sampled.
     range_distinct: Vec<Option<Arc<Vec<ImageViewInOut>>>>,
     fragment_range_start: usize,
+    sampled_views_scratch: Vec<ImageViewInOut>,
 }
 
 impl ResolvedImages {
@@ -4375,6 +4376,7 @@ impl ResolvedImages {
         self.range_fill.clear();
         self.range_distinct.clear();
         self.fragment_range_start = 0;
+        self.sampled_views_scratch.clear();
     }
 
     fn key_at(&self, first: u32) -> u64 {
@@ -4382,20 +4384,23 @@ impl ResolvedImages {
     }
 
     /// Which images the draw samples, each array's views once: the same answers for the
-    /// checks that ask only that.
-    fn sampled_views(&self) -> Option<Vec<ImageViewInOut>> {
+    /// checks that ask only that. Reuses `sampled_views_scratch` to avoid per-draw allocation.
+    fn build_sampled_views(&mut self) -> bool {
         if self.range_distinct.is_empty() {
-            return None;
+            return false;
         }
-        let mut sampled_views = Vec::new();
+        self.sampled_views_scratch.clear();
         let mut cursor = 0;
         for (&(first, count), distinct) in self.array_ranges.iter().zip(&self.range_distinct) {
-            sampled_views.extend_from_slice(&self.views[cursor..first as usize]);
-            sampled_views.extend_from_slice(distinct.as_ref()?);
+            let Some(distinct) = distinct.as_ref() else {
+                return false;
+            };
+            self.sampled_views_scratch.extend_from_slice(&self.views[cursor..first as usize]);
+            self.sampled_views_scratch.extend_from_slice(distinct);
             cursor = (first + count) as usize;
         }
-        sampled_views.extend_from_slice(&self.views[cursor..]);
-        Some(sampled_views)
+        self.sampled_views_scratch.extend_from_slice(&self.views[cursor..]);
+        true
     }
 }
 
@@ -5475,7 +5480,7 @@ impl GraphicsPipeline {
             &self.uniform_buffer_sizes,
         );
 
-        let images = self.resolve_images(context, captured_delta);
+        let mut images = self.resolve_images(context, captured_delta);
         let bound_view_serial = context.texture_cache.image_view_removal_serial();
         if draw_reuse_probe_enabled() || recording_sampled_textures() {
             self.note_sampled_images(&images);
@@ -5570,12 +5575,14 @@ impl GraphicsPipeline {
                 self.current_separate_set.as_ref().map(Arc::downgrade).unwrap_or_default();
         }
         Self::post_copy_barrier(context);
-        let sampled_views = images.sampled_views();
+        let has_sampled = images.build_sampled_views();
+        let sampled_views: &[ImageViewInOut] =
+            if has_sampled { &images.sampled_views_scratch } else { &images.views };
         let first_array = images.fragment_range_start.min(images.range_distinct.len());
         let Some(mesh_reads_target) = self.configure_render_targets(
             context,
             &images.views,
-            sampled_views.as_deref().unwrap_or(&images.views),
+            sampled_views,
             &spec.enabled_stages,
             fragment_entry,
             bound_view_serial,
@@ -5695,175 +5702,103 @@ impl GraphicsPipeline {
                 } else {
                     std::ptr::null_mut()
                 };
-            let read_u32 = |addr: GPUVAddr| -> u32 {
-                if !resolver_ptr.is_null() {
-                    // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
-                    // and `read_u32` / `read_u64` never invoke each other re-entrantly.
-                    let resolver = unsafe { &mut *resolver_ptr };
-                    if has_inline {
-                        for s in inline_slices {
-                            if addr >= s.gpu_begin && addr + 4 <= s.gpu_begin + u64::from(s.size) {
-                                let rel = (addr - s.gpu_begin) as usize;
-                                let bytes = resolver.inline_slice(s.ring_offset, s.size);
-                                return u32::from_le_bytes([
-                                    bytes[rel],
-                                    bytes[rel + 1],
-                                    bytes[rel + 2],
-                                    bytes[rel + 3],
-                                ]);
-                            }
-                        }
-                    }
-                    if addr >= ROOT_TABLE_INLINE_BASE {
-                        return 0;
-                    }
-                    return resolver.read_gpu_u32_prepared(gpu_mem, device_memory, addr);
-                }
-                u32::from_le_bytes(gpu_mem.read::<4>(addr))
-            };
-            let read_u64 = |addr: GPUVAddr| -> u64 {
-                if !resolver_ptr.is_null() {
-                    // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
-                    // and `read_u32` / `read_u64` never invoke each other re-entrantly.
-                    let resolver = unsafe { &mut *resolver_ptr };
-                    if has_inline {
-                        for s in inline_slices {
-                            if addr >= s.gpu_begin && addr + 8 <= s.gpu_begin + u64::from(s.size) {
-                                let rel = (addr - s.gpu_begin) as usize;
-                                let bytes = resolver.inline_slice(s.ring_offset, s.size);
-                                return u64::from_le_bytes([
-                                    bytes[rel],
-                                    bytes[rel + 1],
-                                    bytes[rel + 2],
-                                    bytes[rel + 3],
-                                    bytes[rel + 4],
-                                    bytes[rel + 5],
-                                    bytes[rel + 6],
-                                    bytes[rel + 7],
-                                ]);
-                            }
-                        }
-                    }
-                    if addr >= ROOT_TABLE_INLINE_BASE {
-                        return 0;
-                    }
-                    return resolver.read_gpu_u64_prepared(gpu_mem, device_memory, addr);
-                }
-                u64::from_le_bytes(gpu_mem.read::<8>(addr))
-            };
             let storage_alignment = self.shared.device.get_storage_buffer_alignment();
             half.handles.clear();
             half.handles.reserve(num_image_elements);
-            for stage in spec.stages() {
-                let info = &self.shared.stage_infos[stage];
-                let cbufs = &context.channel.maxwell3d.state.shader_stages[stage].const_buffers;
-                let cbuf_address = |cbuf: u32| -> CbufBinding<'_> {
-                    if let Some(ci) = cbufs.get(cbuf as usize)
-                        && ci.enabled
-                    {
-                        return CbufBinding {
-                            address: ci.address,
-                            size: ci.size,
-                            inline_data: None,
-                        };
-                    }
-                    if cbuf == 17 {
-                        return CbufBinding {
-                            address: ROOT_TABLE_INLINE_BASE,
-                            size: size_of_val(&context.channel.maxwell3d.root_tables.tables) as u32,
-                            inline_data: None,
-                        };
-                    }
-                    CbufBinding::default()
+            if !has_inline && !resolver_ptr.is_null() {
+                let read_u32 = |addr: GPUVAddr| -> u32 {
+                    // SAFETY: `resolver_ptr` exclusively borrows `render_uniforms` on `GPURender`.
+                    unsafe { &mut *resolver_ptr }.read_gpu_u32_prepared(
+                        gpu_mem,
+                        device_memory,
+                        addr,
+                    )
                 };
-                let mut storage_bases = [0u64; Info::MAX_SSBOS];
-                let mut known_storage_bases = 0u64;
-                let mut storage_base = |binding: u32| -> GPUVAddr {
-                    let idx = binding as usize;
-                    if idx >= Info::MAX_SSBOS {
-                        return 0;
-                    }
-                    if (known_storage_bases >> binding) & 1 != 0 {
-                        return storage_bases[idx];
-                    }
-                    let base = storage_buffer_base(
-                        info,
-                        binding,
-                        &read_u64,
-                        cbuf_address,
-                        storage_alignment,
-                    );
-                    storage_bases[idx] = base;
-                    known_storage_bases |= 1 << binding;
-                    base
+                let read_u64 = |addr: GPUVAddr| -> u64 {
+                    // SAFETY: `resolver_ptr` exclusively borrows `render_uniforms` on `GPURender`.
+                    unsafe { &mut *resolver_ptr }.read_gpu_u64_prepared(
+                        gpu_mem,
+                        device_memory,
+                        addr,
+                    )
                 };
-                let mut ptr_elem = self.stage_texture_ptr_base[stage];
-                for desc in &info.texture_descriptors {
-                    if desc.count > 1 && desc.handle_program != !0 {
-                        evaluate_texture_handles_cached(
-                            info,
-                            desc.handle_program,
-                            cbuf_address,
-                            &read_u32,
-                            &mut storage_base,
-                            desc.count,
-                            |_, raw| half.handles.push(raw),
-                        );
-                        ptr_elem += desc.count as usize;
-                        continue;
-                    }
-                    for index in 0..desc.count {
-                        let element = ptr_elem + index as usize;
-                        let raw = if self.any_texture_is_storage_ptr
-                            && self.texture_is_storage_ptr[element]
-                        {
-                            0
-                        } else if desc.handle_program != !0 {
-                            evaluate_texture_handle_cached(
-                                info,
-                                desc.handle_program,
-                                cbuf_address,
-                                &read_u32,
-                                &mut storage_base,
-                                index,
-                            )
-                        } else {
-                            let cbuf = &cbufs[desc.cbuf_index as usize];
-                            let offset = desc.cbuf_offset + (index << desc.size_shift);
-                            let word = read_u32(cbuf.address + u64::from(offset));
-                            if desc.has_secondary {
-                                let sec_cbuf = &cbufs[desc.secondary_cbuf_index as usize];
-                                let sec = read_u32(
-                                    sec_cbuf.address + u64::from(desc.secondary_cbuf_offset),
-                                );
-                                (word << desc.shift_left) | (sec << desc.secondary_shift_left)
-                            } else {
-                                word
+                self.eval_deferred_handles_with(
+                    spec,
+                    context.channel.maxwell3d,
+                    storage_alignment,
+                    &read_u32,
+                    &read_u64,
+                    &mut half.handles,
+                );
+            } else {
+                let read_u32 = |addr: GPUVAddr| -> u32 {
+                    if !resolver_ptr.is_null() {
+                        // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
+                        // and `read_u32` / `read_u64` never invoke each other re-entrantly.
+                        let resolver = unsafe { &mut *resolver_ptr };
+                        if has_inline {
+                            for s in inline_slices {
+                                if addr >= s.gpu_begin
+                                    && addr + 4 <= s.gpu_begin + u64::from(s.size)
+                                {
+                                    let rel = (addr - s.gpu_begin) as usize;
+                                    let bytes = resolver.inline_slice(s.ring_offset, s.size);
+                                    return u32::from_le_bytes([
+                                        bytes[rel],
+                                        bytes[rel + 1],
+                                        bytes[rel + 2],
+                                        bytes[rel + 3],
+                                    ]);
+                                }
                             }
-                        };
-                        half.handles.push(raw);
+                        }
+                        if addr >= ROOT_TABLE_INLINE_BASE {
+                            return 0;
+                        }
+                        return resolver.read_gpu_u32_prepared(gpu_mem, device_memory, addr);
                     }
-                    ptr_elem += desc.count as usize;
-                }
-                for desc in &info.image_descriptors {
-                    for index in 0..desc.count {
-                        let raw = if desc.handle_program != !0 {
-                            evaluate_texture_handle_cached(
-                                info,
-                                desc.handle_program,
-                                cbuf_address,
-                                &read_u32,
-                                &mut storage_base,
-                                index,
-                            )
-                        } else {
-                            let cbuf = &cbufs[desc.cbuf_index as usize];
-                            let offset = desc.cbuf_offset + (index << desc.size_shift);
-                            read_u32(cbuf.address + u64::from(offset))
-                        };
-                        half.handles.push(raw);
+                    u32::from_le_bytes(gpu_mem.read::<4>(addr))
+                };
+                let read_u64 = |addr: GPUVAddr| -> u64 {
+                    if !resolver_ptr.is_null() {
+                        // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
+                        // and `read_u32` / `read_u64` never invoke each other re-entrantly.
+                        let resolver = unsafe { &mut *resolver_ptr };
+                        if has_inline {
+                            for s in inline_slices {
+                                if addr >= s.gpu_begin
+                                    && addr + 8 <= s.gpu_begin + u64::from(s.size)
+                                {
+                                    let rel = (addr - s.gpu_begin) as usize;
+                                    let bytes = resolver.inline_slice(s.ring_offset, s.size);
+                                    return u64::from_le_bytes([
+                                        bytes[rel],
+                                        bytes[rel + 1],
+                                        bytes[rel + 2],
+                                        bytes[rel + 3],
+                                        bytes[rel + 4],
+                                        bytes[rel + 5],
+                                        bytes[rel + 6],
+                                        bytes[rel + 7],
+                                    ]);
+                                }
+                            }
+                        }
+                        if addr >= ROOT_TABLE_INLINE_BASE {
+                            return 0;
+                        }
+                        return resolver.read_gpu_u64_prepared(gpu_mem, device_memory, addr);
                     }
-                }
+                    u64::from_le_bytes(gpu_mem.read::<8>(addr))
+                };
+                self.eval_deferred_handles_with(
+                    spec,
+                    context.channel.maxwell3d,
+                    storage_alignment,
+                    &read_u32,
+                    &read_u64,
+                    &mut half.handles,
+                );
             }
         }
 
@@ -5906,7 +5841,6 @@ impl GraphicsPipeline {
                         || slot.hash != handle_hash
                         || slot.via_header_index != via_header_index
                         || slot.handles.len() != half.handles.len()
-                        || slot.frame_tick != frame_tick
                         || slot.removal_serial != removal_serial
                         || slot.scale_epoch != scale_epoch
                         || slot.image_table != image_table
@@ -5929,6 +5863,10 @@ impl GraphicsPipeline {
                             continue;
                         }
                         slot.sampling_serial = sampling_serial;
+                    }
+                    if slot.frame_tick != frame_tick {
+                        context.texture_cache.touch_cached_views(&slot.views);
+                        slot.frame_tick = frame_tick;
                     }
                     cache.tick += 1;
                     slot.use_tick = cache.tick;
@@ -6251,12 +6189,14 @@ impl GraphicsPipeline {
             self.render_scratch_images = images;
             return false;
         }
-        let sampled_views = images.sampled_views();
+        let has_sampled = images.build_sampled_views();
+        let sampled_views: &[ImageViewInOut] =
+            if has_sampled { &images.sampled_views_scratch } else { &images.views };
         let first_array = images.fragment_range_start.min(images.range_distinct.len());
         let Some(mesh_reads_target) = self.configure_render_targets(
             context,
             &images.views,
-            sampled_views.as_deref().unwrap_or(&images.views),
+            sampled_views,
             &spec.enabled_stages,
             fragment_entry,
             bound_view_serial,
@@ -6280,6 +6220,122 @@ impl GraphicsPipeline {
             resolver.extend_tick(uniform_resolve_tick);
         }
         self.configure_draw(context, &rescaling, &render_area, mesh_reads_target)
+    }
+
+    #[inline]
+    fn eval_deferred_handles_with(
+        &self,
+        spec: Spec,
+        maxwell3d: &Maxwell3D,
+        storage_alignment: u64,
+        read_u32: &(impl Fn(GPUVAddr) -> u32 + ?Sized),
+        read_u64: &(impl Fn(GPUVAddr) -> u64 + ?Sized),
+        out_handles: &mut Vec<u32>,
+    ) {
+        for stage in spec.stages() {
+            let info = &self.shared.stage_infos[stage];
+            if info.texture_descriptors.is_empty() && info.image_descriptors.is_empty() {
+                continue;
+            }
+            let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+            let cbuf_address = |cbuf: u32| -> CbufBinding<'_> {
+                if let Some(ci) = cbufs.get(cbuf as usize)
+                    && ci.enabled
+                {
+                    return CbufBinding { address: ci.address, size: ci.size, inline_data: None };
+                }
+                if cbuf == 17 {
+                    return CbufBinding {
+                        address: ROOT_TABLE_INLINE_BASE,
+                        size: size_of_val(&maxwell3d.root_tables.tables) as u32,
+                        inline_data: None,
+                    };
+                }
+                CbufBinding::default()
+            };
+            let mut storage_bases = [0u64; Info::MAX_SSBOS];
+            let mut known_storage_bases = 0u64;
+            let mut storage_base = |binding: u32| -> GPUVAddr {
+                let idx = binding as usize;
+                if idx >= Info::MAX_SSBOS {
+                    return 0;
+                }
+                if (known_storage_bases >> binding) & 1 != 0 {
+                    return storage_bases[idx];
+                }
+                let base =
+                    storage_buffer_base(info, binding, read_u64, cbuf_address, storage_alignment);
+                storage_bases[idx] = base;
+                known_storage_bases |= 1 << binding;
+                base
+            };
+            let mut ptr_elem = self.stage_texture_ptr_base[stage];
+            for desc in &info.texture_descriptors {
+                if desc.count > 1 && desc.handle_program != !0 {
+                    evaluate_texture_handles_cached(
+                        info,
+                        desc.handle_program,
+                        cbuf_address,
+                        read_u32,
+                        &mut storage_base,
+                        desc.count,
+                        |_, raw| out_handles.push(raw),
+                    );
+                    ptr_elem += desc.count as usize;
+                    continue;
+                }
+                for index in 0..desc.count {
+                    let element = ptr_elem + index as usize;
+                    let raw = if self.any_texture_is_storage_ptr
+                        && self.texture_is_storage_ptr[element]
+                    {
+                        0
+                    } else if desc.handle_program != !0 {
+                        evaluate_texture_handle_cached(
+                            info,
+                            desc.handle_program,
+                            cbuf_address,
+                            read_u32,
+                            &mut storage_base,
+                            index,
+                        )
+                    } else {
+                        let cbuf = &cbufs[desc.cbuf_index as usize];
+                        let offset = desc.cbuf_offset + (index << desc.size_shift);
+                        let word = read_u32(cbuf.address + u64::from(offset));
+                        if desc.has_secondary {
+                            let sec_cbuf = &cbufs[desc.secondary_cbuf_index as usize];
+                            let sec =
+                                read_u32(sec_cbuf.address + u64::from(desc.secondary_cbuf_offset));
+                            (word << desc.shift_left) | (sec << desc.secondary_shift_left)
+                        } else {
+                            word
+                        }
+                    };
+                    out_handles.push(raw);
+                }
+                ptr_elem += desc.count as usize;
+            }
+            for desc in &info.image_descriptors {
+                for index in 0..desc.count {
+                    let raw = if desc.handle_program != !0 {
+                        evaluate_texture_handle_cached(
+                            info,
+                            desc.handle_program,
+                            cbuf_address,
+                            read_u32,
+                            &mut storage_base,
+                            index,
+                        )
+                    } else {
+                        let cbuf = &cbufs[desc.cbuf_index as usize];
+                        let offset = desc.cbuf_offset + (index << desc.size_shift);
+                        read_u32(cbuf.address + u64::from(offset))
+                    };
+                    out_handles.push(raw);
+                }
+            }
+        }
     }
 
     #[cold]

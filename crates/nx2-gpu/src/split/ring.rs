@@ -55,39 +55,44 @@ struct CachePadded<U>(U);
 /// Something the back does with its state `T`.
 pub(crate) type Call<T> = Box<dyn FnOnce(&mut T) + Send>;
 
-/// What the back does.
-pub(crate) enum Entry<T> {
+/// Coalesced metadata for a [`Entry::StateBlock`] entry, stored out-of-line in [`Batch::state_blocks`]
+/// so [`Entry`] stays 16 bytes (`Copy`, 4 entries per cache line).
+#[derive(Clone, Copy)]
+pub(crate) struct StateBlockMeta {
+    pub start: u32,
+    pub count: u16,
+    pub has_fast_draw_break: bool,
+    pub first_break_method: u32,
+    pub groups: Dirty,
+    pub dirty_bits: [u64; 4],
+}
+
+/// Coalesced metadata for a [`Entry::CbData`] entry, stored out-of-line in [`Batch::cb_blocks`].
+#[derive(Clone, Copy)]
+pub(crate) struct CbDataMeta {
+    pub base_offset: u32,
+    pub start: u32,
+    pub count: u16,
+    pub slot_mask: u16,
+    pub slot_last: [u8; 16],
+    pub draw_pending: bool,
+}
+
+/// What the back does (16 bytes, `Copy`, zero drop glue).
+#[derive(Clone, Copy)]
+pub(crate) enum Entry {
     /// The entries behind it are for this channel.
     Channel(i32),
     /// A method of a class.
     Method { class: Class, method: u16, argument: u32, is_last_call: bool },
     /// Words for one method. They are the next `count` of [`Batch::words`].
     Multi { class: Class, method: u16, count: u32, pending: u32 },
-    /// Coalesced block of non-executable 3D state register writes (`Kind::State`).
-    /// Packed `(method_meta as u64) | ((value as u64) << 32)` words live in
-    /// `Batch::state_writes[start..start+count]`, where `method_meta` embeds `method`,
-    /// `watched`/`key_mask` bits, and `(d0, d1)` dirty flag indices; unique non-null dirty flags
-    /// are pre-accumulated into `dirty_bits` on the front so `draws` applies them once per block.
-    StateBlock {
-        start: u32,
-        count: u16,
-        has_fast_draw_break: bool,
-        first_break_method: u32,
-        groups: Dirty,
-        dirty_bits: [u64; 4],
-    },
-    /// Coalesced block of constant buffer data writes (`Kind::CbData`).
-    /// Words live in `Batch::cb_words[start..start+count]`; `slot_mask` and `slot_last` record
-    /// which `const_buffer.buffer[0..16]` slots were written and the index of the last word for
-    /// each slot (matching upstream `gpu_split.cpp:2456-2465`).
-    CbData {
-        base_offset: u32,
-        start: u32,
-        count: u16,
-        slot_mask: u16,
-        slot_last: [u8; 16],
-        draw_pending: bool,
-    },
+    /// Coalesced block of non-executable 3D state register writes (`Kind::State`), indexed into
+    /// [`Batch::state_blocks`].
+    StateBlock { index: u32, count: u16 },
+    /// Coalesced block of constant buffer data writes (`Kind::CbData`), indexed into
+    /// [`Batch::cb_blocks`].
+    CbData { index: u32, count: u16 },
     /// Fast constant buffer bind (`Kind::CbBind`).
     CbBind { stage: u8, raw_config: u32, draw_pending: bool },
     /// Coalesced `draw.begin(Subsequent)` instances (`Kind::AddInstances`).
@@ -104,16 +109,18 @@ pub(crate) enum Entry<T> {
     NoteOwedListWord { device: DAddr, value: u32 },
     /// Zero-alloc inline `renderer.nx2_release_list_slot(slot)`.
     ReleaseListSlot(u32),
-    /// General deferred closure (rare control-plane operations).
-    Call(Call<T>),
+    /// General deferred closure (rare control-plane operations), indexed into [`Batch::calls`].
+    Call(u32),
 }
 
-impl<T> Entry<T> {
+const _: () = assert!(size_of::<Entry>() == 16);
+
+impl Entry {
     /// Number of ring positions advanced by this entry (`1` for single entries, `count` for
     /// coalesced blocks).
     #[inline]
-    pub const fn positions(&self) -> u64 {
-        match *self {
+    pub const fn positions(self) -> u64 {
+        match self {
             Self::StateBlock { count, .. } | Self::CbData { count, .. } => count as u64,
             Self::AddInstances { count, .. } => count as u64,
             _ => 1,
@@ -122,10 +129,13 @@ impl<T> Entry<T> {
 }
 
 pub(crate) struct Batch<T> {
-    pub entries: Vec<Entry<T>>,
+    pub entries: Vec<Entry>,
     pub words: Vec<u32>,
     pub state_writes: Vec<u64>,
+    pub state_blocks: Vec<StateBlockMeta>,
     pub cb_words: Vec<u32>,
+    pub cb_blocks: Vec<CbDataMeta>,
+    pub calls: Vec<Option<Call<T>>>,
     /// The position before its first entry.
     pub start: u64,
     /// The position behind its last entry.
@@ -138,7 +148,10 @@ impl<T> Default for Batch<T> {
             entries: Vec::with_capacity(INITIAL_BATCH_ENTRIES),
             words: Vec::new(),
             state_writes: Vec::with_capacity(STATE_WRITES_PUBLISH),
+            state_blocks: Vec::with_capacity(16),
             cb_words: Vec::with_capacity(CB_WORDS_PUBLISH),
+            cb_blocks: Vec::with_capacity(16),
+            calls: Vec::new(),
             start: 0,
             end: 0,
         }
@@ -150,7 +163,10 @@ impl<T> Batch<T> {
         self.entries.clear();
         self.words.clear();
         self.state_writes.clear();
+        self.state_blocks.clear();
         self.cb_words.clear();
+        self.cb_blocks.clear();
+        self.calls.clear();
         self.start = 0;
         self.end = 0;
     }
@@ -399,7 +415,7 @@ impl<T> Front<T> {
         }
     }
 
-    fn push(&mut self, entry: Entry<T>) {
+    fn push(&mut self, entry: Entry) {
         self.batch.entries.push(entry);
         self.position += 1;
         self.batch_words += 2;
@@ -419,24 +435,19 @@ impl<T> Front<T> {
         let packed = u64::from(method_meta) | (u64::from(value) << 32);
         let d0 = ((method_meta >> 16) & 0xff) as usize;
         let d1 = (method_meta >> 24) as usize;
-        if let Some(Entry::StateBlock {
-            count,
-            has_fast_draw_break,
-            first_break_method,
-            groups: block_groups,
-            dirty_bits,
-            ..
-        }) = self.batch.entries.last_mut()
+        if let Some(Entry::StateBlock { index, count }) = self.batch.entries.last_mut()
             && *count < MAX_STATE_BLOCK
         {
             self.batch.state_writes.push(packed);
             *count += 1;
-            *block_groups = *block_groups | groups;
-            dirty_bits[d0 >> 6] |= 1u64 << (d0 & 63);
-            dirty_bits[d1 >> 6] |= 1u64 << (d1 & 63);
-            if breaks_fast_draw && !*has_fast_draw_break {
-                *has_fast_draw_break = true;
-                *first_break_method = method_meta & 0xfff;
+            let meta = &mut self.batch.state_blocks[*index as usize];
+            meta.count = *count;
+            meta.groups = meta.groups | groups;
+            meta.dirty_bits[d0 >> 6] |= 1u64 << (d0 & 63);
+            meta.dirty_bits[d1 >> 6] |= 1u64 << (d1 & 63);
+            if breaks_fast_draw && !meta.has_fast_draw_break {
+                meta.has_fast_draw_break = true;
+                meta.first_break_method = method_meta & 0xfff;
             }
             self.position += 1;
             self.batch_words += 1;
@@ -448,8 +459,8 @@ impl<T> Front<T> {
         let mut dirty_bits = [0u64; 4];
         dirty_bits[d0 >> 6] |= 1u64 << (d0 & 63);
         dirty_bits[d1 >> 6] |= 1u64 << (d1 & 63);
-        self.batch_words += 1;
-        self.push(Entry::StateBlock {
+        let index = self.batch.state_blocks.len() as u32;
+        self.batch.state_blocks.push(StateBlockMeta {
             start,
             count: 1,
             has_fast_draw_break: breaks_fast_draw,
@@ -457,39 +468,39 @@ impl<T> Front<T> {
             groups,
             dirty_bits,
         });
+        self.batch_words += 1;
+        self.push(Entry::StateBlock { index, count: 1 });
     }
 
     /// Coalesced constant buffer data write (`GpuSplit::CbDataWrite`).
     #[inline]
     pub fn cb_data_write(&mut self, slot: u8, base_offset: u32, word: u32, draw_pending: bool) {
         let slot = (slot & 15) as usize;
-        if let Some(Entry::CbData {
-            base_offset: prev_offset,
-            count,
-            slot_mask,
-            slot_last,
-            draw_pending: prev_pending,
-            ..
-        }) = self.batch.entries.last_mut()
+        if let Some(Entry::CbData { index, count }) = self.batch.entries.last_mut()
             && *count < MAX_CB_BLOCK
-            && *prev_pending == draw_pending
-            && prev_offset.wrapping_add(u32::from(*count) * 4) == base_offset
         {
-            let word_idx = *count as u8;
-            self.batch.cb_words.push(word);
-            *slot_mask |= 1u16 << slot;
-            slot_last[slot] = word_idx;
-            *count += 1;
-            self.position += 1;
-            self.batch_words += usize::from((*count & 1) == 0);
-            self.maybe_publish();
-            return;
+            let meta = &mut self.batch.cb_blocks[*index as usize];
+            if meta.draw_pending == draw_pending
+                && meta.base_offset.wrapping_add(u32::from(*count) * 4) == base_offset
+            {
+                let word_idx = *count as u8;
+                self.batch.cb_words.push(word);
+                meta.slot_mask |= 1u16 << slot;
+                meta.slot_last[slot] = word_idx;
+                *count += 1;
+                meta.count = *count;
+                self.position += 1;
+                self.batch_words += usize::from((*count & 1) == 0);
+                self.maybe_publish();
+                return;
+            }
         }
         let start = self.batch.cb_words.len() as u32;
         self.batch.cb_words.push(word);
         let mut slot_last = [0u8; 16];
         slot_last[slot] = 0;
-        self.push(Entry::CbData {
+        let index = self.batch.cb_blocks.len() as u32;
+        self.batch.cb_blocks.push(CbDataMeta {
             base_offset,
             start,
             count: 1,
@@ -497,6 +508,7 @@ impl<T> Front<T> {
             slot_last,
             draw_pending,
         });
+        self.push(Entry::CbData { index, count: 1 });
     }
 
     /// Coalesced slice of constant buffer data writes (`CbData` block) for contiguous Increasing
@@ -510,34 +522,31 @@ impl<T> Front<T> {
         draw_pending: bool,
     ) {
         while !words.is_empty() {
-            if let Some(Entry::CbData {
-                base_offset: prev_offset,
-                count,
-                slot_mask,
-                slot_last,
-                draw_pending: prev_pending,
-                ..
-            }) = self.batch.entries.last_mut()
+            if let Some(Entry::CbData { index, count }) = self.batch.entries.last_mut()
                 && *count < MAX_CB_BLOCK
-                && *prev_pending == draw_pending
-                && prev_offset.wrapping_add(u32::from(*count) * 4) == base_offset
             {
-                let take = words.len().min((MAX_CB_BLOCK - *count) as usize);
-                let base_idx = *count;
-                self.batch.cb_words.extend_from_slice(&words[..take]);
-                for k in 0..take {
-                    let s = (usize::from(first_slot) + k) & 15;
-                    *slot_mask |= 1u16 << s;
-                    slot_last[s] = (base_idx as usize + k) as u8;
+                let meta = &mut self.batch.cb_blocks[*index as usize];
+                if meta.draw_pending == draw_pending
+                    && meta.base_offset.wrapping_add(u32::from(*count) * 4) == base_offset
+                {
+                    let take = words.len().min((MAX_CB_BLOCK - *count) as usize);
+                    let base_idx = *count;
+                    self.batch.cb_words.extend_from_slice(&words[..take]);
+                    for k in 0..take {
+                        let s = (usize::from(first_slot) + k) & 15;
+                        meta.slot_mask |= 1u16 << s;
+                        meta.slot_last[s] = (base_idx as usize + k) as u8;
+                    }
+                    *count += take as u16;
+                    meta.count = *count;
+                    self.position += take as u64;
+                    self.batch_words += take.div_ceil(2);
+                    first_slot = first_slot.wrapping_add(take as u8) & 15;
+                    base_offset = base_offset.wrapping_add(take as u32 * 4);
+                    words = &words[take..];
+                    self.maybe_publish();
+                    continue;
                 }
-                *count += take as u16;
-                self.position += take as u64;
-                self.batch_words += take.div_ceil(2);
-                first_slot = first_slot.wrapping_add(take as u8) & 15;
-                base_offset = base_offset.wrapping_add(take as u32 * 4);
-                words = &words[take..];
-                self.maybe_publish();
-                continue;
             }
             let take = words.len().min(MAX_CB_BLOCK as usize);
             let start = self.batch.cb_words.len() as u32;
@@ -549,7 +558,8 @@ impl<T> Front<T> {
                 slot_mask |= 1u16 << s;
                 slot_last[s] = k as u8;
             }
-            self.batch.entries.push(Entry::CbData {
+            let index = self.batch.cb_blocks.len() as u32;
+            self.batch.cb_blocks.push(CbDataMeta {
                 base_offset,
                 start,
                 count: take as u16,
@@ -557,6 +567,7 @@ impl<T> Front<T> {
                 slot_last,
                 draw_pending,
             });
+            self.batch.entries.push(Entry::CbData { index, count: take as u16 });
             self.position += take as u64;
             self.batch_words += 2 + take.div_ceil(2);
             first_slot = first_slot.wrapping_add(take as u8) & 15;
@@ -623,7 +634,9 @@ impl<T> Front<T> {
 
     /// `Defer`: the back calls `f` after everything that was sent before.
     pub fn defer(&mut self, f: impl FnOnce(&mut T) + Send + 'static) {
-        self.push(Entry::Call(Box::new(f)));
+        let idx = self.batch.calls.len() as u32;
+        self.batch.calls.push(Some(Box::new(f)));
+        self.push(Entry::Call(idx));
     }
 
     /// `Publish`: hands over what was sent.
@@ -1029,7 +1042,7 @@ mod tests {
                     Next::End => break,
                 };
                 let mut at = 0;
-                for entry in batch.entries.drain(..) {
+                for &entry in &batch.entries {
                     match entry {
                         Entry::Channel(id) => seen.push(id.cast_unsigned()),
                         Entry::Method { argument, .. } => seen.push(argument),
@@ -1037,16 +1050,19 @@ mod tests {
                             seen.extend(&batch.words[at..at + count as usize]);
                             at += count as usize;
                         }
-                        Entry::StateBlock { start, count, .. } => {
+                        Entry::StateBlock { index, .. } => {
+                            let meta = batch.state_blocks[index as usize];
                             let slice = &batch.state_writes
-                                [start as usize..start as usize + count as usize];
+                                [meta.start as usize..meta.start as usize + meta.count as usize];
                             for &packed in slice {
                                 seen.push((packed >> 32) as u32);
                             }
                         }
-                        Entry::CbData { start, count, .. } => {
+                        Entry::CbData { index, .. } => {
+                            let meta = batch.cb_blocks[index as usize];
                             seen.extend(
-                                &batch.cb_words[start as usize..start as usize + count as usize],
+                                &batch.cb_words[meta.start as usize
+                                    ..meta.start as usize + meta.count as usize],
                             );
                         }
                         Entry::CbBind { raw_config, .. } => seen.push(raw_config),
@@ -1057,7 +1073,11 @@ mod tests {
                         | Entry::FastDrawSync
                         | Entry::NoteOwedListWord { .. }
                         | Entry::ReleaseListSlot(_) => {}
-                        Entry::Call(f) => f(&mut seen),
+                        Entry::Call(idx) => {
+                            if let Some(f) = batch.calls[idx as usize].take() {
+                                f(&mut seen);
+                            }
+                        }
                     }
                 }
                 back.done(batch);
@@ -1151,9 +1171,11 @@ mod tests {
         let thread = std::thread::spawn(move || {
             while let Next::Batch(mut batch) = back.next(None) {
                 let mut pos = batch.start;
-                for entry in batch.entries.drain(..) {
+                for &entry in &batch.entries {
                     let step = entry.positions();
-                    if let Entry::Call(f) = entry {
+                    if let Entry::Call(idx) = entry
+                        && let Some(f) = batch.calls[idx as usize].take()
+                    {
                         f(&mut ());
                     }
                     pos += step;

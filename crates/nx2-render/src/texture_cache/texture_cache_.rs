@@ -2412,8 +2412,15 @@ impl TextureCache {
     ) -> bool {
         let table = &self.channel_state().graphics_image_table;
         let native_tiling = self.gpu_memory().uses_native_tiling();
-        let mut indices = Vec::with_capacity(views.len());
-        for view in views {
+        let mut stack_indices = [0u32; 32];
+        let mut heap_indices = Vec::new();
+        let indices: &mut [u32] = if views.len() <= stack_indices.len() {
+            &mut stack_indices[..views.len()]
+        } else {
+            heap_indices.resize(views.len(), 0);
+            &mut heap_indices
+        };
+        for (slot, view) in indices.iter_mut().zip(views) {
             if native_tiling && view.id.is_valid() {
                 let image_id = self.slot_image_views[view.id].image_id;
                 if image_id.is_valid() && self.slot_images[image_id].info.maxwell_gob_layout {
@@ -2426,9 +2433,9 @@ impl TextureCache {
                 snapshot.valid = false;
                 return false;
             }
-            indices.push(idx);
+            *slot = idx;
         }
-        table.capture_snapshot(&mut indices, snapshot);
+        table.capture_snapshot(indices, snapshot);
         snapshot.valid
     }
 
@@ -7160,6 +7167,20 @@ impl TextureCache {
         if image.last_lru_tick != self.frame_tick {
             image.last_lru_tick = self.frame_tick;
             self.lru_cache.touch(image.lru_index, self.frame_tick);
+        }
+    }
+
+    /// Marks the images backing cached image views as used in the current frame (used on
+    /// cross-frame `RenderImageCache` hits so LRU eviction stays accurate).
+    pub fn touch_cached_views(&mut self, views: &[ImageViewInOut]) {
+        for view in views {
+            let id = view.id;
+            if id.is_valid() && id != NULL_IMAGE_VIEW_ID {
+                let image_view = &self.slot_image_views[id];
+                if !image_view.is_buffer() && image_view.image_id.is_valid() {
+                    self.touch_image(image_view.image_id);
+                }
+            }
         }
     }
 
