@@ -125,13 +125,10 @@ static G_CHANGES_LANDING: CacheAligned<AtomicU32> = CacheAligned(AtomicU32::new(
 
 struct ThreadDelta {
     delta: Delta,
-    ring: [(DAddr, DAddr); DEVICE_WRITE_RING_SIZE],
-    serial: u64,
 }
 
 impl ThreadDelta {
-    const NEW: Self =
-        Self { delta: Delta::ZERO, ring: [(0, 0); DEVICE_WRITE_RING_SIZE], serial: 1 };
+    const NEW: Self = Self { delta: Delta::ZERO };
 }
 
 thread_local! {
@@ -141,10 +138,90 @@ thread_local! {
     static T_SYNC_SERIAL_BUMPED: Cell<bool> = const { Cell::new(false) };
     /// `sync_serial` at `note_handles_read`.
     static G_HANDLES_SYNC_SERIAL: Cell<u64> = const { Cell::new(0) };
-    /// Single `const`-initialized TLS cell combining `Delta`, `device_write_ring`, and
-    /// `device_write_serial` (avoids Rust lazy TLS init and merges 3 TLS + 2 RefCell borrows into
-    /// 1 direct `%fs:offset` access on every constant-buffer write).
+    /// Lock-free / `RefCell`-free thread-local device-write serial and ring (100% safe `Cell`s:
+    /// eliminates `RefCell::borrow` overhead from `device_write_serial`, `device_writes_clean_since`,
+    /// and saturated `note_device_data` calls on `draws`).
+    static T_DEVICE_WRITE_SERIAL: Cell<u64> = const { Cell::new(1) };
+    static T_DEVICE_WRITE_RING: [Cell<(DAddr, DAddr)>; DEVICE_WRITE_RING_SIZE] =
+        const { [const { Cell::new((0, 0)) }; DEVICE_WRITE_RING_SIZE] };
+    static T_NO_UNIFORM_KEEPS: Cell<bool> = const { Cell::new(false) };
+    /// Single `const`-initialized TLS `RefCell` for `Delta`.
     static G_THREAD_DELTA: RefCell<ThreadDelta> = const { RefCell::new(ThreadDelta::NEW) };
+    /// Fast thread-local prefilter for guest RAM ranges referenced by in-flight zero-copy
+    /// `GPURender` reads (direct deferred UBOs and deferred indirect handle SSBOs).
+    static T_DEFERRED_DIRECT_MIN: Cell<u64> = const { Cell::new(u64::MAX) };
+    static T_DEFERRED_DIRECT_MAX: Cell<u64> = const { Cell::new(0) };
+    static T_DEFERRED_DIRECT_BLOOM: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+const fn deferred_page_bit(page: u64) -> u32 {
+    (page.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as u32 & 63
+}
+
+/// Records `[addr, addr + size)` as referenced by an in-flight zero-copy read on `GPURender`.
+#[inline(always)]
+pub fn note_deferred_direct(addr: DAddr, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let end = addr.saturating_add(size);
+    if addr < T_DEFERRED_DIRECT_MIN.get() {
+        T_DEFERRED_DIRECT_MIN.set(addr);
+    }
+    if end > T_DEFERRED_DIRECT_MAX.get() {
+        T_DEFERRED_DIRECT_MAX.set(end);
+    }
+    let first_page = addr >> 12;
+    let last_page = (end - 1) >> 12;
+    let mut bloom = T_DEFERRED_DIRECT_BLOOM.get();
+    if last_page - first_page < 8 {
+        for page in first_page..=last_page {
+            bloom |= 1u64 << deferred_page_bit(page);
+        }
+    } else {
+        bloom = u64::MAX;
+    }
+    T_DEFERRED_DIRECT_BLOOM.set(bloom);
+}
+
+/// Clears the in-flight zero-copy read prefilter after `GPURender` has drained.
+#[inline(always)]
+pub fn clear_deferred_direct() {
+    T_DEFERRED_DIRECT_MIN.set(u64::MAX);
+    T_DEFERRED_DIRECT_MAX.set(0);
+    T_DEFERRED_DIRECT_BLOOM.set(0);
+}
+
+/// Whether any in-flight zero-copy `GPURender` read is active on this thread.
+#[inline(always)]
+#[must_use]
+pub fn has_deferred_direct() -> bool {
+    T_DEFERRED_DIRECT_BLOOM.get() != 0
+}
+
+/// Fast conservative check (no locks) for whether `[addr, addr + size)` may overlap an in-flight
+/// zero-copy read on `GPURender`.
+#[inline(always)]
+#[must_use]
+pub fn maybe_overlaps_deferred_direct(addr: DAddr, size: u64) -> bool {
+    let bloom = T_DEFERRED_DIRECT_BLOOM.get();
+    if bloom == 0 || size == 0 {
+        return false;
+    }
+    let end = addr.saturating_add(size);
+    if end <= T_DEFERRED_DIRECT_MIN.get() || addr >= T_DEFERRED_DIRECT_MAX.get() {
+        return false;
+    }
+    if bloom == u64::MAX {
+        return true;
+    }
+    let first_page = addr >> 12;
+    let last_page = (end - 1) >> 12;
+    if last_page - first_page >= 8 {
+        return true;
+    }
+    (first_page..=last_page).any(|page| ((bloom >> deferred_page_bit(page)) & 1) != 0)
 }
 
 #[inline]
@@ -153,6 +230,14 @@ pub fn note_sync() {
         G_SYNC_SERIAL.0.fetch_add(1, Ordering::Relaxed);
         T_SYNC_SERIAL_BUMPED.set(T_READS_SYNC_SERIAL.get());
     }
+}
+
+/// Called from `GPURender` / fence completion immediately before writing a query or semaphore
+/// payload to guest RAM so any guest CPU thread observing the write cannot race ahead of `draws`
+/// observing the bumped `sync_serial`.
+#[inline]
+pub fn note_sync_from_completion() {
+    G_SYNC_SERIAL.0.fetch_add(1, Ordering::SeqCst);
 }
 
 #[must_use]
@@ -341,7 +426,7 @@ pub struct Delta {
 }
 
 impl Delta {
-    pub const MAX_WRITES: usize = 16;
+    pub const MAX_WRITES: usize = 32;
 
     pub const ZERO: Self = Self {
         binds: [0; 5],
@@ -408,7 +493,7 @@ impl Delta {
 
 /// Moves the delta into `out` and clears it, copying only the active write ranges (matching
 /// The upstream reference `TakeDelta` in `nx2_fast_draw.h:366-380` instead of memcpy/memset of all 544 bytes).
-#[inline]
+#[inline(always)]
 pub fn take_delta(out: &mut Delta) {
     G_THREAD_DELTA.with_borrow_mut(|state| {
         let delta = &mut state.delta;
@@ -425,16 +510,17 @@ pub fn take_delta(out: &mut Delta) {
             out.device_begin[..ndw].copy_from_slice(&delta.device_begin[..ndw]);
             out.device_end[..ndw].copy_from_slice(&delta.device_end[..ndw]);
         }
-        out.no_uniform_keeps = delta.no_uniform_keeps;
+        out.no_uniform_keeps = delta.no_uniform_keeps || T_NO_UNIFORM_KEEPS.get();
         delta.binds = [0; 5];
         delta.num_writes = 0;
         delta.num_device_writes = 0;
         delta.no_uniform_keeps = false;
+        T_NO_UNIFORM_KEEPS.set(false);
     });
 }
 
 /// Reads or changes `g_delta`.
-#[inline]
+#[inline(always)]
 pub fn with_delta<R>(f: impl FnOnce(&mut Delta) -> R) -> R {
     G_THREAD_DELTA.with_borrow_mut(|state| f(&mut state.delta))
 }
@@ -464,10 +550,17 @@ fn append_range(
         ends[last] = ends[last].max(end);
         return false;
     }
+    if last > 0 {
+        let prev = last - 1;
+        if begin <= ends[prev] && begins[prev] <= end {
+            begins[prev] = begins[prev].min(begin);
+            ends[prev] = ends[prev].max(end);
+            return false;
+        }
+    }
     append_range_slow(begins, ends, count, used, begin, end)
 }
 
-#[cold]
 #[inline(never)]
 fn append_range_slow(
     begins: &mut [u64; Delta::MAX_WRITES],
@@ -516,25 +609,25 @@ pub const DEVICE_WRITE_RING_SIZE: usize = 64;
 
 /// Goes up with each inline constant buffer device write.
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn device_write_serial() -> u64 {
-    G_THREAD_DELTA.with_borrow(|state| state.serial)
+    T_DEVICE_WRITE_SERIAL.get()
 }
 
 #[must_use]
-#[inline]
+#[inline(always)]
 pub fn device_writes_clean_since(saved_serial: u64, begin: DAddr, end: DAddr) -> bool {
-    G_THREAD_DELTA.with_borrow(|state| {
-        let cur = state.serial;
-        if saved_serial == cur {
-            return true;
-        }
-        let diff = cur.wrapping_sub(saved_serial);
-        if diff > DEVICE_WRITE_RING_SIZE as u64 {
-            return false;
-        }
+    let cur = T_DEVICE_WRITE_SERIAL.get();
+    if saved_serial == cur {
+        return true;
+    }
+    let diff = cur.wrapping_sub(saved_serial);
+    if diff > DEVICE_WRITE_RING_SIZE as u64 {
+        return false;
+    }
+    T_DEVICE_WRITE_RING.with(|ring| {
         (saved_serial..cur).all(|serial| {
-            let write = state.ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)];
+            let write = ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)].get();
             !(write.0 < end && begin < write.1)
         })
     })
@@ -559,23 +652,31 @@ pub fn note_constant_data(begin: GPUVAddr, end: GPUVAddr) {
 /// The device addresses [begin, end) that inline constant buffer data landed on.
 #[inline(always)]
 pub fn note_device_data_unchecked(begin: DAddr, end: DAddr) {
-    G_THREAD_DELTA.with_borrow_mut(|state| {
-        let serial = state.serial;
-        state.serial = serial + 1;
-        state.ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (begin, end);
-        state.delta.no_uniform_keeps |= append_range(
-            &mut state.delta.device_begin,
-            &mut state.delta.device_end,
-            &mut state.delta.num_device_writes,
-            begin,
-            end,
-        );
+    let serial = T_DEVICE_WRITE_SERIAL.get();
+    T_DEVICE_WRITE_SERIAL.set(serial + 1);
+    T_DEVICE_WRITE_RING.with(|ring| {
+        ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)].set((begin, end));
     });
+    if !T_NO_UNIFORM_KEEPS.get() {
+        G_THREAD_DELTA.with_borrow_mut(|state| {
+            let overflow = append_range(
+                &mut state.delta.device_begin,
+                &mut state.delta.device_end,
+                &mut state.delta.num_device_writes,
+                begin,
+                end,
+            );
+            if overflow {
+                state.delta.no_uniform_keeps = true;
+                T_NO_UNIFORM_KEEPS.set(true);
+            }
+        });
+    }
 }
 
-/// Records both GPU and device inline constant buffer write ranges in a single `const` TLS borrow,
+/// Records both GPU and device inline constant buffer write ranges in a single `const` TLS access,
 /// using the caller's already-loaded `full` (`enabled()`) flag.
-#[inline]
+#[inline(always)]
 pub fn note_constant_and_device_data_with(
     full: bool,
     gpu_begin: GPUVAddr,
@@ -583,28 +684,37 @@ pub fn note_constant_and_device_data_with(
     dev_begin: DAddr,
     dev_end: DAddr,
 ) {
-    G_THREAD_DELTA.with_borrow_mut(|state| {
-        let serial = state.serial;
-        state.serial = serial + 1;
-        state.ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)] = (dev_begin, dev_end);
-        let delta = &mut state.delta;
-        if full {
-            delta.no_uniform_keeps |= append_range(
-                &mut delta.write_begin,
-                &mut delta.write_end,
-                &mut delta.num_writes,
-                gpu_begin,
-                gpu_end,
-            );
-        }
-        delta.no_uniform_keeps |= append_range(
-            &mut delta.device_begin,
-            &mut delta.device_end,
-            &mut delta.num_device_writes,
-            dev_begin,
-            dev_end,
-        );
+    let serial = T_DEVICE_WRITE_SERIAL.get();
+    T_DEVICE_WRITE_SERIAL.set(serial + 1);
+    T_DEVICE_WRITE_RING.with(|ring| {
+        ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)].set((dev_begin, dev_end));
     });
+    if !T_NO_UNIFORM_KEEPS.get() {
+        G_THREAD_DELTA.with_borrow_mut(|state| {
+            let delta = &mut state.delta;
+            if full {
+                delta.no_uniform_keeps |= append_range(
+                    &mut delta.write_begin,
+                    &mut delta.write_end,
+                    &mut delta.num_writes,
+                    gpu_begin,
+                    gpu_end,
+                );
+            }
+            if !delta.no_uniform_keeps {
+                delta.no_uniform_keeps = append_range(
+                    &mut delta.device_begin,
+                    &mut delta.device_end,
+                    &mut delta.num_device_writes,
+                    dev_begin,
+                    dev_end,
+                );
+            }
+            if delta.no_uniform_keeps {
+                T_NO_UNIFORM_KEEPS.set(true);
+            }
+        });
+    }
 }
 
 /// Records both GPU and device inline constant buffer write ranges in a single TLS borrow.

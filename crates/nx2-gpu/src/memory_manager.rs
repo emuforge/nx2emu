@@ -320,6 +320,12 @@ impl MemoryManager<'_> {
         self.memory.find_device(self.space?, GpuVa(at))
     }
 
+    /// The device address, remaining bytes in this mapped span, and page kind.
+    #[must_use]
+    pub fn find_span(&self, at: GPUVAddr) -> Option<(Option<DAddr>, u64, u8)> {
+        self.find(at)
+    }
+
     /// `GpuToCpuAddress`.
     #[must_use]
     pub fn gpu_to_cpu_address(&self, at: GPUVAddr) -> Option<DAddr> {
@@ -482,13 +488,21 @@ impl MemoryManager<'_> {
     /// `GetMemoryLayoutSize`: how far the same page kind goes on.
     #[must_use]
     pub fn get_memory_layout_size(&self, at: GPUVAddr) -> usize {
+        self.get_memory_layout_size_capped(at, usize::MAX)
+    }
+
+    /// `GetMemoryLayoutSize` stopped once the same-kind run reaches `cap` bytes.
+    #[must_use]
+    pub fn get_memory_layout_size_capped(&self, at: GPUVAddr, cap: usize) -> usize {
         let Some((Some(_), mut size, kind)) = self.find(at) else { return 0 };
-        while let Some((Some(_), left, next)) = self.find(at + size)
+        let cap = cap as u64;
+        while size < cap
+            && let Some((Some(_), left, next)) = self.find(at + size)
             && next == kind
         {
             size += left;
         }
-        size as usize
+        size.min(usize::MAX as u64) as usize
     }
 
     /// `GetPageKind`.
@@ -624,8 +638,12 @@ impl Context<'_> {
         }
         self.gpu_memory().back_sparse_write(at, data);
         let which = CacheType::ALL;
+        let check_direct = crate::nx2_fast_draw::has_deferred_direct();
         for (place, part) in self.runs(at, data.len()) {
             let size = part.len() as u64;
+            if check_direct && crate::nx2_fast_draw::maybe_overlaps_deferred_direct(place, size) {
+                self.shared.renderer.flush_deferred_direct_reads(place, size);
+            }
             self.shared.renderer.finish_read(place, size);
             self.shared.renderer.prepare_region_write(place, size, which);
         }
@@ -646,9 +664,18 @@ impl Context<'_> {
             return self.write_for_others(at, data, order, who);
         }
         self.gpu_memory().back_sparse_write(at, data);
-        if self.shared.renderer.has_read_downloads() {
+        let check_reads = self.shared.renderer.has_read_downloads();
+        let check_direct = crate::nx2_fast_draw::has_deferred_direct();
+        if check_reads || check_direct {
             for (place, part) in self.runs(at, data.len()) {
-                self.shared.renderer.finish_read(place, part.len() as u64);
+                let size = part.len() as u64;
+                if check_reads {
+                    self.shared.renderer.finish_read(place, size);
+                }
+                if check_direct && crate::nx2_fast_draw::maybe_overlaps_deferred_direct(place, size)
+                {
+                    self.shared.renderer.flush_deferred_direct_reads(place, size);
+                }
             }
         }
         self.write_memory(at, data, who);

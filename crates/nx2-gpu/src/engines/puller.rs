@@ -366,7 +366,9 @@ impl Context<'_> {
                 .semaphores
                 .semaphore_mirror(address)
                 .filter(|&m| !self.shared.semaphores.is_direct_release_word(m));
-            nx2_fast_draw::break_unsplit(Reason::Call);
+            if properties.has(QueryPropertiesFlags::IsAFence) {
+                nx2_fast_draw::break_unsplit(Reason::Call);
+            }
             self.query(Class::Channel, address, QueryType::Payload, properties, payload, 0);
             if let Some(mirror) = mirror {
                 let properties = properties | QueryPropertiesFlags::Nx2Mirror;

@@ -27,7 +27,6 @@ use crate::memory_manager::{GPUVAddr, Order};
 use crate::mme::{self, CODE_WORDS, Registers};
 use crate::native_qmd::reduce;
 use crate::nx2_fast_draw::{self, Reason};
-use crate::trace::words;
 
 /// `positions`: where macros can start.
 pub(crate) const STARTS: usize = 0x80;
@@ -979,17 +978,19 @@ impl Context<'_> {
         if self.is_front() {
             return self.front_read_for_macro(source, count);
         }
-        let mut bytes = vec![0; count * 4];
+        const { assert!(cfg!(target_endian = "little"), "the console's order of bytes") };
+        let mut out = vec![0u32; count];
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
         let is_mapped = if self.shared.renderer.is_rasterizer() {
             self.flush_for_macro(source, bytes.len());
-            self.read_block_unsafe(source, &mut bytes)
+            self.read_block_unsafe(source, bytes)
         } else {
-            self.read_block(source, &mut bytes, CacheType::ALL)
+            self.read_block(source, bytes, CacheType::ALL)
         };
         if !is_mapped {
             self.shared.unknown("a macro reads where nothing is mapped".into());
         }
-        words(&bytes)
+        out
     }
 
     /// The methods that move data between memory and the macros' own (`SET_MME_MEM_ADDRESS_A` and those behind it).

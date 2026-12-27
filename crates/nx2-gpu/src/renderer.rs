@@ -671,6 +671,10 @@ pub trait Renderer: Send {
     }
     /// Submits any Vulkan work whose submission was deferred while batching on the split back thread.
     fn flush_deferred(&mut self) {}
+    /// Drains `GPURender` before an inline GPU write overwrites guest RAM that an in-flight
+    /// zero-copy deferred UBO or indirect handle read references, and marks `[addr, addr + size)`
+    /// as engine-written so future draws snapshot it via `RenderInlineRing`.
+    fn flush_deferred_direct_reads(&mut self, _addr: DAddr, _size: u64) {}
     /// Submits deferred Vulkan work only if the batching window has elapsed.
     fn flush_deferred_if_due(&mut self) {
         self.flush_deferred();

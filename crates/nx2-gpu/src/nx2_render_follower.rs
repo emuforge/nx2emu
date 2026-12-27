@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 /// Default engine-side micro-handoff before parking (`1 us`, bounded pause with no `Instant::now`).
 pub const DEFAULT_SPIN: Duration = Duration::from_micros(1);
-/// Default render-side spin before parking (`0 us`: structured batched wakes let `GPURender`
-/// park cleanly at 0% CPU between mini-batches instead of busy-waiting for `draws`).
+/// Default render-side spin before parking (`0` = park immediately when the ring is empty so an
+/// idle or producer-paced `GPURender` burns 0% CPU spinning and leaves full turbo/thermal headroom
+/// for `draws` and guest CPU threads).
 pub const DEFAULT_RENDER_SPIN: Duration = Duration::ZERO;
 /// Default ring slot count (power of two).
 pub const DEFAULT_SLOTS: usize = 1024;

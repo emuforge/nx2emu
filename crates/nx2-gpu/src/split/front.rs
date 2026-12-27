@@ -618,9 +618,13 @@ impl Context<'_> {
                     }
                     *reg_slot = argument;
                     *sh_slot = argument;
-                    self.front_flush_instances();
-                    self.channel.front.in_instance_loop = false;
-                    self.channel.front.instance_coalesce_ready = false;
+                    if self.channel.front.pending_instances != 0 {
+                        self.front_flush_instances();
+                    }
+                    if self.channel.front.in_instance_loop {
+                        self.channel.front.in_instance_loop = false;
+                        self.channel.front.instance_coalesce_ready = false;
+                    }
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
@@ -635,9 +639,13 @@ impl Context<'_> {
                         return;
                     }
                     *slot = argument;
-                    self.front_flush_instances();
-                    self.channel.front.in_instance_loop = false;
-                    self.channel.front.instance_coalesce_ready = false;
+                    if self.channel.front.pending_instances != 0 {
+                        self.front_flush_instances();
+                    }
+                    if self.channel.front.in_instance_loop {
+                        self.channel.front.in_instance_loop = false;
+                        self.channel.front.instance_coalesce_ready = false;
+                    }
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];

@@ -437,11 +437,11 @@ impl BackState {
                             }
                         };
                         pos += next_step;
-                        if pos - last_progress >= 16 {
+                        if pos - last_progress >= 64 {
                             if ring.waiting_target() <= pos {
                                 ring.notify_mid_batch(pos);
                                 last_progress = pos;
-                            } else if pos - last_progress >= 64 {
+                            } else if pos - last_progress >= 256 {
                                 ring.publish_progress(pos);
                                 last_progress = pos;
                             }
@@ -537,6 +537,7 @@ impl BackState {
     /// Lets the front have the counts, and what was not understood.
     pub fn tell(&mut self) {
         let shared = &mut self.gpu.shared;
+        shared.flush_unknown_method_cache();
         let notes = &mut *self.notes.lock().unwrap_or_else(PoisonError::into_inner);
         notes.counts += std::mem::take(&mut shared.counts);
         for (from, to) in

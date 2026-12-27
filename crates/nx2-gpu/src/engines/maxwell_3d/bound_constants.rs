@@ -250,13 +250,13 @@ impl Context<'_> {
         // Data that memory already holds changes neither the texture handles nor the uniforms a delta draw
         // keeps from the draw before. On cached pages that the card did not write, the processor's writes
         // notify the caches directly, so an identical write is also a no-op for the host caches.
-        let matches = match place {
-            Some(place) => memory.physical.matches(place, data),
-            None => multipage_matches(memory, device, data),
-        };
         let renderer = &mut self.shared.renderer;
-        let cached_unchanged = matches
-            && !renderer.may_be_gpu_written(device, size as u64)
+        let may_be_gpu = renderer.may_be_gpu_written(device, size as u64);
+        let cached_unchanged = !may_be_gpu
+            && match place {
+                Some(place) => memory.physical.matches(place, data),
+                None => multipage_matches(memory, device, data),
+            }
             && renderer.is_range_cached(device, size);
         let skip_delta =
             cached_unchanged && (!full_fast_draw || nx2_fast_draw::handle_memory_unchanged());
@@ -273,13 +273,16 @@ impl Context<'_> {
                 nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
             }
         }
-        let read_downloads = renderer.read_downloads_may_cover(device, size as u64);
+        let read_downloads = may_be_gpu && renderer.read_downloads_may_cover(device, size as u64);
         if cached_unchanged && !read_downloads {
             return true;
         }
         // `WriteConstantBufferData`
         if read_downloads {
             renderer.finish_read(device, size as u64);
+        }
+        if nx2_fast_draw::maybe_overlaps_deferred_direct(device, size as u64) {
+            renderer.flush_deferred_direct_reads(device, size as u64);
         }
         match place {
             Some(place) => memory.physical.copy_in(place, data),

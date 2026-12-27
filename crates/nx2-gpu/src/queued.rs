@@ -825,6 +825,12 @@ impl Queue {
         }
     }
 
+    pub(crate) fn flush_deferred_direct_reads(&mut self, addr: DAddr, size: u64) {
+        if let Some(renderer) = self.here() {
+            renderer.flush_deferred_direct_reads(addr, size);
+        }
+    }
+
     pub(crate) fn flush_deferred_if_due(&mut self) {
         if let Some(renderer) = self.here() {
             renderer.flush_deferred_if_due();

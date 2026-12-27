@@ -255,7 +255,18 @@ impl Context<'_> {
         let mut page = begin;
         while page < end {
             let page_end = end.min((page & !(PAGE_SIZE - 1)) + PAGE_SIZE);
-            if let Some(device) = memory.0.gpu_to_cpu_address(page) {
+            let gpu_page = page & !(PAGE_SIZE - 1);
+            let slot = ((gpu_page >> 12) & 3) as usize;
+            let cached = self.channel.query_page_cache[slot];
+            let device_page = if cached.0 == gpu_page && cached.1 == map_serial {
+                (cached.2 != !0).then_some(cached.2)
+            } else {
+                let d = memory.0.gpu_to_cpu_address(gpu_page).map(|a| a & !(PAGE_SIZE - 1));
+                self.channel.query_page_cache[slot] = (gpu_page, map_serial, d.unwrap_or(!0));
+                d
+            };
+            if let Some(dev_page) = device_page {
+                let device = dev_page + (page & (PAGE_SIZE - 1));
                 let device_end = device + (page_end - page);
                 if headers.intersects(device, device_end) || samplers.intersects(device, device_end)
                 {

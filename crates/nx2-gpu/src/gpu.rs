@@ -329,9 +329,22 @@ pub struct Shared {
     pub(crate) dma_mid_scratch: Vec<u8>,
     /// Background command-list re-snapshot worker (`DmaPusher::SnapshotCopier`).
     pub(crate) snapshot_copier: SnapshotCopier,
+    /// Single-entry cache for the hottest unknown `(class, method)` key and its buffered repeat
+    /// count so repeated unnamed method writes avoid `format!` and `BTreeMap` lookups.
+    pub(crate) last_unknown_method: Option<(Class, usize, String)>,
+    pub(crate) last_unknown_count: u64,
 }
 
 impl Shared {
+    /// Flushes any buffered repeat count for `last_unknown_method` into `self.unknown`.
+    pub(crate) fn flush_unknown_method_cache(&mut self) {
+        let pending = std::mem::take(&mut self.last_unknown_count);
+        if pending != 0
+            && let Some((_, _, ref key)) = self.last_unknown_method
+        {
+            *self.unknown.entry(key.clone()).or_default() += pending;
+        }
+    }
     pub(crate) fn unknown(&mut self, what: String) {
         if self.strict && self.stopped.is_none() {
             self.stopped = Some(what.clone());
@@ -491,6 +504,7 @@ impl Shared {
 
     /// Takes over what the renderer's side has to say.
     pub(crate) fn take_notes(&mut self) {
+        self.flush_unknown_method_cache();
         if let Some(split) = &mut self.split {
             let notes = split.take_notes();
             self.counts += notes.counts;
@@ -739,6 +753,8 @@ impl Gpu {
             dma_dst_scratch: Vec::new(),
             dma_mid_scratch: Vec::new(),
             snapshot_copier: SnapshotCopier::default(),
+            last_unknown_method: None,
+            last_unknown_count: 0,
         };
         Self { shared, channels: BTreeMap::new() }
     }
@@ -1054,22 +1070,52 @@ impl Context<'_> {
         }
     }
 
+    /// Cached GPU address -> device address lookup for hot per-draw query/semaphore paths.
+    #[inline]
+    pub(crate) fn gpu_to_cpu_address_cached(
+        &mut self,
+        address: GPUVAddr,
+    ) -> Option<crate::memory_manager::DAddr> {
+        let gpu_page = address & !0xfff;
+        let off = address & 0xfff;
+        let map_serial = self.map_serial();
+        let slot = ((gpu_page >> 12) & 3) as usize;
+        let entry = self.channel.query_page_cache[slot];
+        if entry.0 == gpu_page && entry.1 == map_serial {
+            return (entry.2 != !0).then_some(entry.2 + off);
+        }
+        let dev_page = self.gpu_memory().gpu_to_cpu_address(gpu_page).map(|d| d & !0xfff);
+        self.channel.query_page_cache[slot] = (gpu_page, map_serial, dev_page.unwrap_or(!0));
+        dev_page.map(|d| d + off)
+    }
+
     /// The front of the split does not wait for this release: the work that waits for it comes behind it.
     pub(crate) fn promise(&mut self, address: GPUVAddr, payload: u32) {
         if self.shared.is_back
-            && let Some(device) = self.gpu_memory().gpu_to_cpu_address(address)
+            && let Some(device) = self.gpu_to_cpu_address_cached(address)
         {
             self.shared.semaphores.promise(device, payload);
         }
     }
 
     /// Says so when a method is not in the class's header, or is one that the upstream reference only stores.
+    #[inline]
     pub(crate) fn named(&mut self, class: Class, method: usize) {
         if method == REPORT_SEMAPHORE_EXECUTE && matches!(class, Class::Threed | Class::Compute) {
             self.shared.missing("semaphores that the methods 0x56 to 0x5a release");
         }
         if !class.is_known(method) {
-            self.shared.unknown(format!("{class:?} method {method:#05x} without a name"));
+            if let Some((last_class, last_method, _)) = self.shared.last_unknown_method
+                && last_class == class
+                && last_method == method
+            {
+                self.shared.last_unknown_count += 1;
+                return;
+            }
+            self.shared.flush_unknown_method_cache();
+            let key = format!("{class:?} method {method:#05x} without a name");
+            self.shared.unknown(key.clone());
+            self.shared.last_unknown_method = Some((class, method, key));
         }
     }
 }

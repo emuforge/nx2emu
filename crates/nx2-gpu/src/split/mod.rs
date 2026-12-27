@@ -352,41 +352,55 @@ impl Split {
                 let fenced_landed = self.ring.fenced_landed();
                 let single_page = at.is_multiple_of(4) && (at & 0xfff) + size <= 0x1000;
                 if single_page && let Some(device) = memory.gpu_to_cpu_address(at) {
-                    let write = SemaphoreWrite {
-                        position,
-                        payload: payload.unwrap_or(0),
-                        known: payload.is_some(),
-                        at_least,
-                        fenced: landing == Landing::Fenced,
-                    };
-                    if mirror {
-                        self.writes.note_mirror_semaphore(device, write, ran, fenced_landed);
+                    if !mirror
+                        && size == 16
+                        && payload.is_none()
+                        && landing == Landing::Fenced
+                        && device.is_multiple_of(16)
+                    {
+                        self.writes.note_wide_unknown_fenced(device, position, fenced_landed);
                     } else {
-                        self.writes.note_semaphore(device, write, ran, fenced_landed);
-                    }
-                    if size >= 16 {
-                        // 16-byte report: +4 is upper 32-bit payload (0 when payload known),
-                        // +8..+16 is the 64-bit GPU timestamp (unknown).
-                        let hi = SemaphoreWrite {
+                        let write = SemaphoreWrite {
                             position,
-                            payload: 0,
+                            payload: payload.unwrap_or(0),
                             known: payload.is_some(),
-                            at_least: false,
+                            at_least,
                             fenced: landing == Landing::Fenced,
                         };
                         if mirror {
-                            self.writes.note_mirror_semaphore(device + 4, hi, ran, fenced_landed);
+                            self.writes.note_mirror_semaphore(device, write, ran, fenced_landed);
                         } else {
-                            self.writes.note_semaphore(device + 4, hi, ran, fenced_landed);
+                            self.writes.note_semaphore(device, write, ran, fenced_landed);
                         }
-                        self.writes.note_unknown_writes(
-                            device + 8,
-                            8,
-                            position,
-                            landing,
-                            mirror,
-                            (ran, fenced_landed),
-                        );
+                        if size >= 16 {
+                            // 16-byte report: +4 is upper 32-bit payload (0 when payload known),
+                            // +8..+16 is the 64-bit GPU timestamp (unknown).
+                            let hi = SemaphoreWrite {
+                                position,
+                                payload: 0,
+                                known: payload.is_some(),
+                                at_least: false,
+                                fenced: landing == Landing::Fenced,
+                            };
+                            if mirror {
+                                self.writes.note_mirror_semaphore(
+                                    device + 4,
+                                    hi,
+                                    ran,
+                                    fenced_landed,
+                                );
+                            } else {
+                                self.writes.note_semaphore(device + 4, hi, ran, fenced_landed);
+                            }
+                            self.writes.note_unknown_writes(
+                                device + 8,
+                                8,
+                                position,
+                                landing,
+                                mirror,
+                                (ran, fenced_landed),
+                            );
+                        }
                     }
                 } else {
                     // Unaligned, page-crossing, or unmapped semaphore release falls back to

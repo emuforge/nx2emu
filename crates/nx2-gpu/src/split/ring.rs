@@ -386,7 +386,7 @@ impl<T> Front<T> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn maybe_publish(&mut self) {
         if self.publish_held {
             return;

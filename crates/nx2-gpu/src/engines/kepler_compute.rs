@@ -658,11 +658,13 @@ impl Context<'_> {
 /// The functions that `ProcessNativeMethod` hands to `NativeQmdScheduler::Signal`.
 impl Host for Context<'_> {
     fn read(&mut self, address: u64) -> Option<Descriptor> {
+        const { assert!(cfg!(target_endian = "little"), "the console's order of bytes") };
         if !self.gpu_memory().is_fully_mapped_range(address, 256) {
             return None;
         }
-        let words = self.gpu_memory().read_words_unsafe(address, 64);
-        words.try_into().ok()
+        let mut words = [0u32; 64];
+        self.gpu_memory().read_block_unsafe(address, bytemuck::cast_slice_mut(&mut words));
+        Some(words)
     }
 
     fn dispatch(&mut self, qmd: &Descriptor) -> bool {

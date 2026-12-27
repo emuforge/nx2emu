@@ -448,10 +448,10 @@ impl Writes {
         words_mask: &mut u64,
         key: &mut u64,
     ) {
-        if index >= NUM_REGS {
+        let word = index >> 6;
+        if word >= MASK_WORDS {
             return;
         }
-        let word = index >> 6;
         self.dirty[word] |= watched << (index & 63);
         *words_mask |= watched << word;
         *key |= is_key;
@@ -468,13 +468,16 @@ impl Writes {
         words_mask: &mut u64,
         key: &mut u64,
     ) {
-        if index >= NUM_REGS {
+        if watched == 0 {
             return;
         }
         let word = index >> 6;
-        let bit = watched << (index & 63);
+        if word >= MASK_WORDS {
+            return;
+        }
+        let bit = 1_u64 << (index & 63);
         self.dirty[word] |= bit;
-        *words_mask |= watched << word;
+        *words_mask |= 1_u64 << word;
         *key |= self.key_mask[word] & bit;
     }
 
@@ -599,18 +602,18 @@ impl Writes {
                 if word < MASK_WORDS {
                     let mut bits = std::mem::replace(&mut self.dirty[word], 0);
                     let reg_base = (word * 64) as u32;
-                    let count = bits.count_ones() as usize;
-                    packet.words.reserve(count);
+                    let regs_chunk = &reg_array[word * 64..word * 64 + 64];
+                    packet.words.reserve(bits.count_ones() as usize);
                     while bits != 0 {
-                        let index = reg_base + bits.trailing_zeros();
+                        let lane = bits.trailing_zeros();
                         bits &= bits - 1;
-                        packet.words.push(RegPair { index, value: reg_array[index as usize] });
+                        packet.words.push(RegPair {
+                            index: reg_base + lane,
+                            value: regs_chunk[lane as usize],
+                        });
                     }
                 }
             } else {
-                if packet.words.capacity() < 32 {
-                    packet.words.reserve(32);
-                }
                 let mut wm = wm_all;
                 while wm != 0 {
                     let word = wm.trailing_zeros() as usize;
@@ -620,10 +623,14 @@ impl Writes {
                     wm &= wm - 1;
                     let mut bits = std::mem::replace(&mut self.dirty[word], 0);
                     let reg_base = (word * 64) as u32;
+                    let regs_chunk = &reg_array[word * 64..word * 64 + 64];
                     while bits != 0 {
-                        let index = reg_base + bits.trailing_zeros();
+                        let lane = bits.trailing_zeros();
                         bits &= bits - 1;
-                        packet.words.push(RegPair { index, value: reg_array[index as usize] });
+                        packet.words.push(RegPair {
+                            index: reg_base + lane,
+                            value: regs_chunk[lane as usize],
+                        });
                     }
                 }
             }

@@ -80,23 +80,59 @@ struct WriteSet {
 
 impl WriteSet {
     /// `NoteSetWrite`.
+    #[inline(always)]
     fn note(&mut self, granule: u64, position: u64) {
-        let known =
-            (0..WAYS).find(|&way| self.positions[way] != 0 && self.granules[way] == granule);
-        let way = known.unwrap_or_else(|| {
-            let oldest = (0..WAYS).min_by_key(|&way| self.positions[way]).unwrap_or_default();
-            self.evicted = self.evicted.max(self.positions[oldest]);
-            (self.positions[oldest], self.granules[oldest]) = (0, granule);
-            oldest
-        });
-        self.positions[way] = self.positions[way].max(position);
+        if self.positions[0] != 0 && self.granules[0] == granule {
+            self.positions[0] = self.positions[0].max(position);
+            return;
+        }
+        if self.positions[1] != 0 && self.granules[1] == granule {
+            self.positions[1] = self.positions[1].max(position);
+            return;
+        }
+        if self.positions[2] != 0 && self.granules[2] == granule {
+            self.positions[2] = self.positions[2].max(position);
+            return;
+        }
+        if self.positions[3] != 0 && self.granules[3] == granule {
+            self.positions[3] = self.positions[3].max(position);
+            return;
+        }
+        let mut oldest = 0usize;
+        let mut oldest_pos = self.positions[0];
+        if self.positions[1] < oldest_pos {
+            oldest = 1;
+            oldest_pos = self.positions[1];
+        }
+        if self.positions[2] < oldest_pos {
+            oldest = 2;
+            oldest_pos = self.positions[2];
+        }
+        if self.positions[3] < oldest_pos {
+            oldest = 3;
+            oldest_pos = self.positions[3];
+        }
+        self.evicted = self.evicted.max(oldest_pos);
+        self.granules[oldest] = granule;
+        self.positions[oldest] = position;
     }
 
     /// `SetTarget`.
+    #[inline(always)]
     fn target(&self, granule: u64) -> u64 {
-        let known =
-            (0..WAYS).find(|&way| self.positions[way] != 0 && self.granules[way] == granule);
-        known.map_or(self.evicted, |way| self.positions[way])
+        if self.positions[0] != 0 && self.granules[0] == granule {
+            return self.positions[0];
+        }
+        if self.positions[1] != 0 && self.granules[1] == granule {
+            return self.positions[1];
+        }
+        if self.positions[2] != 0 && self.granules[2] == granule {
+            return self.positions[2];
+        }
+        if self.positions[3] != 0 && self.granules[3] == granule {
+            return self.positions[3];
+        }
+        self.evicted
     }
 }
 
@@ -111,15 +147,24 @@ impl Table {
         Self { sets: vec![WriteSet::default(); 1 << slot_bits], granule_bits, slot_bits }
     }
 
+    #[inline(always)]
     const fn slot(&self, granule: u64) -> usize {
         (granule.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - self.slot_bits)) as usize
     }
 
+    #[inline(always)]
     fn note(&mut self, at: DAddr, size: u64, position: u64) {
         if size == 0 {
             return;
         }
-        for granule in at >> self.granule_bits..=(at + size - 1) >> self.granule_bits {
+        let g0 = at >> self.granule_bits;
+        let g1 = (at + size - 1) >> self.granule_bits;
+        if g0 == g1 {
+            let slot = self.slot(g0);
+            self.sets[slot].note(g0, position);
+            return;
+        }
+        for granule in g0..=g1 {
             let slot = self.slot(granule);
             self.sets[slot].note(granule, position);
         }
@@ -209,8 +254,15 @@ pub(crate) struct Writes {
     last_fine_pos: u64,
     semaphores: SemaphoreMap,
     semaphores_limit: usize,
+    semaphores_max_fenced: u64,
     mirror_semaphores: SemaphoreMap,
     mirror_semaphores_limit: usize,
+    mirror_semaphores_max_fenced: u64,
+    /// 16-byte-aligned unknown fenced reports (`ZPassPixelCount64` etc.): stores one `u64`
+    /// position per 16-byte report instead of 4 `SemaphoreWrite` entries in `semaphores`.
+    wide_fenced: HashMap<DAddr, u64, BuildHasherDefault<FastU64Hasher>>,
+    wide_fenced_limit: usize,
+    wide_fenced_max: u64,
 }
 
 impl Default for Writes {
@@ -240,8 +292,13 @@ impl Default for Writes {
             last_fine_pos: 0,
             semaphores: SemaphoreMap::default(),
             semaphores_limit: SEMAPHORES,
+            semaphores_max_fenced: 0,
             mirror_semaphores: SemaphoreMap::default(),
             mirror_semaphores_limit: SEMAPHORES,
+            mirror_semaphores_max_fenced: 0,
+            wide_fenced: HashMap::default(),
+            wide_fenced_limit: SEMAPHORES,
+            wide_fenced_max: 0,
         }
     }
 }
@@ -619,10 +676,16 @@ impl Writes {
         write.position <= ran && (!write.fenced || write.position <= fenced_landed)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn insert_semaphore(
         map: &mut SemaphoreMap,
         limit: &mut usize,
+        map_max_fenced: &mut u64,
         other: &SemaphoreMap,
+        other_max_fenced: u64,
+        wide_fenced: &HashMap<DAddr, u64, BuildHasherDefault<FastU64Hasher>>,
+        wide_fenced_max: u64,
         at: DAddr,
         write: SemaphoreWrite,
         ran: u64,
@@ -635,14 +698,22 @@ impl Writes {
             map.retain(|_, w| !Self::in_memory(*w, ran, fenced_landed));
             *limit = SEMAPHORES.max(map.len().saturating_mul(2));
         }
-        let has_pending_fenced = |m: &SemaphoreMap| {
-            m.get(&word)
+        if write.fenced {
+            *map_max_fenced = (*map_max_fenced).max(write.position);
+            map.insert(word, write);
+            return;
+        }
+        let other_has_fenced = other_max_fenced > fenced_landed
+            && !other.is_empty()
+            && other
+                .get(&word)
                 .copied()
-                .is_some_and(|prev| prev.fenced && !Self::in_memory(prev, ran, fenced_landed))
-        };
-        if !write.fenced && (has_pending_fenced(map) || has_pending_fenced(other)) {
-            // An earlier fenced release (direct or mirrored) may land after an immediate write:
-            // mark unknown and fenced (upstream `gpu_split.cpp:723-786`).
+                .is_some_and(|prev| prev.fenced && !Self::in_memory(prev, ran, fenced_landed));
+        let wide_has_fenced = wide_fenced_max > fenced_landed
+            && !wide_fenced.is_empty()
+            && wide_fenced.get(&(word & !15)).is_some_and(|&pos| pos > fenced_landed);
+        if other_has_fenced || wide_has_fenced {
+            *map_max_fenced = (*map_max_fenced).max(write.position);
             map.insert(
                 word,
                 SemaphoreWrite {
@@ -655,7 +726,45 @@ impl Writes {
             );
             return;
         }
-        map.insert(word, write);
+        if *map_max_fenced <= fenced_landed {
+            map.insert(word, write);
+            return;
+        }
+        match map.entry(word) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let prev = *entry.get();
+                if prev.fenced && !Self::in_memory(prev, ran, fenced_landed) {
+                    *map_max_fenced = (*map_max_fenced).max(write.position);
+                    entry.insert(SemaphoreWrite {
+                        position: write.position,
+                        payload: write.payload,
+                        known: false,
+                        at_least: false,
+                        fenced: true,
+                    });
+                } else {
+                    entry.insert(write);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(write);
+            }
+        }
+    }
+
+    /// Fast path for 16-byte-aligned unknown fenced reports (`ZPassPixelCount64` etc., non-mirror):
+    /// records one `u64` entry per 16-byte report and marks `semaphore_granules` once instead of
+    /// 4 separate `SemaphoreWrite` inserts.
+    #[inline]
+    pub fn note_wide_unknown_fenced(&mut self, at: DAddr, position: u64, fenced_landed: u64) {
+        debug_assert!(at.is_multiple_of(16));
+        if self.wide_fenced.len() >= self.wide_fenced_limit {
+            self.wide_fenced.retain(|_, &mut pos| pos > fenced_landed);
+            self.wide_fenced_limit = SEMAPHORES.max(self.wide_fenced.len().saturating_mul(2));
+        }
+        self.wide_fenced_max = self.wide_fenced_max.max(position);
+        self.wide_fenced.insert(at, position);
+        self.note_semaphore_range(at, 16, position);
     }
 
     /// `NoteSemaphoreWrite`. `ran` and `fenced_landed` say how far the back and its fences are.
@@ -672,7 +781,11 @@ impl Writes {
             Self::insert_semaphore(
                 &mut self.semaphores,
                 &mut self.semaphores_limit,
+                &mut self.semaphores_max_fenced,
                 &self.mirror_semaphores,
+                self.mirror_semaphores_max_fenced,
+                &self.wide_fenced,
+                self.wide_fenced_max,
                 word,
                 unknown,
                 ran,
@@ -681,7 +794,11 @@ impl Writes {
             Self::insert_semaphore(
                 &mut self.semaphores,
                 &mut self.semaphores_limit,
+                &mut self.semaphores_max_fenced,
                 &self.mirror_semaphores,
+                self.mirror_semaphores_max_fenced,
+                &self.wide_fenced,
+                self.wide_fenced_max,
                 word + 4,
                 unknown,
                 ran,
@@ -693,7 +810,11 @@ impl Writes {
         Self::insert_semaphore(
             &mut self.semaphores,
             &mut self.semaphores_limit,
+            &mut self.semaphores_max_fenced,
             &self.mirror_semaphores,
+            self.mirror_semaphores_max_fenced,
+            &self.wide_fenced,
+            self.wide_fenced_max,
             at,
             write,
             ran,
@@ -716,7 +837,11 @@ impl Writes {
             Self::insert_semaphore(
                 &mut self.mirror_semaphores,
                 &mut self.mirror_semaphores_limit,
+                &mut self.mirror_semaphores_max_fenced,
                 &self.semaphores,
+                self.semaphores_max_fenced,
+                &self.wide_fenced,
+                self.wide_fenced_max,
                 word,
                 unknown,
                 ran,
@@ -725,7 +850,11 @@ impl Writes {
             Self::insert_semaphore(
                 &mut self.mirror_semaphores,
                 &mut self.mirror_semaphores_limit,
+                &mut self.mirror_semaphores_max_fenced,
                 &self.semaphores,
+                self.semaphores_max_fenced,
+                &self.wide_fenced,
+                self.wide_fenced_max,
                 word + 4,
                 unknown,
                 ran,
@@ -737,7 +866,11 @@ impl Writes {
         Self::insert_semaphore(
             &mut self.mirror_semaphores,
             &mut self.mirror_semaphores_limit,
+            &mut self.mirror_semaphores_max_fenced,
             &self.semaphores,
+            self.semaphores_max_fenced,
+            &self.wide_fenced,
+            self.wide_fenced_max,
             at,
             write,
             ran,
@@ -776,8 +909,30 @@ impl Writes {
 
     /// `QueuedSemaphoreWriteAt`: the last direct release of a word that has NOT landed in memory yet.
     pub fn semaphore(&self, at: DAddr, ran: u64, fenced_landed: u64) -> Option<SemaphoreWrite> {
-        let w = self.semaphores.get(&(at & !3)).copied()?;
-        (!Self::in_memory(w, ran, fenced_landed)).then_some(w)
+        let direct = self
+            .semaphores
+            .get(&(at & !3))
+            .copied()
+            .filter(|&w| !Self::in_memory(w, ran, fenced_landed));
+        let wide = if self.wide_fenced_max > fenced_landed {
+            self.wide_fenced.get(&(at & !15)).copied().filter(|&pos| pos > fenced_landed).map(
+                |position| SemaphoreWrite {
+                    position,
+                    payload: 0,
+                    known: false,
+                    at_least: false,
+                    fenced: true,
+                },
+            )
+        } else {
+            None
+        };
+        match (direct, wide) {
+            (Some(a), Some(b)) => Some(if b.position >= a.position { b } else { a }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// `QueuedMirrorSemaphoreWriteAt`: the last mirror release of a word that has NOT landed yet.

@@ -16,6 +16,29 @@
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FastU32Hasher(u64);
+
+impl Hasher for FastU32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type FastPageMap = HashMap<u32, Vec<u32>, BuildHasherDefault<FastU32Hasher>>;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
@@ -145,7 +168,7 @@ pub struct DeviceRanges {
     /// Fast atomic count of entries in `kept_pages` so the mapped fast path takes no lock.
     kept_count: AtomicUsize,
     /// `compressed_device_addr`: the device pages of a page of memory. Its lock is `mapping_guard`.
-    device_pages: Mutex<HashMap<u32, Vec<u32>>>,
+    device_pages: Mutex<FastPageMap>,
     /// How many pages of memory are in `device_pages`.
     backed: AtomicUsize,
     /// `translation_generation`
@@ -218,7 +241,7 @@ impl DeviceRanges {
     }
 
     /// Gives a page other memory, or none.
-    fn set(&self, device_pages: &mut HashMap<u32, Vec<u32>>, page: usize, entry: u32) {
+    fn set(&self, device_pages: &mut FastPageMap, page: usize, entry: u32) {
         let part = match entry {
             0 => self.parts[page / PART].get(),
             _ => Some(

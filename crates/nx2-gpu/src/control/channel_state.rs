@@ -23,6 +23,9 @@ pub struct Channel {
     pub(crate) front: ChannelFront,
     /// What the channel waits for.
     pub hold: Option<Hold>,
+    /// 4-entry direct-mapped GPU page -> device page cache `(gpu_page, map_serial, device_page)`
+    /// for hot per-draw query/semaphore lookups (`promise`, `note_fast_draw_constant_data`).
+    pub(crate) query_page_cache: [(u64, u64, u64); 4],
 }
 
 impl Channel {
@@ -36,6 +39,7 @@ impl Channel {
             puller: Puller::default(),
             front: ChannelFront::default(),
             hold: None,
+            query_page_cache: [(!0, 0, 0); 4],
         }
     }
 

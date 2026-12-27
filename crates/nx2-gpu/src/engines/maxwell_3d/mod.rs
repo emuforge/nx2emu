@@ -906,6 +906,7 @@ impl Context<'_> {
         let query_type = QueryType(query.report().0);
         let (payload, subreport) = (report_semaphore.payload, query.sub_report());
         if nx2_fast_draw::enabled()
+            && query_type == QueryType::Payload
             && matches!(
                 query.operation(),
                 report_semaphore::Operation::Release | report_semaphore::Operation::ReportOnly
@@ -1069,6 +1070,9 @@ impl Context<'_> {
     #[cold]
     #[inline(never)]
     fn process_cb_multi_data_fallback(&mut self, address: u64, bytes: &[u8]) {
+        if nx2_fast_draw::has_deferred_direct() {
+            self.shared.renderer.flush_deferred_direct_reads(0, u64::MAX);
+        }
         if nx2_fast_draw::uniform_delta_enabled() {
             self.note_fast_draw_constant_data(address, address + bytes.len() as u64);
         }
