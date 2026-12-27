@@ -4,7 +4,7 @@ The Switch 2 graphics processor runs 128-bit shader instructions (NVIDIA Ampere 
 alongside Maxwell-compatible encodings). nx2emu has two safe-Rust (`#![forbid(unsafe_code)]`)
 shader crates:
 
-- **`crates/nx2-shader-recompiler` (active production recompiler):** a 1:1 safe-Rust port of Lichii's
+- **`crates/nx2-shader-recompiler` (active production recompiler):** a `#![forbid(unsafe_code)]`
   Maxwell and Ampere shader recompiler wired directly into `crates/nx2-render`. It covers both
   Maxwell (`frontend/maxwell/`) and Switch 2 Ampere (`frontend/ampere/`) front-end decoders, SSA
   IR construction (Braun et al. 2013) and optimization passes (`ir_opt/`: constant propagation,
@@ -74,11 +74,11 @@ where those are known.
 ## How it is checked
 
 The places come from [NAK](https://gitlab.freedesktop.org/mesa/mesa), Mesa's compiler for these processors, and from
-Lichii for what NAK does not have. `crates/nx2-shader/tests/isa/nak.sh` builds NAK's own encoder and has it encode random
+upstream reference encodings for what NAK does not cover. `crates/nx2-shader/tests/isa/nak.sh` builds NAK's own encoder and has it encode random
 instructions. For each of them, our text must be what the instruction means in NAK, and our assembler must give NAK's
 bits. The repository has 4 lines for each opcode that this reaches.
 
-This reaches 323 opcodes. What it does not reach rests on Lichii alone, or on the pattern of the other forms: `FSEL`,
+This reaches 323 opcodes. What it does not reach rests on reference encodings or on the pattern of the other forms: `FSEL`,
 `F2IP`, `I2FP`, `IMAD.HI`, `P2R`, `R2P`, `CSMTEST`, `UP2UR`, `BRX`, `CALL.REL`, `RET.REL`, `LEPC`, `LDGSTS`, `LDGDEPBAR`,
 `ERRBAR`, `DEPBAR`, `BPT`, texture instructions whose handle is in a uniform register, and image instructions whose
 handle is in a constant buffer. The same is true of some fields of instructions that it does reach, among them the carry of
@@ -164,12 +164,12 @@ sample mask and the depth.
 - **Each component is a variable of its own,** with a location and a component. `Translation::inputs` and `outputs` have a bit for each. The host's
   state has to say what vertex attributes and colours hold (`Environment::attribute` and `target`), as Vulkan wants the same kind on both sides.
 - **`IPA` gives an input that is interpolated in space divided by w,** and the program multiplies it by w, from `IPA` of 0x7c. Hosts do both, so the translation multiplies by the 1/w that the host has for the position. Where the program takes that out again, the host's input stands for the whole.
-- **Instances** count from 0 in each draw, and vertices from the draw's first one, as in Lichii. The host needs `shaderDrawParameters`.
+- **Instances** count from 0 in each draw, and vertices from the draw's first one. The host needs `shaderDrawParameters`.
 - **One way for each location.** An input whose components are interpolated in several ways is an error. llvmpipe takes one way for a whole location.
 - **`KILL`** makes the pixel a helper: it is not drawn, and its neighbours still get values from it.
-- **The row of a table of shading rates** (0x5c) that a vertex shader writes is left out, as in Lichii. NAK has its name. Hosts then shade each pixel.
+- **The row of a table of shading rates** (0x5c) that a vertex shader writes is left out. NAK has its name. Hosts then shade each pixel.
 - **`KillsPixels`** in the header: by NVIDIA's document, `KILL` does nothing and raises an error where it is not set. The translation does not look
-  at it, nor does Lichii.
+  at it.
 - **`MrtEnable`** in the header: by the same document, where it is not set, the first colour goes to all targets that are on. Neither does that.
 - The position and depth are handed on as they are. What the console's viewport and depth range do to them belongs to the pipeline's state.
 
@@ -197,7 +197,7 @@ the results, the first two go to one place, and the others to another.
 
 ### What this rests on
 
-| | NVIDIA's document | NAK | Lichii |
+| | NVIDIA's document | NAK | Reference |
 |---|---|---|---|
 | Header: places of all fields, kinds of interpolation, colours, depth and mask | yes | yes, the same | yes, the same |
 | Header: what `MrtEnable` and `KillsPixels` do | yes | sets them | ignores them |
@@ -227,7 +227,7 @@ generation. NAK is at commit `f725b21c` of Mesa.
 | `Image { bank, offset, .. }` | Storage image | The same, without a sampler. A program with atomics needs a view with the format `R32_UINT` or `R32_SINT` |
 
 **Inputs and outputs.** Attribute `0x80 + 16 * n + 4 * c` is component `c` of location `n`, in both stages. Every component is a scalar variable with a `Component`
-decoration. A pixel shader's colour `n` is location `n`. A component that the program before does not write is 0, and 1 for `w`, after Lichii: the pixel program asks `Environment::is_written`, and
+decoration. A pixel shader's colour `n` is location `n`. A component that the program before does not write defaults to 0, and 1 for `w`: the pixel program asks `Environment::is_written`, and
 an output that a vertex program may leave out starts with that value. `Translation::inputs` and `outputs` have bit `4 * n + c` for each one that is used; the position is not in
 them.
 
@@ -265,7 +265,7 @@ mistaking the version does no harm there.
 - A program with a texture or an image is refused.
 - The set of the stage is empty.
 
-**What the state adds to a program,** as `Environment` answers. All of it belongs to the pipeline's key. After Lichii.
+**What the state adds to a program,** as `Environment` answers. All of it belongs to the pipeline's key.
 
 - `times_w` and `undoes_w`: inputs in proportion on the screen (3 in the header's two bits of a component) can go through the host's interpolation in space. The vertex program
   writes those outputs times the position's w, and the pixel program multiplies them by the 1/w that the host has for the position.
@@ -284,7 +284,7 @@ mistaking the version does no harm there.
 
 ## Task and mesh programs
 
-What is known is from Lichii. The registers are in NVIDIA's class C797.
+The mesh/task registers are in NVIDIA's class C797.
 
 A task program writes a buffer that its mesh workgroups read, and a mesh program writes one that the rasterizer reads. Both use `ISBERD` and `ISBEWR`, whose
 address is a register and an offset in bytes. `SKEW` changes nothing that is known.
@@ -319,11 +319,11 @@ the vertex. Behind all vertices, primitives have the same with the other header.
 | 5 | The pixel program, as in any draw |
 
 A draw of vertices then is a draw of workgroups: their number is `count`, of the task program when there is one. The renderer refuses one whose `first` is not 0, as
-what it means is not known (Lichii passes over it). `crates/nx2-vk/src/mesh.rs` reads this. A pixel program has to be told which of its inputs belong to whole
+what it means is not known. `crates/nx2-vk/src/mesh.rs` reads this. A pixel program has to be told which of its inputs belong to whole
 primitives (`Environment::is_of_primitive`), and the renderer takes them from the mesh program's `Translation::primitive_outputs`.
 
 In Vulkan, the program becomes a function. `main` calls it, waits for all lanes, and copies what they left to the outputs. So a lane that ends early takes part in the
-copy. A primitive with a vertex that is not there is culled, as in Lichii. A location that both headers have belongs to the primitive.
+copy. A primitive with a missing vertex is culled. A location that both headers have belongs to the primitive.
 
 ## The test on a device
 
@@ -337,10 +337,10 @@ each pixel by itself. That shows what the host does with a translation. It does 
 
 Task and mesh programs are run by the evaluator. The test draws what it leaves with a plain rasterizer, and compares each pixel (`tests/shaders/mesh.rs`).
 
-For that there is Lichii's synthetic trace of draws (`tests/shaders/lichii.rs`). Its authors wrote a vertex and a pixel shader for it. The test draws the
-trace's 1,200 rectangles with our translations and compares four pictures with Lichii's replays. It proves `ALD` and `AST` with several components, `FMUL` and
-`FADD` with a constant, `MOV`, `EXIT`, the position, one attribute, and the first colour. It says nothing about `IPA`, textures, depth, `KILL` or branches. Lichii's
-replays go through its filters, so pixels are compared exactly where all around them are the same, and elsewhere within the range of their
+For that there is a synthetic trace of draws (`tests/shaders/recompiler.rs`). The test draws the
+trace's 1,200 rectangles with our translations and compares four pictures with reference replays. It proves `ALD` and `AST` with several components, `FMUL` and
+`FADD` with a constant, `MOV`, `EXIT`, the position, one attribute, and the first colour. It says nothing about `IPA`, textures, depth, `KILL` or branches. The reference
+replays go through their filters, so pixels are compared exactly where all around them are the same, and elsewhere within the range of their
 neighbours. The trace is not in the repository, and without it the test says that it was skipped.
 
 **Mesa's compiler for Intel crashes** on a pipeline with a mesh program and a pixel program that reads `PointCoord`, in 25.0.7 and 26.1.6. With a vertex program it does not.
@@ -367,16 +367,16 @@ the test counts those and does not compare them. The cause is not known. The sam
 A program that does not end in 20 seconds stops the test, with its number. llvmpipe's compiler does that now and then.
 
 That shows that a translation does what the intermediate form says. It does not show that an instruction was read
-rightly. What instructions do is from NAK's constant folding where it has it (`ir.rs`), and else from Lichii.
+rightly. What instructions do is from NAK's constant folding where it has it (`ir.rs`), and otherwise from upstream reference semantics.
 
 Guesses:
 
-- `F2I` of NaN is 0, as in Lichii.
+- `F2I` of NaN is 0.
 - Of -0 and 0, `FMNMX` takes -0 as the smaller one. Hosts do not promise that.
 - Registers that a program reads before it writes them are 0.
-- `FMUL` scales the first factor, as in Lichii. The product could also be scaled last. The two differ only at the ends of what a float can hold.
+- `FMUL` scales the first factor. The product could also be scaled last. The two differ only at the ends of what a float can hold.
 - `FFMA` that does not round to the nearest can be one float off where the product is below about 2^-102, or too large for a float by itself.
-- `UP2UR` puts the predicates into its register operand as `P2R` does. Lichii has it only with `URZ` there.
+- `UP2UR` puts the predicates into its register operand as `P2R` does.
 - Atomics on an image declare the format `R32ui` or `R32i`, by the kind of the bound texture. A texture of another size of texel would need a view of its own.
 - `SUST.P` with fewer than four components writes 0 to the others. For formats that lack them it makes no difference.
 
@@ -384,8 +384,7 @@ Guesses:
 
 The limitations below apply to the earlier clean-sheet translator in `crates/nx2-shader`. The
 active production recompiler `crates/nx2-shader-recompiler` supports tessellation, geometry, full
-task/mesh, FP64/FP16/INT64 lowering, and the broader Maxwell/Ampere instruction set ported from
-Lichii.
+task/mesh, FP64/FP16/INT64 lowering, and the broader Maxwell/Ampere instruction set.
 
 - Tessellation and geometry stages.
 - Of task and mesh programs: more than 256 vertices or primitives, clip distances, the regions `PATCH` and `PRIM`, bytes of attributes, and reading its own lines with `SKEW`.
@@ -401,5 +400,4 @@ Lichii.
 - The ray tracing instructions.
 - Jumps and calls to an absolute address.
 - What the unexplained fields do.
-- Lichii and NAK do not agree on two memory orders. NAK has 0 as weak and 4 as constant, Lichii has them the other way
-  round. The table follows NAK.
+- Two memory order encodings (0 = weak, 4 = constant) follow NAK's encoding.

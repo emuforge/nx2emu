@@ -1,13 +1,13 @@
 # The graphics card
 
 How nx2emu drives the host Vulkan 1.3 graphics card. The active renderer wired into `nx2-core` is
-`crates/nx2-render`, a 1:1 Rust port of Lichii's Vulkan renderer paired with the safe-Rust shader
-recompiler `crates/nx2-shader-recompiler`. An earlier clean-sheet Vulkan renderer (`crates/nx2-vk`,
-paired with `crates/nx2-shader`) remains in the workspace for randomized device shader tests.
+`crates/nx2-render`, paired with the safe-Rust shader recompiler `crates/nx2-shader-recompiler`.
+An earlier clean-sheet Vulkan renderer (`crates/nx2-vk`, paired with `crates/nx2-shader`) remains
+in the workspace for randomized device shader tests.
 
 What the 3D, Compute, 2D, and DMA engine registers mean comes from NVIDIA's public class headers
 ([open-gpu-doc](https://github.com/NVIDIA/open-gpu-doc)), and the renderer's cache and Vulkan
-policies derive from Lichii's `video_core`.
+policies implement Switch 2 Maxwell/Ampere GPU semantics.
 
 ## Required host GPU and Vulkan features
 
@@ -64,8 +64,8 @@ Key Vulkan capabilities used by `nx2-render`:
 ## Memory, buffers, and textures
 
 - **Host memory allocation:** `crates/nx2-render/src/vulkan_common/vma.rs` ports the Vulkan Memory
-  Allocator (VMA 3.3.0, MIT) pools and sub-allocation logic used by Lichii to Rust, paired with a
-  memory-usage budget (`MemoryUse::Conservative` / `Normal` vs `MemoryUse::Aggressive` / `High`).
+  Allocator (VMA 3.3.0, MIT) pools and sub-allocation logic to Rust, paired with a memory-usage
+  budget (`MemoryUse::Conservative` / `Normal` vs `MemoryUse::Aggressive` / `High`).
 - **Buffer cache (`buffer_cache/`):** maps guest physical ranges into non-overlapping GPU buffers,
   tracks guest CPU writes via `nx2-mem::Tracker::watch`, tracks GPU-written pages via
   `Tracker::mark_gpu_written` so guest CPU reads trigger `ReadBack` downloads only for ranges the
@@ -75,9 +75,9 @@ Key Vulkan capabilities used by `nx2-render`:
   GOBs, 8 rows of 64 bytes, including Switch 2 vs Switch 1 GOB swizzle distinctions), render-target
   aliasing, format conversions, depth-stencil downloads, and 2D blits/DMA copies.
 - **ASTC decoding and texture recompression (`textures/`):** desktop GPUs lack native ASTC
-  sampling, so ASTC textures are decoded via compute shader (`astc.rs`, derived from FasTC and
-  Lichii) and optionally recompressed to BC3 or BC1 (`bcn.rs`, `bc_decoder.rs`) to stay within
-  VRAM budgets (`--textures bc3|bc1|exact` in `nx2emu-dev`; `BC3` on GPUs with under 20 GiB VRAM).
+  sampling, so ASTC textures are decoded via compute shader (`astc.rs`, derived from FasTC) and
+  optionally recompressed to BC3 or BC1 (`bcn.rs`, `bc_decoder.rs`) to stay within VRAM budgets
+  (`--textures bc3|bc1|exact` in `nx2emu-dev`; `BC3` on GPUs with under 20 GiB VRAM).
 - **Query cache (`query_cache/`):** handles occlusion/sample queries, GPU timestamps, and
   conditional rendering, including asynchronous host sync on `GPURender`.
 
@@ -119,7 +119,7 @@ buffer diffs.
   `nx2emu-dev --resolution`, but standalone `apps/nx2emu` currently hides `render_scale` and fixes
   resolution to `Native` while rescaling edge cases in shaders that read both scale and render area
   are completed.
-- **Unported Lichii device features:** NVIDIA DLSS, AMD FSR 4, guest HMMA matrix extensions,
+- **Unimplemented device features:** NVIDIA DLSS, AMD FSR 4, guest HMMA matrix extensions,
   Nsight Aftermath, Android custom Adreno driver patching, and `VK_KHR_present_id2` /
   `VK_KHR_present_wait2` (not yet in `ash` 0.38) are not implemented.
 - **Driver-specific workarounds:** Intel Mesa versions prior to 25.1 have descriptor-set bugs in

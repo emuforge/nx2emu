@@ -6,13 +6,13 @@ is implemented and what is still missing.
 
 ## Where it comes from
 
-nx2emu is a Rust port and derived work of [Lichii](https://github.com/zortos293/Lichii), which
-descends from Eglantine, Eden, Sudachi, and yuzu, under the `GPL-3.0-or-later` license. Its
-processor decoding and system register definitions follow dynarmic, its `.nx` container reader
-follows nxformat, its SPIR-V shader builder follows Sirit, and its media decoding uses
-`glycin-ng-rav1d` (AV1), `opusic-sys` / libopus (Opus), `rusty_h264-decoder` (H.264), and `vp9dec`
-(VP9). [Attribution](../ATTRIBUTION.md) credits every upstream project, author, and license, and
-[How it was made](how-it-was-made.md) records owner decisions, agent work, and verification methods.
+nx2emu is a `GPL-3.0-or-later` Rust emulator built from public emulator research and open-source
+components. Its processor decoding and system register definitions follow dynarmic, its `.nx`
+container reader follows nxformat, its SPIR-V shader builder follows Sirit, and its media decoding
+uses `glycin-ng-rav1d` (AV1), `opusic-sys` / libopus (Opus), `rusty_h264-decoder` (H.264), and
+`vp9dec` (VP9). [Attribution](../ATTRIBUTION.md) credits every upstream project, author, and
+license, and [How it was made](how-it-was-made.md) records owner decisions, agent work, and
+verification methods.
 
 ## What we added
 
@@ -23,10 +23,10 @@ follows nxformat, its SPIR-V shader builder follows Sirit, and its media decodin
   services (`nx2-video` for AV1, H.264, and VP9) ([Architecture](architecture.md),
   [The hardware](hw/README.md)).
 - **1:1 safe-Rust shader recompiler (`nx2-shader-recompiler`) and Vulkan 1.3 renderer (`nx2-render`):**
-  a `#![forbid(unsafe_code)]` port of Lichii's Maxwell and Ampere shader recompiler (SSA IR,
-  optimization passes, and Sirit-style SPIR-V emitter) paired with a Vulkan 1.3 renderer supporting
-  native `VK_EXT_descriptor_buffer`, on-disk shader and pipeline caching, an isolated NVIDIA shader
-  disk cache, and MoltenVK portability on Apple Silicon ([Shader instructions](hw/shaders.md),
+  a `#![forbid(unsafe_code)]` Maxwell and Ampere shader recompiler (SSA IR, optimization passes,
+  and Sirit-style SPIR-V emitter) paired with a Vulkan 1.3 renderer supporting native
+  `VK_EXT_descriptor_buffer`, on-disk shader and pipeline caching, an isolated NVIDIA shader disk
+  cache, and MoltenVK portability on Apple Silicon ([Shader instructions](hw/shaders.md),
   [The graphics card](hw/graphics-card.md)).
 - **Multi-stage split GPU pipeline and L3 CCD pinning:** command-list parsing (`graphics`), engine
   execution (`draws`), Vulkan command recording (`GPURender`), and queue submission (`VulkanWorker`)

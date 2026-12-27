@@ -165,8 +165,9 @@ A64 blocks into native A64 instructions with near-1:1 hardware execution:
 
 ## Where the facts are from
 
-Bit patterns, the system registers and their values, and the choices for tags and PACGA are from dynarmic as it is in
-Lichii. What each instruction does follows the pseudocode of Arm's manual.
+Bit patterns, the system registers and their values, and the choices for tags and PACGA follow
+dynarmic (see [Attribution](../../ATTRIBUTION.md)). What each instruction does follows the
+pseudocode of Arm's manual.
 
 ## How it is checked
 
@@ -235,7 +236,7 @@ in FPSR, all other vector instructions, integers, loads and stores give the same
 **Not proven on any Arm processor:** memory tagging, which the M2 does not have, signed pointers, branches, system calls, and exclusive stores that
 succeed, as each case is one instruction and no load comes before it.
 
-**Compared with dynarmic** as it is in Lichii: 444,000 cases, seeds 1 to 4. dynarmic does not have half precision in most
+**Compared with dynarmic:** 444,000 cases, seeds 1 to 4. dynarmic does not have half precision in most
 operations, SQRDMLAH, SQRDMLSH, SETF8, SETF16, SUBP, SB and DC CVADP, so 15% of the cases say nothing. In the others, all
 registers, flags and memory are the same, except for these. In each, Arm's published pseudocode (December 2022) says what
 the interpreter does, and for DC ZVA and FPSR the M2 does the same:

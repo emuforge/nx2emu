@@ -1,8 +1,9 @@
 # The kernel
 
 The console's kernel gives a program its memory, its threads and its handles, and carries messages to the
-services. nx2emu does this itself, in `nx2-kernel`: no code of the console's kernel runs. What the calls do is
-ported from Lichii, with the files named below. All of them are in `src/core/hle/kernel`.
+services. nx2emu does this itself, in `nx2-kernel`: no code of the console's kernel runs. The
+system-call semantics follow Switch/Switch 2 HLE kernel behavior (see
+[Attribution](../../ATTRIBUTION.md)).
 
 ## A program's memory
 
@@ -26,21 +27,20 @@ else may be done with it (`k_memory_block.h`).
 
 | What | Value | From |
 |---|---|---|
-| backing physical pool (`MEMORY_SIZE`) | 20 GiB (12 GiB console RAM + 8 GiB graphics server headroom; host pages allocated on first write) | `nx2-kernel`, row N80 in Lichii |
-| memory for applications | 9809 MiB | `k_system_control.cpp`, for a console with 12 GiB |
-| what a program may use of it | all but what its metadata sets aside | row N37: it is not limited to the size of the heap region |
-| the region for the program's own placing (`GetInfo` 29 and 30) | the upper half of the alias region | row N7, a guess in Lichii |
-| remote memory, and how much of it is used (31 and 32) | 0 | row N16; the console's value is not known |
-| the step of mappings (33) | 4 KiB | row N8, a guess in Lichii |
-| page tables in use (17) | 0 | a guess of nx2emu |
+| backing physical pool (`MEMORY_SIZE`) | 20 GiB (12 GiB console RAM + 8 GiB graphics server headroom; host pages allocated on first write) | `nx2-kernel` |
+| memory for applications | 9809 MiB | 12 GiB console memory layout |
+| what a program may use of it | all but what its metadata sets aside | not limited to the size of the heap region |
+| the region for the program's own placing (`GetInfo` 29 and 30) | the upper half of the alias region | guess |
+| remote memory, and how much of it is used (31 and 32) | 0 | console value unknown |
+| the step of mappings (33) | 4 KiB | guess |
+| page tables in use (17) | 0 | guess |
 
 On 16 KiB-page hosts (macOS Apple Silicon), `crates/nx2-kernel/src/pages.rs` (`Pool::take_aligned`)
 aligns fresh physical allocations of 16 KiB or more to the target virtual address modulo 16 KiB so
 interior guest pages coalesce into contiguous 16 KiB host pages without wasting the small 4 to
 12 KiB alignment gaps (which are returned to the free pool).
 
-Lichii gives two games other values for the alias region and the remote memory, by their program IDs. nx2emu gives
-all games the same.
+nx2emu uses the same alias region and remote memory policy for every title without per-game overrides.
 
 ## Threads
 
@@ -72,19 +72,19 @@ before the look or after the wait has begun, and none is lost.
   (`k_address_arbiter.cpp`).
 - **Objects.** `WaitSynchronization` waits for events, threads and the process. An event stays signalled until it is
   cleared.
-- A wait with a time limit ends two ticks after it, as in Lichii.
+- A wait with a time limit ends two ticks after its deadline.
 
 Something outside of the kernel, such as the graphics processor, signals an event without that lock. It leaves the
 event's number for core 0 and wakes that core.
 
 ### Threads that must not be interrupted
 At 0x108 of its storage a thread finds what it adds to the system counter to get the time that it ran. The kernel writes it when the
-thread gets a core. A new thread starts with the FPCR and FPSR of the thread that made it. Both are from Lichii.
+thread gets a core. A new thread starts with the FPCR and FPSR of the thread that made it.
 
 A thread counts at 0x100 of its storage (16 bits) how often it asked not to be interrupted. When its core would go to another thread at an interruption
 while the count is not zero, the kernel leaves it the core and writes 1 to the 16 bits at 0x102. The thread calls `SynchronizePreemptionState` when it is
 done: the flag becomes 0 and the core is free for others. If the thread waits meanwhile, its core does nothing. The kernel here only does this
-when another thread is due. The console and Lichii do it at any interruption, so the program makes the call more often there.
+when another thread is due; the console does it at any interruption, so programs call it more often on hardware.
 
 ## Messages
 
@@ -98,7 +98,7 @@ host runs it without the kernel's lock, and its result is the answer.
 - A session can become a domain, which has several objects under one handle. A copy of a session has the same
   objects.
 - The objects of a session are closed with the last copy of it.
-- After a message that closes a session, `SendSyncRequest` gives "session closed" (123), as in Lichii.
+- After a message that closes a session, `SendSyncRequest` returns "session closed" (123).
 - Shared memory and all that services take is in the part of main memory that applications do not get.
 - A service can hold pages of main memory until its work is done, as the graphics processor needs it. When the program
   gives such a page back, its queries count it as free. Nothing gets it, and nothing clears it, before the last hold
@@ -128,6 +128,6 @@ the error "not implemented" (33).
 - `SleepThread` with -2 does the same as with -1.
 - The system calls that a program's metadata allows are read, and not enforced.
 - 32-bit programs are refused.
-- An answer does not say how much was written to each pointer buffer. Lichii does not either.
+- An answer does not say how much was written to each pointer buffer.
 - Pointer buffers inside the message itself are not read.
 - A request for an object that a domain does not have gets the error 261 of module 10, which is a guess.

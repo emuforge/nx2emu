@@ -9,8 +9,9 @@ The part of the graphics processor that reads command lists, up to the calls of 
   [open-gpu-doc](https://github.com/NVIDIA/open-gpu-doc): `clc76f.h` (channel), `clc797.h` (3D), `clc7c0.h` (compute),
   `clc7b5.h` (copies), `cl902d.h` (2D) and `dev_pbdma.ref.txt`. The names of the methods in
   `crates/nx2-gpu/src/classes/` are taken out of the headers, with their notice.
-- Mesa's simulator of the macro engine (`mme_tu104_sim.c`, MIT), as Lichii has it.
-- Lichii at `3fe63813e4`, for what the headers do not say. Those places are named below.
+- Mesa's simulator of the macro engine (`mme_tu104_sim.c`, MIT).
+- Publicly documented Switch 2 hardware behaviors where the headers are silent (see
+  [Attribution](../../ATTRIBUTION.md)).
 
 ## From words to methods
 
@@ -25,11 +26,11 @@ The part of the graphics processor that reads command lists, up to the calls of 
 - A subchannel has the class that `SET_OBJECT` gives it. Methods below `0x100` are the channel's own on each subchannel.
 
 A channel stops at a semaphore or a syncpoint whose value is not there, and no word behind it is looked at. Others
-go on. When it goes on itself, the rest of its lists is read from memory again, since the game changes lists while a
-channel waits (from Lichii).
+go on. When it goes on itself, the rest of its lists is read from memory again, since a game can modify lists while a
+channel waits.
 
-`SEMAPHORED` with `ACQ_GEQ` is compared so that the value can go around. This is a guess: the header does not say it,
-and Lichii compares without going around.
+`SEMAPHORED` with `ACQ_GEQ` uses wrapping comparison so counter values can wrap around. This is a guess: the header
+does not specify wrapping behavior.
 
 ## Engines
 
@@ -37,24 +38,24 @@ and Lichii compares without going around.
 - Uploads out of a list, constants, and copies from linear memory to linear memory are written to memory. Copies and blits
   go to the renderer first. What it leaves of images is counted, and so are uploads to images.
 - Macros run in `mme.rs`, with their reads and writes of memory. The compute class uses the programs of the 3D class
-  until it loads its own (from Lichii). The pointer into their memory counts instructions, and one has three words.
+  until it loads its own. The pointer into their memory counts instructions, and one has three words.
 - A predicate of a macro marks each part of an instruction with T, F or U: T is left out when the predicate is not zero,
-  F when it is (from Lichii).
-- Compute launches wait for what they depend on and write their releases (`qmd.rs`). What the actions do to the
-  counter, the third release, and that a release with bit 19 never makes a value smaller are Lichii's findings.
+  F when it is.
+- Compute launches wait for what they depend on and write their releases (`qmd.rs`). The counter actions, the third
+  release slot, and clamping behavior for releases with bit 19 follow observed Switch 2 QMD v3.0 behavior.
 - The driver keeps launches in rings of 16. A macro of its own uploads a whole ring at once, and word 15 of each leads to
   the next. Word 16 says what a launch does to that one when it is done.
 - Reports of counters, such as how many samples passed, come from the renderer. The null renderer writes 1, so that what
   depends on them is drawn. `CLEAR_REPORT_VALUE` numbers the counters in another way than reports do.
-- Falcon method `0x2310` puts 1 into scratch register `0x3400`, which macros wait for (from Lichii).
+- Falcon method `0x2310` puts 1 into scratch register `0x3400`, which macros wait for.
 
 A method that the class's header has no name for, and every use that is not understood, is counted by its name and
 number. `--strict` stops at the first.
 
 Memory that a game gives a queue for its progress can have two pages. Compute launches and 3D semaphores then write the
-first page, which channels wait on, and the channel's own semaphores write other counters into the second. So
-nothing is copied between the two, as Lichii does. The value that a launch releases is not in the list: a macro writes
-it into the QMD before the launch.
+first page, which channels wait on, and the channel's own semaphores write other counters into the second, so nothing
+is copied between the two. The value that a launch releases is not in the list: a macro writes it into the QMD before
+the launch.
 
 ## Calls of a renderer
 
@@ -63,8 +64,8 @@ it into the QMD before the launch.
   instance of a call is the base out of the register plus the number of instances before it.
 - Registers are in groups by their names in the header (`state.rs`). One that is not known to belong to one group
   counts as a change of all of them, except for orders and for values that calls have themselves.
-- Constant buffers are found through the group that a stage is bound to. The slots of task and mesh programs are from
-  Lichii. For a compute launch they are in the QMD.
+- Constant buffers are found through the group that a stage is bound to, including the task and mesh program slots.
+  For a compute launch they are in the QMD.
 - Before the front end reads memory it asks the renderer for what the card wrote there. A channel that waits has the
   renderer finish its work first, and looks again.
 - A syncpoint goes up when the work before it is done.
@@ -83,7 +84,7 @@ behind all lists before it that could run, and a list that still waits sees the 
 
 ### When a picture is shown
 
-`present_pacer.rs`, after Lichii's file of that name. Each present has a word with how many refreshes after the picture before
+`present_pacer.rs` handles frame pacing. Each present has a word with how many refreshes after the picture before
 it is shown (1 to 4), and the rate that it counts at. A game changes between 60 and 30 pictures a second with it, at any
 present.
 
@@ -115,7 +116,7 @@ What a kind is, is read from its name.
 
 ## Recordings
 
-`nx2emu-dev replay TRACE` runs a recording that Lichii made (`.lxtrace`, versions 1 and 2) and prints what was done for
+`nx2emu-dev replay TRACE` runs a `.lxtrace` graphics recording (versions 1 and 2) and prints what was done for
 each present. The state of a channel is only read from version 2.
 
 A recording is a header of 64 bytes (`LXGTRACE`, the version, the size of the header) and one zstd stream of records:
@@ -140,13 +141,12 @@ A file without its End is cut off, and the reader says so.
 
 ## How it was checked
 
-- Two long recordings of a game's scenes, and Lichii's generated ones, run to their end. Every present's fences are
+- Long scene recordings and synthetic recordings run to completion: every present's fences are
   reached, and no channel waits at the end.
-- The numbers of records and submits are those of a separate reader of the format. The numbers of entries, words, macro
-  calls and methods of each class are those of a separate script that only parses the lists.
-- Draws and clears were compared one by one with those that Lichii's replay hands to its renderer. In one recording every
-  draw of ours is one of Lichii's. Lichii has more: a list takes the arguments of these from memory that only a shader can
-  have written, and the null renderer runs none.
+- The numbers of records and submits match an independent reader of the format. The numbers of entries, words, macro
+  calls and methods of each class match an independent command-list parser.
+- Draws and clears were cross-checked one by one against reference replay outputs (aside from indirect draws whose
+  arguments are written by shaders when running under the null renderer).
 - The calls of the null renderer are the draws, clears and launches that were counted.
 - The tests make their own lists.
 

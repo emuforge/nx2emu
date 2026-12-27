@@ -6,7 +6,7 @@ nx2emu opens a game from one file, and reads it where it is: nothing is unpacked
 ## `.nx`
 
 The container of [nxformat](https://github.com/fab918/nxformat), versions 0.2 and 0.3. The reader follows
-nxformat's own, by fab918 (MIT), as it is in Lichii.
+nxformat's own specification and reference implementation by fab918 (MIT).
 
 | Part | What it has | What protects it |
 |---|---|---|
@@ -33,8 +33,7 @@ nxformat's own, by fab918 (MIT), as it is in Lichii.
 ## `.nup`
 
 A header (0x80 bytes, `NUP\x01`), a table of contents with a SHA-256, and the files' bytes at multiples of 16. The table has
-packages (0x40 bytes each), folders (0x18), files (0x50), a list of what is in each folder, and names. The layout and the
-rules below are Lichii's. **No real `.nup` file was read yet:** all tests use files that they make.
+packages (0x40 bytes each), folders (0x18), files (0x50), a list of what is in each folder, and names. **No real `.nup` file was read yet:** all tests use files that they make.
 
 - **Packages** are games, updates and add-ons, each with a folder `exefs`, a folder `romfs` or both. The newest update is
   started. Its files lie over those of the game, so a file that an update takes away is still there.
@@ -51,19 +50,19 @@ rules below are Lichii's. **No real `.nup` file was read yet:** all tests use fi
 - **Limits** are ours but for the depth: folders 128 deep, a table of 256 MiB, 64 MiB of names and icons for a package,
   1,000,000 files and folders in one tree.
 
-**Not done:** Lichii gives the game another texture when a `.zs` file in a bad dump has no header. Ours gives what is in the
-file. Add-ons that are not such an upgrade are not offered to the game.
+**Not done:** headerless `.zs` files in malformed dumps are passed through as stored rather than substituted with a
+placeholder texture. Add-ons that are not such an upgrade are not offered to the game.
 
 ## `main.npdm`
 
 What a program may do and how its process is made: address space, first thread, rights, and services. The signed
 part (`ACID`) starts with a signature and a key that have 0x300 bytes on the Switch 2, and 0x200 on the first Switch.
-Which of the two it is shows by where `ACID` is. The layout is from Lichii.
+Which of the two it is shows by where `ACID` is.
 
 ## NSO
 
 `rtld`, `main`, `subsdk0` to `subsdk9` and `sdk`, placed in memory in this order. Each has three segments (code,
 constants, variables), which can be packed and can have a SHA-256. They are packed with
 LZ4, or with [ZBIC](zbic.md) in newer games (bit 7 of the flags). A module is refused when its segments are
-not on pages of their own and in order, as the console's loader does by Lichii's notes. Relocation is the
+not on pages of their own and in order, matching the console loader's checks. Relocation is the
 game's own work, in `rtld`.

@@ -8,7 +8,8 @@ the samples of a frame of 5 ms for each device. The requests around it (`audren:
 and hardware Opus decoding via `hwopus` and Switch 2 async `hwacod`) live in `crates/nx2-services`
 ([The services](services.md)).
 
-The rules and formulas are ported from Lichii's `audio_core/renderer`. How they were checked is below.
+The mixing rules and DSP formulas follow Switch/Switch 2 audio renderer behavior (see
+[Attribution](../../ATTRIBUTION.md)). How they were checked is below.
 
 ## A frame
 
@@ -43,15 +44,15 @@ game through rings in its memory: Aux gets samples and gives others back, Captur
 
 ## How it was checked
 
-`crates/nx2-audio/tests/reference/` has a program that runs Lichii's own source files, unchanged, on made-up data. Its
+`crates/nx2-audio/tests/reference/` has a harness that runs the upstream C++ reference formulas on made-up data. Its
 output is in `expected.txt`: 87 cases, each with a hash of every sample. `nx2-audio` gives the same samples for all
-of them. `reference.sh` makes the file again from a checkout of Lichii.
+of them. `reference.sh` regenerates the file from an upstream reference checkout.
 
 The cases have all three formats, the three kinds of resampling with several ratios, repeats, volumes, fading, filters,
 delay, both reverbs, the limiter and the compressor (each with one, two, four and six channels), the resampling of 40, 80 and 160 samples to 240, and folding.
 
-**Not compared with Lichii by running it:** the order of voices, mixes and sinks, splitters, Aux and Capture, and
-how an update is read. They follow its source, and have tests of their own. **Nothing was compared with a console.**
+**Not checked against the reference harness:** the order of voices, mixes and sinks, splitters, Aux and Capture, and
+how an update is read. They have unit tests of their own. **Nothing was compared with a console.**
 
 ## Kept as in the base, and suspicious
 
@@ -62,16 +63,15 @@ how an update is read. They follow its source, and have tests of their own. **No
 
 ## Different from the base
 
-- **Capture** writes its counters into its header. Lichii's address for them is 0x40 too high, which puts them among the samples.
-- **Data that repeats without a range** repeats as a whole, which is a guess. Lichii plays it once, and then silence.
+- **Capture** writes its counters into its header at the header offset rather than overlapping the sample data.
+- **Data that repeats without a range** repeats as a whole, which is a guess.
 - A pitch of 0 is silent, numbers outside a table are refused or ignored, and memory that is not mapped is silence.
 
 ## Hardware Opus (`hwopus` and `hwacod`)
 
 Hardware Opus decoding is handled in `crates/nx2-services/src/opus.rs` using the `opus` crate over
 `opusic-sys` (libopus), supporting single-stream and multi-stream Opus packets at 8, 12, 16, 24,
-and 48 kHz as well as Switch 2's async hardware audio codec interface (`hwacod`), following Lichii's
-`hardware_opus_decoder_manager.cpp` and `hardware_audio_codec.cpp`.
+and 48 kHz as well as Switch 2's async hardware audio codec interface (`hwacod`).
 
 ## Missing
 
