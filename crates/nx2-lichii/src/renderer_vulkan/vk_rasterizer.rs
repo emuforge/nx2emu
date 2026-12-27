@@ -3603,16 +3603,15 @@ impl RasterizerVulkan {
     }
 
     /// Whether a fence op can be posted asynchronously to `"GPURender"` without draining
-    /// (`RasterizerVulkan::FencePostable`, Lichii `vk_rasterizer.cpp:1894-1929`).
-    ///
-    /// Non-forced delayed fences (`GPU accuracy: High`) post onto `"GPURender"` after collecting
-    /// any pending CPU writes (`note_cpu_writes_unlent`) and accumulating buffer flushes on
-    /// `draws`; `FenceManager::signal_fence_impl` queues a real host-GPU timeline fence whenever
-    /// commands are recorded or in flight on the host GPU.
+    /// (`RasterizerVulkan::FencePostable`).
     fn fence_postable(&mut self) -> bool {
         self.sync_query_buffer_deletions();
         if self.render_follower.is_none() || self.bound_channel_id < 0 {
             self.unlent_stats.fence_reject_reasons[0] += 1;
+            return false;
+        }
+        if crate::fence_manager::delay_by_setting() {
+            self.unlent_stats.fence_reject_reasons[1] += 1;
             return false;
         }
         if self.query_sync_owed.load(Ordering::Relaxed) {
