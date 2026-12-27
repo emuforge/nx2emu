@@ -11,7 +11,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1473,6 +1473,10 @@ pub struct RasterizerVulkan {
     render_flush_active: Arc<AtomicBool>,
     /// Serializes idle `GPURender` wake/before-sleep hooks against `drain_render_follower`.
     render_wake_lock: Arc<Mutex<()>>,
+    /// Number of posted fence/query/sync packets queued in `render_follower` that `"GPURender"`
+    /// has not yet executed into `fence_manager` (prevents `ring.mark_fences_landed()` from
+    /// advancing past an unplayed posted fence).
+    posted_fences_in_flight: Arc<AtomicUsize>,
     posted_fence_playing: bool,
     query_sync_owed: Arc<AtomicBool>,
     query_pre_resolved_active: bool,
@@ -2473,6 +2477,7 @@ impl RasterizerVulkan {
             render_wake_flag: Arc::new(AtomicBool::new(false)),
             render_flush_active: Arc::new(AtomicBool::new(false)),
             render_wake_lock: Arc::new(Mutex::new(())),
+            posted_fences_in_flight: Arc::new(AtomicUsize::new(0)),
             posted_fence_playing: false,
             query_sync_owed: Arc::new(AtomicBool::new(false)),
             query_pre_resolved_active: false,
@@ -2643,6 +2648,13 @@ impl RasterizerVulkan {
         Arc::clone(&self.render_flush_active)
     }
 
+    /// Shared counter of posted fence/query/sync packets in `render_follower` not yet played by
+    /// `"GPURender"`.
+    #[must_use]
+    pub fn posted_fences_in_flight_flag(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.posted_fences_in_flight)
+    }
+
     /// Shared flag indicating pending query-cache buffer sync work owed on `GPUBack`.
     #[must_use]
     pub fn query_sync_owed_flag(&self) -> Arc<AtomicBool> {
@@ -2736,6 +2748,7 @@ impl RasterizerVulkan {
             if let Some(handle) = host.thread.take() {
                 let _ = handle.join();
             }
+            self.posted_fences_in_flight.store(0, Ordering::Release);
             if self.fast_draw_restore {
                 nx2_fast_draw::G_ENABLED.store(true, Ordering::Relaxed);
                 self.fast_draw_restore = false;
@@ -3268,7 +3281,7 @@ impl RasterizerVulkan {
         if kick
             && !self.fence_manager.uncommitted_operations.is_empty()
             && !self.fence_manager.has_pending_buffer_flushes()
-            && !self.query_cache.has_pending_fence_work(&mut self.query_cache_runtime)
+            && !self.query_sync_owed.load(Ordering::Acquire)
         {
             self.run_posted_fence_on_render(|this| {
                 crate::fence_manager::FenceManager::kick_pending_fences(this);
@@ -3341,6 +3354,7 @@ impl RasterizerVulkan {
                     );
                 });
                 self.fence_manager.sync_uncommitted_count();
+                self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::FragmentBarrier => self.scheduler.defer_fragment_barrier(),
             RenderPacketKind::WaitForIdle => {
@@ -3351,7 +3365,7 @@ impl RasterizerVulkan {
                 self.flush_deferred_on_render();
                 if !self.fence_manager.uncommitted_operations.is_empty()
                     && !self.fence_manager.has_pending_buffer_flushes()
-                    && !self.query_cache.has_pending_fence_work(&mut self.query_cache_runtime)
+                    && !self.query_sync_owed.load(Ordering::Acquire)
                 {
                     self.run_posted_fence_on_render(|this| {
                         crate::fence_manager::FenceManager::kick_pending_fences(this);
@@ -3363,6 +3377,7 @@ impl RasterizerVulkan {
                 if let Some(op) = slot.fence_op.take() {
                     self.fence_manager.sync_operation(op);
                 }
+                self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::SignalFence => {
                 if let Some(op) = slot.fence_op.take() {
@@ -3371,12 +3386,14 @@ impl RasterizerVulkan {
                         crate::fence_manager::FenceManager::signal_fence(this, op);
                     });
                 }
+                self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::SignalReference => {
                 self.run_posted_fence_on_render(|this| {
                     nx2_fast_draw::note_sync();
                     crate::fence_manager::FenceManager::signal_reference(this);
                 });
+                self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::TextureWrites => {
                 let writes = std::mem::take(&mut slot.texture_writes);
@@ -3555,16 +3572,22 @@ impl RasterizerVulkan {
         };
         let pending = host.sender.pending();
         let flush_pending = self.scheduler.has_flush_pending();
-        if !flush_pending && !pending {
+        let has_uncommitted =
+            self.fence_manager.uncommitted_count_flag().load(Ordering::Acquire) != 0;
+        if !flush_pending && !pending && !has_uncommitted {
             return true;
         }
         if !self.render_flush_active.load(Ordering::Acquire) {
             return false;
         }
-        // When packets are still queued in the follower ring, post `FlushDeferred` strictly in
-        // FIFO order (`PostedOp::IdleHook`, Lichii `vk_rasterizer.cpp:658`) without ALSO raising
-        // `urgent_flush_requested`, which would flush prematurely in the middle of queued draws.
-        if pending {
+        if has_uncommitted && self.query_sync_owed.load(Ordering::Acquire) {
+            return false;
+        }
+        // When packets are still queued in the follower ring (or uncommitted ops need kicking),
+        // post `FlushDeferred` strictly in FIFO order (`PostedOp::IdleHook`, Lichii
+        // `vk_rasterizer.cpp:658`) without ALSO raising `urgent_flush_requested`, which would
+        // flush prematurely in the middle of queued draws.
+        if pending || (!flush_pending && has_uncommitted) {
             self.unlend_sequence += 1;
             let seq = self.unlend_sequence;
             let host = self.render_follower.as_mut().expect("render_follower checked");
@@ -3601,16 +3624,17 @@ impl RasterizerVulkan {
         true
     }
 
-    /// Whether a fence op can be posted asynchronously to `"GPURender"` without draining
-    /// (`RasterizerVulkan::FencePostable`).
+    /// Whether a non-forced fence op can be posted asynchronously to `"GPURender"` without
+    /// draining (`RasterizerVulkan::FencePostable`, Lichii `vk_rasterizer.cpp:1894-1929`).
+    ///
+    /// Non-forced delayed fences (`GPU accuracy: High`) post onto `"GPURender"` once CPU writes
+    /// are processed and no buffer flushes or query syncs are owed; `posted_fences_in_flight`
+    /// keeps `has_unlanded_fences()` true until `"GPURender"` records or retires the fence so
+    /// `ring.mark_fences_landed()` never advances past an unplayed posted fence.
     fn fence_postable(&mut self) -> bool {
         self.sync_query_buffer_deletions();
         if self.render_follower.is_none() || self.bound_channel_id < 0 {
             self.unlent_stats.fence_reject_reasons[0] += 1;
-            return false;
-        }
-        if crate::fence_manager::delay_by_setting() {
-            self.unlent_stats.fence_reject_reasons[1] += 1;
             return false;
         }
         if self.query_sync_owed.load(Ordering::Relaxed) {
@@ -3640,6 +3664,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");
@@ -3660,6 +3685,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");
@@ -3681,6 +3707,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");
@@ -3907,6 +3934,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");

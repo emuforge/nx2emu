@@ -208,7 +208,9 @@ pub(crate) struct Writes {
     last_fine_granule: u64,
     last_fine_pos: u64,
     semaphores: SemaphoreMap,
+    semaphores_limit: usize,
     mirror_semaphores: SemaphoreMap,
+    mirror_semaphores_limit: usize,
 }
 
 impl Default for Writes {
@@ -237,7 +239,9 @@ impl Default for Writes {
             last_fine_granule: u64::MAX,
             last_fine_pos: 0,
             semaphores: SemaphoreMap::default(),
+            semaphores_limit: SEMAPHORES,
             mirror_semaphores: SemaphoreMap::default(),
+            mirror_semaphores_limit: SEMAPHORES,
         }
     }
 }
@@ -617,6 +621,7 @@ impl Writes {
 
     fn insert_semaphore(
         map: &mut SemaphoreMap,
+        limit: &mut usize,
         other: &SemaphoreMap,
         at: DAddr,
         write: SemaphoreWrite,
@@ -624,8 +629,11 @@ impl Writes {
         fenced_landed: u64,
     ) {
         let word = at & !3;
-        if map.len() >= SEMAPHORES {
+        if map.len() >= *limit {
+            // Adaptive threshold (Lichii `gpu_split.cpp:731-741`): avoids O(N^2) full-map scans
+            // on every insert when more than `SEMAPHORES` fenced writes remain in flight.
             map.retain(|_, w| !Self::in_memory(*w, ran, fenced_landed));
+            *limit = SEMAPHORES.max(map.len().saturating_mul(2));
         }
         let has_pending_fenced = |m: &SemaphoreMap| {
             m.get(&word)
@@ -663,6 +671,7 @@ impl Writes {
             let unknown = SemaphoreWrite { known: false, at_least: false, payload: 0, ..write };
             Self::insert_semaphore(
                 &mut self.semaphores,
+                &mut self.semaphores_limit,
                 &self.mirror_semaphores,
                 word,
                 unknown,
@@ -671,6 +680,7 @@ impl Writes {
             );
             Self::insert_semaphore(
                 &mut self.semaphores,
+                &mut self.semaphores_limit,
                 &self.mirror_semaphores,
                 word + 4,
                 unknown,
@@ -682,6 +692,7 @@ impl Writes {
         }
         Self::insert_semaphore(
             &mut self.semaphores,
+            &mut self.semaphores_limit,
             &self.mirror_semaphores,
             at,
             write,
@@ -704,6 +715,7 @@ impl Writes {
             let unknown = SemaphoreWrite { known: false, at_least: false, payload: 0, ..write };
             Self::insert_semaphore(
                 &mut self.mirror_semaphores,
+                &mut self.mirror_semaphores_limit,
                 &self.semaphores,
                 word,
                 unknown,
@@ -712,6 +724,7 @@ impl Writes {
             );
             Self::insert_semaphore(
                 &mut self.mirror_semaphores,
+                &mut self.mirror_semaphores_limit,
                 &self.semaphores,
                 word + 4,
                 unknown,
@@ -723,6 +736,7 @@ impl Writes {
         }
         Self::insert_semaphore(
             &mut self.mirror_semaphores,
+            &mut self.mirror_semaphores_limit,
             &self.semaphores,
             at,
             write,
@@ -986,5 +1000,41 @@ mod tests {
         writes.note_semaphore(0x4002, aligned_w, 0, 0);
         assert!(!writes.semaphore(0x4000, 0, 0).unwrap().known);
         assert!(!writes.semaphore(0x4004, 0, 0).unwrap().known);
+    }
+
+    #[test]
+    fn semaphore_cleanup_threshold_adapts_and_reclaims() {
+        let mut writes = Writes::default();
+        // Insert more than SEMAPHORES unlanded fenced writes: limit doubles instead of scanning
+        // every insert at a fixed 4096 cap.
+        for i in 0..(SEMAPHORES + 32) {
+            let w = SemaphoreWrite {
+                position: (i + 1) as u64,
+                payload: i as u32,
+                known: true,
+                at_least: false,
+                fenced: true,
+            };
+            writes.note_semaphore(0x10_0000 + (i as u64) * 4, w, (i + 1) as u64, 0);
+        }
+        assert!(writes.semaphores_limit >= SEMAPHORES * 2);
+        assert_eq!(writes.semaphores.len(), SEMAPHORES + 32);
+
+        // Once fences land and the next cleanup triggers, landed entries are reclaimed and the
+        // threshold drops back to the base floor.
+        let limit = writes.semaphores_limit;
+        let landed = (limit + 1) as u64;
+        for i in (SEMAPHORES + 32)..=limit {
+            let w = SemaphoreWrite {
+                position: (i + 1) as u64,
+                payload: i as u32,
+                known: true,
+                at_least: false,
+                fenced: true,
+            };
+            writes.note_semaphore(0x10_0000 + (i as u64) * 4, w, landed, landed);
+        }
+        assert_eq!(writes.semaphores_limit, SEMAPHORES);
+        assert!(writes.semaphores.len() <= 2);
     }
 }
