@@ -1478,6 +1478,7 @@ pub struct RasterizerVulkan {
     /// advancing past an unplayed posted fence).
     posted_fences_in_flight: Arc<AtomicUsize>,
     posted_fence_playing: bool,
+    pub(crate) playing_posted_fence_packet: bool,
     query_sync_owed: Arc<AtomicBool>,
     query_pre_resolved_active: bool,
     query_pre_resolved_pages: FastHashMap<DAddr, (vk::Buffer, u64)>,
@@ -2479,6 +2480,7 @@ impl RasterizerVulkan {
             render_wake_lock: Arc::new(Mutex::new(())),
             posted_fences_in_flight: Arc::new(AtomicUsize::new(0)),
             posted_fence_playing: false,
+            playing_posted_fence_packet: false,
             query_sync_owed: Arc::new(AtomicBool::new(false)),
             query_pre_resolved_active: false,
             query_pre_resolved_pages: FastHashMap::default(),
@@ -2749,6 +2751,7 @@ impl RasterizerVulkan {
                 let _ = handle.join();
             }
             self.posted_fences_in_flight.store(0, Ordering::Release);
+            self.fence_manager.fenced_track().clear_posted();
             if self.fast_draw_restore {
                 nx2_fast_draw::G_ENABLED.store(true, Ordering::Relaxed);
                 self.fast_draw_restore = false;
@@ -3260,7 +3263,9 @@ impl RasterizerVulkan {
         let in_render_pass = !before_sleep && self.scheduler.is_render_pass_active();
         if !in_render_pass
             && self.urgent_flush_requested.load(Ordering::Relaxed)
-            && (before_sleep || flush_pending)
+            && (before_sleep
+                || flush_pending
+                || !self.fence_manager.uncommitted_operations.is_empty())
             && self.urgent_flush_requested.swap(false, Ordering::AcqRel)
         {
             self.flush_deferred_on_render();
@@ -3336,9 +3341,13 @@ impl RasterizerVulkan {
             }
             RenderPacketKind::QueryReport => {
                 let report = slot.query_report;
+                let is_fence = report.flags.has(QueryPropertiesFlags::IsAFence);
                 if let Some((page_base, vk_buf, page_off)) = report.pre_resolved {
                     self.query_cache_runtime
                         .register_pre_resolved_buffer(page_base, vk_buf, page_off);
+                }
+                if is_fence {
+                    self.playing_posted_fence_packet = true;
                 }
                 self.run_posted_fence_on_render(|this| {
                     QueryCache::counter_report_posted(
@@ -3353,6 +3362,10 @@ impl RasterizerVulkan {
                         report.skip_buffer_sync,
                     );
                 });
+                self.playing_posted_fence_packet = false;
+                if !is_fence {
+                    self.fence_manager.fenced_track().pop_posted_to_uncommitted();
+                }
                 self.fence_manager.sync_uncommitted_count();
                 self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
@@ -3375,24 +3388,28 @@ impl RasterizerVulkan {
             RenderPacketKind::FlushDeferredIfDue => self.flush_deferred_if_due_on_render(),
             RenderPacketKind::SyncOperation => {
                 if let Some(op) = slot.fence_op.take() {
-                    self.fence_manager.sync_operation(op);
+                    self.fence_manager.sync_operation_posted(op);
                 }
                 self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::SignalFence => {
                 if let Some(op) = slot.fence_op.take() {
+                    self.playing_posted_fence_packet = true;
                     self.run_posted_fence_on_render(|this| {
                         nx2_fast_draw::note_sync();
                         crate::fence_manager::FenceManager::signal_fence(this, op);
                     });
+                    self.playing_posted_fence_packet = false;
                 }
                 self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::SignalReference => {
+                self.playing_posted_fence_packet = true;
                 self.run_posted_fence_on_render(|this| {
                     nx2_fast_draw::note_sync();
                     crate::fence_manager::FenceManager::signal_reference(this);
                 });
+                self.playing_posted_fence_packet = false;
                 self.posted_fences_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             RenderPacketKind::TextureWrites => {
@@ -3664,6 +3681,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.fence_manager.fenced_track().push_posted();
         self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
@@ -3685,6 +3703,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.fence_manager.fenced_track().push_posted();
         self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
@@ -3707,6 +3726,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.fence_manager.fenced_track().push_posted();
         self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
@@ -3934,6 +3954,7 @@ impl RasterizerVulkan {
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
         }
+        self.fence_manager.fenced_track().push_posted();
         self.posted_fences_in_flight.fetch_add(1, Ordering::AcqRel);
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;

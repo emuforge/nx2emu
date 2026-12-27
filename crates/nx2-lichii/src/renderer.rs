@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -827,6 +827,8 @@ struct CacheView {
     pending_buffer_flushes: Arc<AtomicUsize>,
     uncommitted_ops: Arc<AtomicUsize>,
     posted_fences_in_flight: Arc<AtomicUsize>,
+    back_entry_pos: Arc<AtomicU64>,
+    oldest_unlanded_fence: Arc<AtomicU64>,
     query_sync_owed: Arc<AtomicBool>,
     render_wake: Option<Arc<WakeSignal>>,
 }
@@ -885,6 +887,14 @@ impl View for CacheView {
                 || self.uncommitted_ops.load(Ordering::Acquire) != 0
                 || self.posted_fences_in_flight.load(Ordering::Acquire) != 0,
         )
+    }
+
+    fn set_back_entry_pos(&self, pos: u64) {
+        self.back_entry_pos.store(pos, Ordering::Relaxed);
+    }
+
+    fn oldest_unlanded_fence_pos(&self) -> Option<u64> {
+        Some(self.oldest_unlanded_fence.load(Ordering::Acquire))
     }
 
     fn acquire_list_slot(&self) -> Option<u32> {
@@ -970,6 +980,8 @@ impl Renderer for VulkanRenderer {
             pending_buffer_flushes: Arc::clone(&self.pending_buffer_flushes),
             uncommitted_ops: Arc::clone(&self.uncommitted_ops),
             posted_fences_in_flight: Arc::clone(&self.posted_fences_in_flight),
+            back_entry_pos: rasterizer.fence_manager.fenced_track().back_entry_pos_flag(),
+            oldest_unlanded_fence: rasterizer.fence_manager.fenced_track().oldest_flag(),
             query_sync_owed: Arc::clone(&self.query_sync_owed),
             render_wake: rasterizer.render_wake_signal(),
         }))

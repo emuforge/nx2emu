@@ -451,6 +451,16 @@ pub trait View: Send + Sync {
     fn has_unlanded_fences(&self) -> Option<bool> {
         None
     }
+    /// Records the split-ring start position of the entry currently executing on `GPUBack` so
+    /// posted and queued fences can be tagged per-entry (`GpuSplit::TrackFencedWrite`).
+    fn set_back_entry_pos(&self, _pos: u64) {}
+    /// Earliest split-ring position that still has an unlanded posted/uncommitted/queued fence
+    /// operation, or `u64::MAX` when every fence operation has landed (`FencedHold`). Returning
+    /// `Some(oldest)` lets the front compute `fenced_landed = last_run().min(oldest)` per-fence
+    /// without waiting for all newer fences in the pipeline to drain to zero.
+    fn oldest_unlanded_fence_pos(&self) -> Option<u64> {
+        None
+    }
     /// `Nx2AcquireListSlot`: a place on the card for the words of a list, held for the caller. `None` as well when the renderer cannot launch from one.
     fn acquire_list_slot(&self) -> Option<u32> {
         None

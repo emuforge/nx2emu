@@ -61,6 +61,8 @@ pub(crate) struct BackState {
     pub gpu: Gpu,
     /// The channel that entries are for.
     current: i32,
+    /// Last split-ring position reached by `take`, used to tag urgent fence work.
+    last_pos: u64,
     lists: Vec<ListRead>,
     pages: ListPages,
     view: Arc<dyn View>,
@@ -78,7 +80,7 @@ impl BackState {
         ending: Arc<AtomicBool>,
     ) -> Self {
         gpu.shared.renderer.set_split_active(true);
-        Self { gpu, current: 0, lists: Vec::new(), pages, view, notes, ending }
+        Self { gpu, current: 0, last_pos: 0, lists: Vec::new(), pages, view, notes, ending }
     }
 
     pub fn run(mut self, mut ring: Back<Self>) {
@@ -191,6 +193,7 @@ impl BackState {
                     self.gpu.shared.renderer.end_batch();
                     batch_open = false;
                 }
+                self.view.set_back_entry_pos(self.last_pos);
                 for call in ring.urgent() {
                     call(&mut self);
                 }
@@ -244,7 +247,10 @@ impl BackState {
         while let Some(entry) = entries.next() {
             let step = entry.positions();
             match entry {
-                Entry::Call(f) => f(self),
+                Entry::Call(f) => {
+                    self.view.set_back_entry_pos(pos);
+                    f(self);
+                }
                 Entry::FastDrawBreak => nx2_fast_draw::break_unsplit(Reason::Call),
                 Entry::FastDrawSync => nx2_fast_draw::note_sync(),
                 Entry::EndOfCommandList => {
@@ -276,6 +282,7 @@ impl BackState {
                         continue;
                     };
                     let mut context = Context { shared: &mut self.gpu.shared, channel };
+                    self.view.set_back_entry_pos(pos);
                     context.do_entry(&first, &mut words, state_writes, cb_words, is_ending);
                     pos += step;
                     if ring.waiting_target() <= pos {
@@ -290,6 +297,7 @@ impl BackState {
                     for next in entries.by_ref() {
                         let next_step = match next {
                             Entry::Call(f) => {
+                                self.view.set_back_entry_pos(pos);
                                 f(self);
                                 pos += 1;
                                 if ring.waiting_target() <= pos {
@@ -328,6 +336,7 @@ impl BackState {
                                 let (these, rest) = words.split_at(count as usize);
                                 words = rest;
                                 if !is_ending {
+                                    self.view.set_back_entry_pos(pos);
                                     context.do_multi_method(
                                         class,
                                         method.into(),
@@ -396,6 +405,7 @@ impl BackState {
                                 argument,
                                 is_last_call,
                             } => {
+                                self.view.set_back_entry_pos(pos);
                                 context.maxwell_3d_call_method_back(
                                     method.into(),
                                     argument,
@@ -404,6 +414,7 @@ impl BackState {
                                 1
                             }
                             Entry::Method { class, method, argument, is_last_call } => {
+                                self.view.set_back_entry_pos(pos);
                                 context.do_method(class, method.into(), argument, is_last_call);
                                 1
                             }
@@ -460,6 +471,7 @@ impl BackState {
             }
         }
         debug_assert_eq!(pos, batch.end);
+        self.last_pos = pos;
     }
 
     /// Takes on a list that the front waits for.

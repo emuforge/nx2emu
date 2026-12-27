@@ -1745,7 +1745,7 @@ impl Context<'_> {
     /// when `!diverted` a mirrored release writes directly into guest memory at `device`.
     fn merged_queued_write(split: &Split, device: DAddr) -> Option<super::writes::SemaphoreWrite> {
         let ran = split.ring.last_run();
-        let fenced_landed = split.ring.fenced_landed();
+        let fenced_landed = split.fenced_landed();
         let mut queued = split.writes.semaphore(device, ran, fenced_landed);
         if let Some(mirrored) = split.writes.mirror_semaphore(device, ran, fenced_landed) {
             queued = match queued {
