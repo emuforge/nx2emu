@@ -1609,8 +1609,8 @@ dependencies = [
  "nx2-gpu",
  "nx2-jit",
  "nx2-kernel",
- "nx2-lichii",
  "nx2-mem",
+ "nx2-render",
  "nx2-services",
  "nx2-types",
  "rustix 1.1.7",
@@ -1669,22 +1669,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "nx2-lichii"
-version = "0.1.0"
-dependencies = [
- "ash",
- "nx2-gpu",
- "nx2-mem",
- "nx2-shader-lichii",
- "nx2-types",
-]
-
-[[package]]
 name = "nx2-mem"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "libc",
+ "nx2-types",
+]
+
+[[package]]
+name = "nx2-render"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "nx2-gpu",
+ "nx2-mem",
+ "nx2-shader-recompiler",
  "nx2-types",
 ]
 
@@ -1712,7 +1712,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "nx2-shader-lichii"
+name = "nx2-shader-recompiler"
 version = "0.1.0"
 
 [[package]]
@@ -1762,7 +1762,7 @@ dependencies = [
  "nx2-core",
  "nx2-gpu",
  "nx2-jit",
- "nx2-lichii",
+ "nx2-render",
  "nx2-types",
  "png",
 ]

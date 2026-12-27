@@ -14,7 +14,7 @@ use nx2_gpu::{
     Clear, Copy2d, Dispatch, Draw, EngineState, FenceFunction, Frame, GpuQuery, GpuWrittenList,
     Later, Layer, Query, QueryKind, RasterizerDownloadArea, Renderer, Upcoming, View,
 };
-use nx2_lichii::VulkanRenderer;
+use nx2_render::VulkanRenderer;
 use nx2_types::{Fence, PAddr};
 
 use crate::Times;

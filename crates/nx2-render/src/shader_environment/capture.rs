@@ -1,11 +1,11 @@
 //! `video_core/native_lowering` (.h and .cpp) of Lichii, delegating Ampere capture,
 //! trap-guard verification, address mapping, and Ampere-to-Maxwell lowering 1:1 to
-//! `nx2_shader_lichii::frontend::ampere`.
+//! `nx2_shader_recompiler::frontend::ampere`.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-pub use nx2_shader_lichii::frontend::ampere::{
+pub use nx2_shader_recompiler::frontend::ampere::{
     CaptureResult, Instruction, LoweredProgram, LoweringOptions, ProgramCaptureState,
     TessellationStage, append_native_address_map, has_native_address_map, lower_to_maxwell,
     native_program_address, native_program_key, verify_trap_guards,
@@ -70,7 +70,7 @@ pub fn loads_program_counter(native: &[Instruction], geometry: bool) -> bool {
 }
 
 /// Lowers captured native Ampere instructions to canonical Maxwell instructions via
-/// `nx2_shader_lichii::frontend::ampere::lower_to_maxwell` (Lichii `LowerNativeProgram`).
+/// `nx2_shader_recompiler::frontend::ampere::lower_to_maxwell` (Lichii `LowerNativeProgram`).
 #[must_use]
 pub fn lower_native_program(
     native: &[Instruction],

@@ -18,8 +18,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-#[path = "shaders/lichii.rs"]
-mod lichii;
+#[path = "shaders/recompiler.rs"]
+mod recompiler;
 #[path = "shaders/mesh.rs"]
 mod mesh;
 #[path = "shaders/state.rs"]

@@ -1631,7 +1631,7 @@ impl ComputeEnvironment {
         )?;
         // Match Lichii ComputeEnvironment: lowered native code begins with the 80-byte Maxwell SPH.
         generic.base.start_address =
-            nx2_shader_lichii::program_header::ProgramHeader::SIZE_BYTES as u32;
+            nx2_shader_recompiler::program_header::ProgramHeader::SIZE_BYTES as u32;
         Ok(Self { generic, kepler_compute })
     }
 

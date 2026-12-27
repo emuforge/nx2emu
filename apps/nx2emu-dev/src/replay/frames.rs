@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use nx2_core::{Watched, Watcher};
 use nx2_gpu::{Frame, Renderer, Replay};
-use nx2_lichii::vk_frame_dump::BufferData;
-use nx2_lichii::{
+use nx2_render::vk_frame_dump::BufferData;
+use nx2_render::{
     Given, Images, MemoryUse, Messages, Options, Readbacks, Report, Step, VulkanRenderer,
 };
 use nx2_types::{COUNTER_HZ, Clock};

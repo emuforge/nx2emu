@@ -76,7 +76,7 @@ nx2emu-dev boot FILE [options] [renderer settings]
 Without `--frames` or `--no-drawing`, `boot` stops at the first GPU command list and prints its
 first 32 words. With `--no-drawing`, the GPU front end runs command lists and macros against
 `NullRenderer` (which counts calls and returns `1` for sample queries without drawing). With
-`--frames FOLDER`, `nx2-lichii` draws on the Vulkan device and writes every Nth picture (default
+`--frames FOLDER`, `nx2-render` draws on the Vulkan device and writes every Nth picture (default
 `60`) as a PNG.
 
 | Option | What it does |
@@ -87,7 +87,7 @@ first 32 words. With `--no-drawing`, the GPU front end runs command lists and ma
 | `--jit` | Run guest cores on `nx2-jit` instead of the interpreter |
 | `--check-jit` | Run each block on both `nx2-jit` and `nx2-cpu::Interpreter` (single-core lockstep) and panic on the first divergence |
 | `--no-drawing` | Execute command lists and macros with `NullRenderer` |
-| `--frames FOLDER` | Render with Vulkan (`nx2-lichii`) and save PNG frames into `FOLDER` |
+| `--frames FOLDER` | Render with Vulkan (`nx2-render`) and save PNG frames into `FOLDER` |
 | `--every N` | With `--frames`, write every `N`th picture (default `60`) |
 | `--steps N` | With `--frames`, dump each draw/launch from picture `N` onward to `steps.txt` and shaders to `programs/` |
 | `--card-times FROM-TO` | Measure GPU timing for work between pictures `FROM` and `TO` |

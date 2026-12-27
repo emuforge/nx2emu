@@ -657,14 +657,14 @@ impl VulkanRenderer {
     /// Notes from now on how long the card takes for what. This renderer does not, and says so.
     pub fn time_card(&self, is_on: bool) {
         if is_on {
-            lock(&self.inner).say("graphics card: nx2-lichii does not time the card's work");
+            lock(&self.inner).say("graphics card: nx2-render does not time the card's work");
         }
     }
 
     /// The card's memory that images have now. This renderer does not tell them apart, and says so.
     #[must_use]
     pub fn images(&self) -> Images {
-        lock(&self.inner).say("graphics card: nx2-lichii does not list the memory of images");
+        lock(&self.inner).say("graphics card: nx2-render does not list the memory of images");
         Images::default()
     }
 
@@ -707,7 +707,7 @@ impl VulkanRenderer {
     /// Writes each program that is translated from now on to a folder. This renderer does not, and says so.
     pub fn keep_programs(&self, folder: &Path) {
         lock(&self.inner)
-            .say(&format!("graphics card: nx2-lichii writes no programs to {}", folder.display()));
+            .say(&format!("graphics card: nx2-render writes no programs to {}", folder.display()));
     }
 
     /// Fills memory with a value of 32 bits, in order with the draws: the processor does it, once the card is done with the

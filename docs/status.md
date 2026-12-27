@@ -19,10 +19,10 @@ Every major subsystem lives in its own crate with shared primitives in `nx2-type
 | Sound mixer | `nx2-audio` | Implemented (`#![forbid(unsafe_code)]`; 5 ms frame mixer at 48 kHz / 32 kHz, PCM16/F32/ADPCM voices, resampling, biquad filters, splitters, delay, reverb, I3DL2 reverb, limiter, compressor, Aux/Capture effects, device/circular sinks; verified against 87 reference cases; voice-drop budgeting and memory-pool attachment validation omitted) |
 | Video decoders | `nx2-video` | Implemented (`#![forbid(unsafe_code)]`; multi-threaded frame-pipelined AV1 via `glycin-ng-rav1d` with assembly enabled, H.264/AVC via `rusty_h264-decoder`, VP9 via `vp9dec`, NV12 output and PTS reordering; HEVC and VP8 emit neutral black NV12 fallback frames) |
 | GPU front end and split pipeline | `nx2-gpu` | Implemented (`#![forbid(unsafe_code)]`; GPFIFO/pushbuffer parser, Turing/Ampere macro engine + memoization, 3D/Compute/2D/DMA classes, QMD v3.0 compute launches, GMMU/SMMU address spaces, `PresentPacer`, `.lxtrace` replay, and split front/back/render pipeline with lock-free SPSC `nx2_render_follower` ring and `GPUSnapshot`) |
-| Safe-Rust shader recompiler | `nx2-shader-lichii` | Implemented (`#![forbid(unsafe_code)]`; 1:1 port of Lichii's Maxwell and Ampere shader front ends, SSA IR and optimization passes, and Sirit-style SPIR-V backend supporting compute, vertex, tessellation, geometry, task, mesh, and fragment stages) |
-| Vulkan 1.3 renderer | `nx2-lichii` | Implemented (1:1 Rust port of Lichii's Vulkan renderer using `ash` and ported VMA; split `GPURender` + `VulkanWorker` + `GPUFencingThread` threads, unlent draws/dispatches, deferred uniform streaming, buffer/texture/query caches, ASTC decode and BC1/BC3/exact modes, native `VK_EXT_descriptor_buffer`, persistent on-disk shader/pipeline caches and `VK_KHR_pipeline_binary`, isolated NVIDIA shader disk cache, MoltenVK portability on macOS, and Unix zero-copy external-memory presentation) |
-| Reference ISA/Vulkan crates | `nx2-shader`, `nx2-vk` | Maintained in workspace (`nx2-shader` provides the SM86 ISA table, disassembler, assembler, NAK cross-checker, and earlier SPIR-V translator; `nx2-vk` is the earlier clean-sheet Vulkan renderer retained with its device shader tests; `nx2-core` uses `nx2-lichii` + `nx2-shader-lichii`) |
-| Machine coordinator | `nx2-core` | Implemented (`#![forbid(unsafe_code)]`; wires kernel, services, GPU front end, `nx2-lichii` renderer, `fastest_cpu`, `HostClock`, and `Live` background thread wrapper for front ends) |
+| Safe-Rust shader recompiler | `nx2-shader-recompiler` | Implemented (`#![forbid(unsafe_code)]`; 1:1 port of Lichii's Maxwell and Ampere shader front ends, SSA IR and optimization passes, and Sirit-style SPIR-V backend supporting compute, vertex, tessellation, geometry, task, mesh, and fragment stages) |
+| Vulkan 1.3 renderer | `nx2-render` | Implemented (1:1 Rust port of Lichii's Vulkan renderer using `ash` and ported VMA; split `GPURender` + `VulkanWorker` + `GPUFencingThread` threads, unlent draws/dispatches, deferred uniform streaming, buffer/texture/query caches, ASTC decode and BC1/BC3/exact modes, native `VK_EXT_descriptor_buffer`, persistent on-disk shader/pipeline caches and `VK_KHR_pipeline_binary`, isolated NVIDIA shader disk cache, MoltenVK portability on macOS, and Unix zero-copy external-memory presentation) |
+| Reference ISA/Vulkan crates | `nx2-shader`, `nx2-vk` | Maintained in workspace (`nx2-shader` provides the SM86 ISA table, disassembler, assembler, NAK cross-checker, and earlier SPIR-V translator; `nx2-vk` is the earlier clean-sheet Vulkan renderer retained with its device shader tests; `nx2-core` uses `nx2-render` + `nx2-shader-recompiler`) |
+| Machine coordinator | `nx2-core` | Implemented (`#![forbid(unsafe_code)]`; wires kernel, services, GPU front end, `nx2-render` renderer, `fastest_cpu`, `HostClock`, and `Live` background thread wrapper for front ends) |
 
 ## The app
 
@@ -63,7 +63,7 @@ what is still missing here. Remove a row once tests verify that it is kept.
 
 Commandment 10 is kept: all code is Rust under `GPL-3.0-or-later`, `#![forbid(unsafe_code)]` is
 enforced on every crate outside the four audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`,
-`nx2-lichii`) plus C ABI/Android glue, every upstream license is credited in
+`nx2-render`) plus C ABI/Android glue, every upstream license is credited in
 [Attribution](../ATTRIBUTION.md), and `cargo deny check` enforces licenses and advisories in CI.
 
 ## Known gaps and guesses

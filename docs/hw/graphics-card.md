@@ -1,8 +1,8 @@
 # The graphics card
 
 How nx2emu drives the host Vulkan 1.3 graphics card. The active renderer wired into `nx2-core` is
-`crates/nx2-lichii`, a 1:1 Rust port of Lichii's Vulkan renderer paired with the safe-Rust shader
-recompiler `crates/nx2-shader-lichii`. An earlier clean-sheet Vulkan renderer (`crates/nx2-vk`,
+`crates/nx2-render`, a 1:1 Rust port of Lichii's Vulkan renderer paired with the safe-Rust shader
+recompiler `crates/nx2-shader-recompiler`. An earlier clean-sheet Vulkan renderer (`crates/nx2-vk`,
 paired with `crates/nx2-shader`) remains in the workspace for randomized device shader tests.
 
 What the 3D, Compute, 2D, and DMA engine registers mean comes from NVIDIA's public class headers
@@ -11,7 +11,7 @@ policies derive from Lichii's `video_core`.
 
 ## Required host GPU and Vulkan features
 
-`nx2-lichii` requires a Vulkan 1.3 implementation (native on Linux, Windows, and Android, or via
+`nx2-render` requires a Vulkan 1.3 implementation (native on Linux, Windows, and Android, or via
 bundled `libMoltenVK.dylib` on macOS Apple Silicon) with graphics and compute queue support. When
 no suitable GPU is found, `VulkanRenderer::new` returns an explicit error listing each detected
 card and every missing feature or extension.
@@ -19,7 +19,7 @@ card and every missing feature or extension.
 `Options::card` selects a GPU by substring match; otherwise discrete GPUs are preferred over
 integrated GPUs, with software rasterizers last.
 
-Key Vulkan capabilities used by `nx2-lichii`:
+Key Vulkan capabilities used by `nx2-render`:
 
 - **Core Vulkan 1.3 and synchronization:** timeline semaphores (`MasterSemaphore`),
   `synchronization2`, dynamic state (`EXT_extended_dynamic_state` / `EDS2` /
@@ -38,13 +38,13 @@ Key Vulkan capabilities used by `nx2-lichii`:
   (such as primitive restart configuration, tiler render-pass sync behavior, and MoltenVK-specific
   alignment/image limits).
 - **Zero-copy Unix presentation:** exports presented swapchain/blit images over
-  `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd` (`crates/nx2-lichii/src/share.rs`)
+  `VK_KHR_external_memory_fd` and `VK_KHR_external_semaphore_fd` (`crates/nx2-render/src/share.rs`)
   when the host window and renderer share the same Vulkan physical device and driver UUID; falls
   back transparently to host RGBA readback on other platforms or multi-GPU setups.
 
 ## Threading and work submission
 
-`nx2-lichii` integrates with `nx2-gpu`'s split pipeline ([Architecture](../architecture.md)):
+`nx2-render` integrates with `nx2-gpu`'s split pipeline ([Architecture](../architecture.md)):
 
 - **`draws` (`GPUBack`):** updates Maxwell/Ampere 3D, Compute, 2D, and DMA engine state, tracks
   buffer/texture/query cache residency, streams small modified uniforms into `RenderInlineRing`
@@ -63,7 +63,7 @@ Key Vulkan capabilities used by `nx2-lichii`:
 
 ## Memory, buffers, and textures
 
-- **Host memory allocation:** `crates/nx2-lichii/src/vulkan_common/vma.rs` ports the Vulkan Memory
+- **Host memory allocation:** `crates/nx2-render/src/vulkan_common/vma.rs` ports the Vulkan Memory
   Allocator (VMA 3.3.0, MIT) pools and sub-allocation logic used by Lichii to Rust, paired with a
   memory-usage budget (`MemoryUse::Conservative` / `Normal` vs `MemoryUse::Aggressive` / `High`).
 - **Buffer cache (`buffer_cache/`):** maps guest physical ranges into non-overlapping GPU buffers,
@@ -89,7 +89,7 @@ Key Vulkan capabilities used by `nx2-lichii`:
   is enabled, draws waiting on uncompiled graphics pipelines are skipped briefly rather than
   stalling gameplay; `nx2emu-dev replay` always compiles synchronously for repeatable output.
 - **Isolated NVIDIA shader disk cache:** before Vulkan initializes on Linux (non-Android),
-  `nx2_lichii::configure_nvidia_shader_disk_cache()` sets `__GL_SHADER_DISK_CACHE_PATH` to
+  `nx2_render::configure_nvidia_shader_disk_cache()` sets `__GL_SHADER_DISK_CACHE_PATH` to
   `$XDG_CACHE_HOME/nx2emu/nvidia` (or `~/.cache/nx2emu/nvidia`) and
   `__GL_SHADER_DISK_CACHE_SIZE` to 10 GiB unless already set by the user, preventing host desktop
   or other applications from evicting nx2emu's compiled driver shaders.
@@ -108,14 +108,14 @@ It is not used by `nx2-core` at runtime, but remains in the workspace as a test 
 ## Validation and trace verification
 
 `nx2emu-dev replay TRACE --frames FOLDER` replays `.lxtrace` graphics recordings through `nx2-gpu`
-and `nx2-lichii` with `VK_LAYER_KHRONOS_validation` enabled by default (`--no-validation` turns it
+and `nx2-render` with `VK_LAYER_KHRONOS_validation` enabled by default (`--no-validation` turns it
 off for timing). `--steps PICTURE[:FIRST[-LAST]]`, `--step-pictures each|passes`, and
 `--step-buffers` inspect individual draws, render passes, compute image outputs, and GPU-vs-guest
 buffer diffs.
 
 ## Known limitations and guesses
 
-- **Non-native resolution scaling in standalone:** `nx2-lichii` supports resolution scaling via
+- **Non-native resolution scaling in standalone:** `nx2-render` supports resolution scaling via
   `nx2emu-dev --resolution`, but standalone `apps/nx2emu` currently hides `render_scale` and fixes
   resolution to `Native` while rescaling edge cases in shaders that read both scale and render area
   are completed.

@@ -6,7 +6,7 @@ parallel, and where each pair of subsystems meets.
 ## Crates and apps
 
 Every crate and app enforces `#![forbid(unsafe_code)]` (`tools/agnostic.sh`) except the four
-audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`) plus the C ABI export in
+audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-render`) plus the C ABI export in
 `apps/nx2emu-libretro` and Android's native activity glue in `apps/nx2emu`.
 
 ### Core crates (`crates/`)
@@ -23,10 +23,10 @@ audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`) plus the
 | `nx2-video` | forbidden | Hardware video codec backends behind `Decoder`: multi-threaded AV1 (`glycin-ng-rav1d`), H.264/AVC (`rusty_h264-decoder`), VP9 (`vp9dec`), PTS reordering, NV12 output, and blank NV12 fallback for HEVC/VP8 |
 | `nx2-services` | forbidden | HLE system and graphics services (`sm:`, `fsp-srv` + atomic `saves`, `nvdrv` / Switch 2 graphics sessions, `vi`, `hid`, `am`, `audren:u`/`audout:u`/`auddmg`, `hwopus`/`hwacod` via libopus, `nx2:vdecsvc`, `time`, `set`, `acc`, `pl` fonts, `ro`, `aoc`, `apm`, `nifm`, `bsd`, `lm`, etc.) |
 | `nx2-gpu` | forbidden | Graphics processor front end (`FrontEnd`), GPFIFO/pushbuffer parser, Turing/Ampere MME macro engine + memoization, 3D/Compute/2D/DMA classes, QMD v3.0, GMMU/SMMU `Space`, `PresentPacer`, `.lxtrace` replay, and split-GPU pipeline (`split`, `nx2_render_follower`, `GPUSnapshot`) |
-| `nx2-shader-lichii` | forbidden | 1:1 safe-Rust port of Lichii's Maxwell and Ampere shader recompiler: front-end decoders, SSA IR and optimization passes, and Sirit-style SPIR-V emitter |
-| `nx2-lichii` | audited | 1:1 Rust port of Lichii's Vulkan 1.3 renderer (`VulkanRenderer`): split `GPURender` + `VulkanWorker` + `GPUFencingThread`, VMA allocator port, buffer/texture/query caches, ASTC decode and BC1/BC3/exact compression, `VK_EXT_descriptor_buffer`, shader/pipeline caches, MoltenVK portability, and Unix zero-copy frame sharing |
+| `nx2-shader-recompiler` | forbidden | 1:1 safe-Rust port of Lichii's Maxwell and Ampere shader recompiler: front-end decoders, SSA IR and optimization passes, and Sirit-style SPIR-V emitter |
+| `nx2-render` | audited | 1:1 Rust port of Lichii's Vulkan 1.3 renderer (`VulkanRenderer`): split `GPURender` + `VulkanWorker` + `GPUFencingThread`, VMA allocator port, buffer/texture/query caches, ASTC decode and BC1/BC3/exact compression, `VK_EXT_descriptor_buffer`, shader/pipeline caches, MoltenVK portability, and Unix zero-copy frame sharing |
 | `nx2-shader` | forbidden | Clean-sheet SM86 128-bit ISA table, disassembler/assembler (checked against Mesa NAK), and SPIR-V translator used with `nx2-vk` |
-| `nx2-vk` | audited | Earlier clean-sheet Vulkan 1.3 renderer retained for shader/device unit tests; `nx2-core` renders through `nx2-lichii` |
+| `nx2-vk` | audited | Earlier clean-sheet Vulkan 1.3 renderer retained for shader/device unit tests; `nx2-core` renders through `nx2-render` |
 | `nx2-core` | forbidden | Top-level `Machine`, `HostClock`, `fastest_cpu()`, and `Live` background coordinator; the only crate front ends depend on |
 
 ### Apps (`apps/`)
@@ -51,7 +51,7 @@ time without jumps.
 | Calendar clock | 1 Hz (Unix seconds) | `HostClock` (`nx2-core`) | `time` services |
 | Display refresh (`VSync`) | 60 Hz default (up to 120 Hz if title declares capability; configurable via `Display`) | `refresh` thread + `PresentPacer` (`nx2-gpu`) | VSync events, frame interval pacing (1 to 4 refreshes), optional `fps_limit` cap |
 | Sound renderer frame | 200 Hz (5 ms: 240 samples at 48 kHz or 160 samples at 32 kHz) | `sound` thread (`nx2-services`) + `nx2-audio` | Mixes voices/effects and pushes stereo PCM to `SoundOut` (`SoundFeed`) |
-| GPU timestamps | Nanoseconds (`AmpereAnchor` / `GpuClock`) | `nx2-gpu` / `nx2-lichii` | GPU report timestamps and semaphore payloads |
+| GPU timestamps | Nanoseconds (`AmpereAnchor` / `GpuClock`) | `nx2-gpu` / `nx2-render` | GPU report timestamps and semaphore payloads |
 | Kernel timeslice | 10 ms (for round-robin priorities 59 and core-3 priority 63) | `nx2-kernel` | Preemptive timeslice rotation on each of the 6 guest cores |
 
 ## Thread pipeline
@@ -72,13 +72,13 @@ parsing, engine state tracking, Vulkan command recording, and Vulkan queue submi
       |  streams inline uniforms & prepares unlent draws/clears/dispatches
       |  ---> lock-free SPSC ring (nx2_render_follower, 1024 preallocated slots) --->
       v
-  GPURender (nx2-lichii::vk_rasterizer)
+  GPURender (nx2-render::vk_rasterizer)
       |  resolves deferred uniform streams, writes descriptor buffers, records Vulkan commands
       v
-  VulkanWorker (nx2-lichii::vk_scheduler)
+  VulkanWorker (nx2-render::vk_scheduler)
       |  submits Vulkan command buffers to host GPU queue & manages frame pacing
       v
-  VulkanFences + GPUFencingThread (nx2-lichii)
+  VulkanFences + GPUFencingThread (nx2-render)
       |  tracks timeline semaphore completions, releases syncpoints & memory holds, runs callbacks
 ```
 
@@ -86,7 +86,7 @@ Additional support threads:
 
 - **`machine` (`nx2-core::live`):** supervises `Machine::run`, pause/resume transitions, and
   shutdown signaling for `apps/nx2emu`, `apps/nx2emu-libretro`, and `apps/nx2emu-lab`.
-- **`ShaderCacheWriter` & shader compile pool (`nx2-lichii::shader_cache`):** compiles SPIR-V
+- **`ShaderCacheWriter` & shader compile pool (`nx2-render::shader_cache`):** compiles SPIR-V
   modules and Vulkan pipelines in parallel and persists cache entries to disk.
 - **`sound` (`nx2-services`):** ticks the 5 ms audio renderer and feeds `SoundOut`.
 - **`inputs` (`nx2-services::hid`):** updates shared HID ring buffers at console sampling cadence.
@@ -125,7 +125,7 @@ last-level cache domains from `/sys/devices/system/cpu/` and applies a determini
 | GPU Front (`graphics`) <-> GPU Back (`draws`) | `nx2-gpu::split` lock-free ring + `Writes` hazard tracker + `Semaphores` | Front parses lists and runs macros ahead of Back; waits only when a list reads GPU-written command-list pages or acquires a semaphore whose promise has not landed |
 | GPU Back (`draws`) <-> `GPURender` | `nx2_render_follower` lock-free 1024-slot SPSC ring (`Packet` async post vs synchronous `Lent` calls) + `RenderInlineRing` | Unlent draws, clears, and compute dispatches post asynchronously without blocking `draws`; synchronous `Lent` calls (e.g. barriered readbacks or state transitions) drain `GPURender` before returning |
 | `GPURender` <-> `VulkanWorker` <-> Host GPU | `VulkanScheduler` command chunks + `MasterSemaphore` timeline semaphore | `GPURender` records command chunks; `VulkanWorker` submits to the Vulkan queue; `VulkanFences` / `GPUFencingThread` retire timeline values, write semaphore payloads back to guest RAM, and release memory holds |
-| GPU Caches (`nx2-lichii`) <-> Guest CPU | `nx2-mem::Tracker` (`watch` write-tracking, `mark_gpu_written` read-back traps) | A guest read of GPU-written memory triggers `ReadBack`, stalling that guest core until the GPU range is downloaded; a guest write to a watched page marks the range dirty for upload before the next GPU use |
+| GPU Caches (`nx2-render`) <-> Guest CPU | `nx2-mem::Tracker` (`watch` write-tracking, `mark_gpu_written` read-back traps) | A guest read of GPU-written memory triggers `ReadBack`, stalling that guest core until the GPU range is downloaded; a guest write to a watched page marks the range dirty for upload before the next GPU use |
 | Core (`nx2-core::Live`) <-> Front end (`nx2emu` / `nx2emu-libretro`) | `forge-app::standalone::Console` (`Pace::Own`), `SoundFeed`, `Screen::share` / `Screen::pixels`, `on_picture` waker | Front end polls input into `hid::Pads`, receives wake notifications on new frames, and presents either zero-copy shared Vulkan buffers (Unix), DMA-BUF rings, or RGBA readback buffers |
 
 ## What runs late and why nothing can see it
@@ -150,9 +150,9 @@ last-level cache domains from `/sys/devices/system/cpu/` and applies a determini
 
 ## Pictures, sound, and savestates
 
-- **Pictures:** On Unix hosts where the window and `nx2-lichii` share the same Vulkan physical
+- **Pictures:** On Unix hosts where the window and `nx2-render` share the same Vulkan physical
   device and driver UUID, presented frames stay in GPU memory via `VK_KHR_external_memory_fd` and
-  `VK_KHR_external_semaphore_fd` (`Screen::share`). Otherwise, `nx2-lichii` copies the presented
+  `VK_KHR_external_semaphore_fd` (`Screen::share`). Otherwise, `nx2-render` copies the presented
   frame to RGBA host memory (`Screen::pixels`).
 - **Sound:** `nx2-services`'s `sound` thread mixes 5 ms frames through `nx2-audio` and pushes
   interleaved `i16` stereo samples into `forge-app`'s `SoundFeed` at 48,000 Hz.

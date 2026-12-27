@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Refuses what would treat one game differently from another in crates/, and unsafe code outside of
-# the exempted crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`, and `apps/nx2emu-libretro` for
+# the exempted crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-render`, and `apps/nx2emu-libretro` for
 # the dual libretro / forge-c C ABI export). A number that is no game's goes into tools/agnostic-allowed.txt, with what it is.
 # A comparison of programs that decides nothing by which game it is, as between two packages of one file, says why at the
 # end of its line: `// agnostic: WHY`. Never write one so that this script does not see it.
@@ -25,7 +25,7 @@ refuse 'a decision made by which game or shader it is' < <(
 )
 refuse 'no #![forbid(unsafe_code)]' < <(
   for crate in crates/* apps/*; do
-    case $crate in crates/nx2-mem | crates/nx2-jit | crates/nx2-vk | crates/nx2-lichii | apps/nx2emu-libretro) continue ;; esac
+    case $crate in crates/nx2-mem | crates/nx2-jit | crates/nx2-vk | crates/nx2-render | apps/nx2emu-libretro) continue ;; esac
     for root in "$crate"/src/lib.rs "$crate"/src/main.rs; do
       [[ ! -f $root ]] || grep -qE '^#!\[(forbid\(unsafe_code\)|cfg_attr\(not\(all\(target_os = "android", feature = "activity"\)\), forbid\(unsafe_code\)\))\]' "$root" || echo "$root"
     done

@@ -8,10 +8,10 @@ How nx2emu was designed, ported, built, and verified by human owners working wit
 | Decided by the owner | Done by agents |
 |---|---|
 | Starting nx2emu as a `GPL-3.0-or-later` Rust port derived from Lichii (and its lineage) | Auditing upstream file licenses and SPDX headers and compiling `ATTRIBUTION.md` and `deny.toml` |
-| Keeping every crate `#![forbid(unsafe_code)]` except the four audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-lichii`) plus C ABI/Android glue | Implementing the safe-Rust HLE kernel, services, formats, audio mixer, video wrappers, GPU front end, and `nx2-shader-lichii` |
+| Keeping every crate `#![forbid(unsafe_code)]` except the four audited low-level crates (`nx2-mem`, `nx2-jit`, `nx2-vk`, `nx2-render`) plus C ABI/Android glue | Implementing the safe-Rust HLE kernel, services, formats, audio mixer, video wrappers, GPU front end, and `nx2-shader-recompiler` |
 | Strict title-agnostic rule (`tools/agnostic.sh`): no program ID, build ID, or shader hash branches in `crates/` | Writing hardware-only implementations and maintaining `tools/agnostic.sh` checks |
 | Zero console firmware, keys, or system font files; `.nx` and `.nup` containers only | Implementing `.nx`/`.nup`/NSO/ZBIC readers, clean HLE services, and merged system fonts |
-| Porting Lichii's Vulkan renderer (`nx2-lichii`) and shader recompiler (`nx2-shader-lichii`) 1:1 into Rust for fidelity and maintainability | Translating renderer subsystems, VMA, shader front ends, SSA IR passes, Sirit-style SPIR-V emitter, and split GPU pipeline |
+| Porting Lichii's Vulkan renderer (`nx2-render`) and shader recompiler (`nx2-shader-recompiler`) 1:1 into Rust for fidelity and maintainability | Translating renderer subsystems, VMA, shader front ends, SSA IR passes, Sirit-style SPIR-V emitter, and split GPU pipeline |
 | Building native `x86_64` and `AArch64` JITs + fastmem (including macOS Apple Silicon 4 KiB Soft-TLB) | Implementing both emitters, signal handlers, Mach VM / `memfd` fastmem, and differential/litmus verification suites |
 | Selecting release platforms, packaging standards, controller artwork standard, and logo choices | Building `apps/nx2emu`, `apps/nx2emu-core`, `apps/nx2emu-dev`, controller SVG/layout, touch controls, CI workflows, and documentation |
 
@@ -31,9 +31,9 @@ How nx2emu was designed, ported, built, and verified by human owners working wit
    Implemented GPFIFO pushbuffer decoding, the Turing/Ampere MME macro engine, 3D/Compute/2D/DMA
    classes, QMD v3.0, `.lxtrace` replay, the SM86 ISA table verified against Mesa NAK, and an
    initial Vulkan 1.3 renderer with randomized device shader tests.
-4. **1:1 Rust port of Lichii's renderer and safe-Rust shader recompiler (`nx2-lichii`, `nx2-shader-lichii`):**
+4. **1:1 Rust port of Lichii's renderer and safe-Rust shader recompiler (`nx2-render`, `nx2-shader-recompiler`):**
    To match full Switch 2 Maxwell/Ampere shader and resource-cache coverage without carrying C++
-   code, Lichii's Vulkan renderer (`nx2-lichii`) and shader recompiler (`nx2-shader-lichii`,
+   code, Lichii's Vulkan renderer (`nx2-render`) and shader recompiler (`nx2-shader-recompiler`,
    `#![forbid(unsafe_code)]`) were ported module-by-module to Rust, including VMA, ASTC/BCn texture
    codecs, `VK_EXT_descriptor_buffer`, persistent shader/pipeline caches, and MoltenVK portability.
 5. **Split GPU pipeline and CPU/GPU optimization passes:**
@@ -54,12 +54,12 @@ How nx2emu was designed, ported, built, and verified by human owners working wit
 
 ## 1:1 Lichii Rust port methodology
 
-`nx2-lichii`, `nx2-shader-lichii`, and `nx2-audio` preserve the structure, module layout, and
+`nx2-render`, `nx2-shader-recompiler`, and `nx2-audio` preserve the structure, module layout, and
 invariants of Lichii's C++ implementation while adopting Rust's memory safety:
 
-- **`nx2-shader-lichii` and `nx2-audio` enforce `#![forbid(unsafe_code)]`:** C++ pointer graphs
+- **`nx2-shader-recompiler` and `nx2-audio` enforce `#![forbid(unsafe_code)]`:** C++ pointer graphs
   and arenas become typed index pools (`object_pool.rs`) and slice-checked buffers.
-- **`nx2-lichii` isolates `unsafe` to Vulkan FFI (`ash`), VMA allocation, and mapped staging memory:**
+- **`nx2-render` isolates `unsafe` to Vulkan FFI (`ash`), VMA allocation, and mapped staging memory:**
   every `unsafe` block is checked by clippy (`undocumented_unsafe_blocks = "deny"`).
 - **Zero C/C++ emulator code in the repository:** Lichii is treated strictly as GPL-3.0-or-later
   upstream source and a behavioral reference, never linked or contacted.

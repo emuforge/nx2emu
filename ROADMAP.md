@@ -10,8 +10,8 @@ Where nx2emu is going. [Status](docs/status.md) says where it is today.
    IPC, atomic per-title saves, 5 ms audio mixer (`nx2-audio`) + `hwopus`/`hwacod`, and
    AV1/H.264/VP9 video decoding (`nx2-video`).
 3. **GPU front end, safe-Rust shader recompiler, and Vulkan 1.3 renderer:** GPFIFO/MME/QMD front
-   end (`nx2-gpu`), 1:1 safe-Rust Maxwell/Ampere shader recompiler (`nx2-shader-lichii`), and
-   Vulkan 1.3 renderer (`nx2-lichii`) with native `VK_EXT_descriptor_buffer` and persistent caches.
+   end (`nx2-gpu`), 1:1 safe-Rust Maxwell/Ampere shader recompiler (`nx2-shader-recompiler`), and
+   Vulkan 1.3 renderer (`nx2-render`) with native `VK_EXT_descriptor_buffer` and persistent caches.
 4. **Split GPU pipeline and native JITs:** concurrent `graphics` -> `draws` -> `GPURender` ->
    `VulkanWorker` pipeline with unlent draws/dispatches and L3 CCD pinning; Linux `x86_64` JIT
    (AVX2/FMA/F16C) and ARM64-on-ARM64 passthrough JIT for Linux/Android (4 KiB fastmem) and macOS

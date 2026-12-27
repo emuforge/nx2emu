@@ -39,8 +39,8 @@ progress*, *planned*, or *not for this console* with the reason.
 | Six A64 CPU cores (`nx2-cpu` interpreter; `nx2-jit` x86-64 and ARM64-on-ARM64 passthrough JITs; `nx2-mem` fastmem and 4 KiB macOS Soft-TLB) | in progress (Linux x86-64, Linux/Android ARM64, and macOS Apple Silicon JITs done; Windows x86-64 JIT planned) |
 | Switch 2 HLE kernel (`nx2-kernel`) and system/graphics services (`nx2-services`) | in progress (core boot, memory, IPC, filesystem, saves, graphics sessions, audio, video, HID, and applet services implemented; secondary services ongoing) |
 | Graphics front end (GPFIFO, MME macros, 3D/Compute/2D/DMA engines, QMD v3.0, sparse GMMU/SMMU, `PresentPacer`) | done |
-| Maxwell and Ampere shader recompiler (`nx2-shader-lichii`, safe Rust) | done (compute, vertex, tessellation, geometry, task, mesh, and fragment stages) |
-| Vulkan 1.3 hardware renderer (`nx2-lichii`) with split pipeline, descriptor buffers, shader/pipeline caches, and MoltenVK portability | done |
+| Maxwell and Ampere shader recompiler (`nx2-shader-recompiler`, safe Rust) | done (compute, vertex, tessellation, geometry, task, mesh, and fragment stages) |
+| Vulkan 1.3 hardware renderer (`nx2-render`) with split pipeline, descriptor buffers, shader/pipeline caches, and MoltenVK portability | done |
 | Sound processor mixer (`nx2-audio`) and hardware Opus (`hwopus` / `hwacod`) | done |
 | Hardware video decoding (`nx2-video`: AV1, H.264/AVC, VP9) | in progress (AV1, H.264, and VP9 done; HEVC and VP8 emit blank fallback frames) |
 | Joy-Con 2 and Pro Controller buttons and dual sticks | done |

@@ -18,7 +18,7 @@ nx2-formats = { path = "../nx2-formats" }
 nx2-kernel = { path = "../nx2-kernel" }
 nx2-services = { path = "../nx2-services" }
 nx2-gpu = { path = "../nx2-gpu" }
-nx2-lichii = { path = "../nx2-lichii" }
+nx2-render = { path = "../nx2-render" }
 
 [lints]
 workspace = true

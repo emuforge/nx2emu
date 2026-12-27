@@ -1,6 +1,6 @@
 [package]
-name = "nx2-shader-lichii"
-description = "Lichii Maxwell and Ampere shader recompiler ported to safe Rust"
+name = "nx2-shader-recompiler"
+description = "Safe-Rust Maxwell and Ampere shader recompiler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,7 +2,7 @@
 //! `storage_write_extent.h`, `runtime_info.h`, `profile.h`, `host_translate_info.h`, `stage.h`, `backend/bindings.h`, the
 //! constants of `backend/spirv/emit_spirv.h`, and `video_core/shader_handle_program.h`.
 //!
-//! The recompiler itself is `crates/nx2-shader-lichii`; `super::translate` bridges these types to it.
+//! The recompiler itself is `crates/nx2-shader-recompiler`; `super::translate` bridges these types to it.
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later

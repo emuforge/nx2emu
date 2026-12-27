@@ -1,6 +1,6 @@
 [package]
-name = "nx2-lichii"
-description = "Lichii's Vulkan renderer, translated"
+name = "nx2-render"
+description = "Vulkan 1.3 renderer, caches, and split GPU pipeline"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,7 +12,7 @@ publish.workspace = true
 nx2-types = { path = "../nx2-types" }
 nx2-mem = { path = "../nx2-mem" }
 nx2-gpu = { path = "../nx2-gpu" }
-nx2-shader-lichii = { path = "../nx2-shader-lichii" }
+nx2-shader-recompiler = { path = "../nx2-shader-recompiler" }
 ash = "0.38.0"
 
 [lints]

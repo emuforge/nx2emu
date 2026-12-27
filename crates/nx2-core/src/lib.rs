@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nx2_cpu::Interpreter;
 use nx2_gpu::{DeviceRanges, Display, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
-use nx2_lichii::VulkanRenderer;
+use nx2_render::VulkanRenderer;
 use nx2_mem::PhysicalMemory;
 use nx2_services::{Console, Journal, Profile};
 use nx2_types::{COUNTER_HZ, Clock};
@@ -26,8 +26,8 @@ pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_gpu::DisplaySettings;
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
 #[cfg(unix)]
-pub use nx2_lichii::{DmabufFrame, DmabufResult};
-pub use nx2_lichii::{Options as Card, configure_nvidia_shader_disk_cache};
+pub use nx2_render::{DmabufFrame, DmabufResult};
+pub use nx2_render::{Options as Card, configure_nvidia_shader_disk_cache};
 pub use nx2_services::{Applet, SoundOut, hid};
 pub use nx2_types::{Anisotropy, GpuAccuracy, MemoryUse, Resolution, Settings, TextureCompression};
 pub use times::Times;
@@ -42,7 +42,7 @@ pub enum Drawing {
     /// They run, macros too, with nothing drawn or computed.
     Count,
     /// They are drawn on a card. The last gets the renderer's log. [`Options::settings`] go before those in here.
-    Card(nx2_lichii::Options, Box<dyn Watcher>, nx2_lichii::Log),
+    Card(nx2_render::Options, Box<dyn Watcher>, nx2_render::Log),
 }
 
 /// The fastest processor for this host: the recompiler, or the interpreter where that does not run.

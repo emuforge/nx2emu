@@ -15,8 +15,8 @@ use nx2_core::{
     Anisotropy, Drawing, GpuAccuracy, Machine, MemoryUse, Options, Resolution, Settings,
     TextureCompression, hid,
 };
-use nx2_lichii::Readbacks;
-use nx2_lichii::vk_frame_dump::Pictures as StepPictures;
+use nx2_render::Readbacks;
+use nx2_render::vk_frame_dump::Pictures as StepPictures;
 use nx2_types::COUNTER_HZ;
 use pictures::Pictures;
 
@@ -150,7 +150,7 @@ fn run_replay(file: &Path, mut options: &[&str]) -> Result<(), String> {
     match folder {
         Some(folder) => {
             let card = card.map(str::to_owned);
-            let options = nx2_lichii::Options { card, validation, settings, cache };
+            let options = nx2_render::Options { card, validation, settings, cache };
             let steps =
                 steps.map(|(picture, numbers)| replay::Steps { picture, numbers, readbacks });
             replay::frames(file, strict, folder, options, steps, is_timed, card_times)
@@ -234,7 +234,7 @@ fn boot(file: &Path, mut options: &[&str]) -> Result<(), String> {
     let mut threads = false;
     let (mut dock_at, mut vsync_hz) = (None, 60);
     let (mut folder, mut every, mut card, mut inputs) =
-        (None, 60, nx2_lichii::Options::default(), None);
+        (None, 60, nx2_render::Options::default(), None);
     while !options.is_empty() {
         options = match options {
             ["--strict", rest @ ..] => {

@@ -1,5 +1,5 @@
-//! Bridge between `nx2-lichii` shader environments/pipeline cache and the 1:1 Lichii
-//! `nx2-shader-lichii` shader recompiler (`frontend::maxwell`, `ir_opt`, `backend::spirv`).
+//! Bridge between `nx2-render` shader environments/pipeline cache and the 1:1 Lichii
+//! `nx2-shader-recompiler` shader recompiler (`frontend::maxwell`, `ir_opt`, `backend::spirv`).
 //
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nx2_shader_lichii as sr;
+use nx2_shader_recompiler as sr;
 
 use super::shader_info::{
     Attribute, AttributeType, Bindings, CompareFunction, ConstantBufferDescriptor,
@@ -895,7 +895,7 @@ fn convert_sr_error(err: sr::exception::ShaderError) -> ShaderError {
     }
 }
 
-/// Adapter implementing `nx2_shader_lichii::environment::Environment` over `nx2-lichii`'s
+/// Adapter implementing `nx2_shader_recompiler::environment::Environment` over `nx2-render`'s
 /// `Environment` trait, preserving exact `ShaderError` variants across panic unwinding.
 struct EnvBridge<'a> {
     env: &'a mut dyn Environment,

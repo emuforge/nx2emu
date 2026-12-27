@@ -17,9 +17,9 @@ nx2emu: please report its problems here, and not to them.
 - **Base commit:** `3fe63813e49c1d8f64a33ba8bdea84d1ff6e3a3e` (branch `nx2`, 2026-12-23), with
   subsequent fixes and subsystems ported individually.
 - **What is ported:**
-  - `crates/nx2-lichii`: 1:1 Rust port of Lichii's Vulkan renderer (`src/video_core`), buffer,
+  - `crates/nx2-render`: 1:1 Rust port of Lichii's Vulkan renderer (`src/video_core`), buffer,
     texture, query, and shader caches, VMA integration, and split GPU pipeline.
-  - `crates/nx2-shader-lichii`: 1:1 safe-Rust port of Lichii's Maxwell and Ampere shader recompiler
+  - `crates/nx2-shader-recompiler`: 1:1 safe-Rust port of Lichii's Maxwell and Ampere shader recompiler
     (`src/shader_recompiler`), SSA IR passes, and Sirit-style SPIR-V emitter.
   - `crates/nx2-gpu`: command-list handling, macro engine, split pipeline (`nx2_render_follower`),
     and `PresentPacer` following Lichii's `video_core`.
@@ -39,13 +39,13 @@ nx2emu: please report its problems here, and not to them.
 
 | Part | Authors | License | Used for |
 |---|---|---|---|
-| [Sirit](https://github.com/yuzu-emu/sirit) (as in yuzu, Eden, and Lichii) | yuzu, Eden, and Lichii contributors | BSD-3-Clause (and GPL-3.0-or-later for Lichii additions) | Safe-Rust SPIR-V module builder modeled 1:1 after `Sirit::Module` in `crates/nx2-shader-lichii/src/backend/sirit.rs` |
+| [Sirit](https://github.com/yuzu-emu/sirit) (as in yuzu, Eden, and Lichii) | yuzu, Eden, and Lichii contributors | BSD-3-Clause (and GPL-3.0-or-later for Lichii additions) | Safe-Rust SPIR-V module builder modeled 1:1 after `Sirit::Module` in `crates/nx2-shader-recompiler/src/backend/sirit.rs` |
 | [dynarmic](https://github.com/merryhime/dynarmic), as changed in Lichii | merryhime and contributors; Eden and Lichii for later files | 0BSD, and GPL-3.0-or-later for files the forks added | A64 decoder bit patterns, system registers and values, memory tagging, and pointer authentication in `crates/nx2-cpu` |
 | [nxformat](https://github.com/fab918/nxformat) 1.0.3 | fab918 | MIT (`crates/nx2-formats/LICENSE-nxformat`) | `.nx` container reader and 27 test files in `crates/nx2-formats` |
-| [FasTC](http://gamma.cs.unc.edu/FasTC/), as changed in yuzu, Eden, and Lichii | The University of North Carolina at Chapel Hill; later work by yuzu, Eden, and Lichii contributors | Apache-2.0 (`LICENSE-fastc` in `crates/nx2-lichii` and `crates/nx2-vk`), and GPL-3.0-or-later for Lichii's files | ASTC texture decoding in `crates/nx2-lichii/src/textures/astc.rs` and `crates/nx2-vk/shaders/astc.comp` |
-| [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) 3.3.0 (`vk_mem_alloc.h`) | Advanced Micro Devices, Inc. (2017-2025) | MIT (notice in file) | Host GPU memory sub-allocation ported to Rust in `crates/nx2-lichii/src/vulkan_common/vma.rs` |
-| [bc_decoder](https://github.com/skyline-emu), derived from [SwiftShader](https://github.com/google/swiftshader) `BC_Decoder.cpp` | Skyline Team and Contributors (2022); The SwiftShader Authors (2019) | MPL-2.0 (`crates/nx2-lichii/LICENSE-bc_decoder`); SwiftShader is Apache-2.0 (`crates/nx2-lichii/LICENSE-fastc`) | BC1 to BC7 texture decoding ported to Rust in `crates/nx2-lichii/src/textures/bc_decoder.rs` |
-| [stb](https://github.com/nothings/stb) `stb_dxt` 1.12 | Fabian "ryg" Giesen | MIT (notice in file) | BC1 and BC3 texture compression ported to Rust in `crates/nx2-lichii/src/textures/bcn.rs` |
+| [FasTC](http://gamma.cs.unc.edu/FasTC/), as changed in yuzu, Eden, and Lichii | The University of North Carolina at Chapel Hill; later work by yuzu, Eden, and Lichii contributors | Apache-2.0 (`LICENSE-fastc` in `crates/nx2-render` and `crates/nx2-vk`), and GPL-3.0-or-later for Lichii's files | ASTC texture decoding in `crates/nx2-render/src/textures/astc.rs` and `crates/nx2-vk/shaders/astc.comp` |
+| [Vulkan Memory Allocator](https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator) 3.3.0 (`vk_mem_alloc.h`) | Advanced Micro Devices, Inc. (2017-2025) | MIT (notice in file) | Host GPU memory sub-allocation ported to Rust in `crates/nx2-render/src/vulkan_common/vma.rs` |
+| [bc_decoder](https://github.com/skyline-emu), derived from [SwiftShader](https://github.com/google/swiftshader) `BC_Decoder.cpp` | Skyline Team and Contributors (2022); The SwiftShader Authors (2019) | MPL-2.0 (`crates/nx2-render/LICENSE-bc_decoder`); SwiftShader is Apache-2.0 (`crates/nx2-render/LICENSE-fastc`) | BC1 to BC7 texture decoding ported to Rust in `crates/nx2-render/src/textures/bc_decoder.rs` |
+| [stb](https://github.com/nothings/stb) `stb_dxt` 1.12 | Fabian "ryg" Giesen | MIT (notice in file) | BC1 and BC3 texture compression ported to Rust in `crates/nx2-render/src/textures/bcn.rs` |
 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa) `mme_tu104_sim.c` (via Lichii `macro_turing.h`) | nouveau and Mesa contributors | MIT | Turing/Ampere macro engine semantics in `crates/nx2-gpu/src/mme.rs` and `crates/nx2-jit/src/macros.rs` |
 
 ## Crates, libraries, and public specifications
@@ -53,7 +53,7 @@ nx2emu: please report its problems here, and not to them.
 | What | Authors / Project | License | Used for |
 |---|---|---|---|
 | [emuforge/forge](https://github.com/emuforge/forge) (`forge-app`, `forge-menu`, `forge-c`) | emuforge contributors | MPL-2.0 | Standalone windowing, menu overlay, input mapping, touch controls, sound feed, and `forge-c` v0.2 live-core C ABI |
-| [ash](https://github.com/ash-rs/ash) | ash contributors | MIT OR Apache-2.0 | Vulkan 1.3 FFI bindings in `crates/nx2-lichii` and `crates/nx2-vk` |
+| [ash](https://github.com/ash-rs/ash) | ash contributors | MIT OR Apache-2.0 | Vulkan 1.3 FFI bindings in `crates/nx2-render` and `crates/nx2-vk` |
 | [glycin-ng-rav1d](https://github.com/QaidVoid/glycin-ng-rav1d) (derived from [rav1d](https://github.com/memorysafety/rav1d) / VideoLAN `dav1d`) | ISRG / Prossimo, VideoLAN, and QaidVoid contributors | BSD-2-Clause | Multi-threaded AV1 hardware video decoding in `crates/nx2-video/src/av1.rs` |
 | [opus](https://github.com/xnorpx/rust-opus) / [opusic-sys](https://github.com/DoumanAsh/opusic-sys) / [libopus](https://opus-codec.org/) | Xiph.Org Foundation, IETF, rust-opus and opusic-sys contributors | MIT OR Apache-2.0 (`opus`), BSD-3-Clause (`opusic-sys` / libopus) | `hwopus` and Switch 2 `hwacod` Opus audio decoding in `crates/nx2-services/src/opus.rs` |
 | [rusty_h264-decoder](https://github.com/remade-with-rust/rusty_h264) | Mata Network | BSD-2-Clause | H.264 / AVC video decoding in `crates/nx2-video/src/h264.rs` |

@@ -10,7 +10,7 @@ missing or a guess.
 - [The services](services.md): each HLE interface and command table, generated directly from `nx2-services`
 - [Saves](saves.md): atomic per-title save layout and multi-commit protocol
 - [Sound](sound.md): 5 ms frame mixer (`nx2-audio`), effects, sinks, and `hwopus` / `hwacod` Opus decoding
-- [Shader instructions](shaders.md): `nx2-shader-lichii` (active Maxwell/Ampere safe-Rust recompiler) and `nx2-shader` (SM86 ISA table and NAK cross-checks)
+- [Shader instructions](shaders.md): `nx2-shader-recompiler` (active Maxwell/Ampere safe-Rust recompiler) and `nx2-shader` (SM86 ISA table and NAK cross-checks)
 - [The kernel](kernel.md): 39-bit address space, 20 GiB backing pool, 6-core scheduler, synchronization, and IPC
 - [The graphics front end](graphics.md): GPFIFO command lists, MME macros, compute launches, split pipeline, and `.lxtrace` recordings
-- [The graphics card](graphics-card.md): active Vulkan 1.3 renderer (`nx2-lichii`), descriptor buffers, ASTC/BCn, shader caching, MoltenVK portability, and reference `nx2-vk` tests
+- [The graphics card](graphics-card.md): active Vulkan 1.3 renderer (`nx2-render`), descriptor buffers, ASTC/BCn, shader caching, MoltenVK portability, and reference `nx2-vk` tests

@@ -28,9 +28,9 @@ alpha release once logo selection and initial release checks are complete.
   5 ms audio mixer (`nx2-audio`) with `hwopus`/`hwacod` via libopus, and multi-threaded video
   decoding (AV1 via `glycin-ng-rav1d`, H.264/AVC via `rusty_h264-decoder`, VP9 via `vp9dec`).
 - **Split GPU pipeline, safe-Rust shader recompiler, and Vulkan 1.3 renderer (`nx2-gpu`,
-  `nx2-shader-lichii`, `nx2-lichii`):** Concurrent `graphics` -> `draws` -> `GPURender` ->
+  `nx2-shader-recompiler`, `nx2-render`):** Concurrent `graphics` -> `draws` -> `GPURender` ->
   `VulkanWorker` pipeline with lock-free SPSC ring, unlent draws and compute dispatches, deferred
-  uniform streaming, 1:1 safe-Rust Maxwell and Ampere shader recompiler (`nx2-shader-lichii`),
+  uniform streaming, 1:1 safe-Rust Maxwell and Ampere shader recompiler (`nx2-shader-recompiler`),
   native `VK_EXT_descriptor_buffer`, persistent on-disk shader and pipeline caches, isolated NVIDIA
   shader disk cache, L3 CCD thread pinning, MoltenVK portability on Apple Silicon, and Unix
   zero-copy external-memory frame sharing.

@@ -22,7 +22,7 @@ follows nxformat, its SPIR-V shader builder follows Sirit, and its media decodin
   (`nx2-audio`) with hardware Opus (`hwopus`/`hwacod`), and multi-threaded hardware video decoder
   services (`nx2-video` for AV1, H.264, and VP9) ([Architecture](architecture.md),
   [The hardware](hw/README.md)).
-- **1:1 safe-Rust shader recompiler (`nx2-shader-lichii`) and Vulkan 1.3 renderer (`nx2-lichii`):**
+- **1:1 safe-Rust shader recompiler (`nx2-shader-recompiler`) and Vulkan 1.3 renderer (`nx2-render`):**
   a `#![forbid(unsafe_code)]` port of Lichii's Maxwell and Ampere shader recompiler (SSA IR,
   optimization passes, and Sirit-style SPIR-V emitter) paired with a Vulkan 1.3 renderer supporting
   native `VK_EXT_descriptor_buffer`, on-disk shader and pipeline caching, an isolated NVIDIA shader

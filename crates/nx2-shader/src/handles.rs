@@ -3,14 +3,14 @@
 //!
 //! When a shader loads a texture or image handle from a storage buffer (or computes it from
 //! constant buffers and storage buffers), `compile()` lowers the IR expression into a compact
-//! stack-machine program so `nx2-lichii` can evaluate the live handle at draw time.
+//! stack-machine program so `nx2-render` can evaluate the live handle at draw time.
 
 use crate::Error;
 use crate::ir::{End, HandleProgram, Op, Program, Space, Texture, Value};
 use crate::pointers::Pointer;
 use std::collections::{BTreeMap, HashMap};
 
-/// Stack-machine opcodes matching `nx2_lichii::shader_environment::shader_info::HandleOp`.
+/// Stack-machine opcodes matching `nx2_render::shader_environment::shader_info::HandleOp`.
 #[allow(dead_code)]
 mod op {
     pub const IMMEDIATE: u32 = 0;
@@ -374,7 +374,7 @@ pub fn patch_storage_bindings(program: &HandleProgram, sorted_ssbos: &[Pointer])
 /// BFS fallback matching Lichii `texture_pass.cpp:1656-1686`: when a texture handle changes per
 /// invocation (for example, loaded inside a per-pixel clustered light loop) and cannot be
 /// compiled into a draw-uniform `HandleProgram`, find the storage-buffer pointer word in a
-/// constant buffer that the load reads through. `nx2-lichii::shader_info::handle_is_storage_pointer`
+/// constant buffer that the load reads through. `nx2-render::shader_info::handle_is_storage_pointer`
 /// recognizes this pointer word and safely binds the null texture view instead of rejecting the shader.
 fn fallback_storage_pointer(
     program: &Program,

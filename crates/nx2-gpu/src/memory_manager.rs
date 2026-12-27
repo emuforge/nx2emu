@@ -206,7 +206,7 @@ impl CachedWrites {
 }
 
 impl Caching {
-    /// `AccumulateInvalidation`. Only the renderer calls it in the C++, and nx2-lichii keeps such ranges itself.
+    /// `AccumulateInvalidation`. Only the renderer calls it in the C++, and nx2-render keeps such ranges itself.
     #[allow(dead_code)]
     pub fn accumulate_invalidation(&mut self, at: GPUVAddr, size: usize) {
         self.inline_accumulator.add(at, size);

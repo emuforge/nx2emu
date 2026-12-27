@@ -4,8 +4,8 @@ The Switch 2 graphics processor runs 128-bit shader instructions (NVIDIA Ampere 
 alongside Maxwell-compatible encodings). nx2emu has two safe-Rust (`#![forbid(unsafe_code)]`)
 shader crates:
 
-- **`crates/nx2-shader-lichii` (active production recompiler):** a 1:1 safe-Rust port of Lichii's
-  Maxwell and Ampere shader recompiler wired directly into `crates/nx2-lichii`. It covers both
+- **`crates/nx2-shader-recompiler` (active production recompiler):** a 1:1 safe-Rust port of Lichii's
+  Maxwell and Ampere shader recompiler wired directly into `crates/nx2-render`. It covers both
   Maxwell (`frontend/maxwell/`) and Switch 2 Ampere (`frontend/ampere/`) front-end decoders, SSA
   IR construction (Braun et al. 2013) and optimization passes (`ir_opt/`: constant propagation,
   dead-code elimination, identity removal, texture pass, global-memory-to-storage-buffer pass,
@@ -383,7 +383,7 @@ Guesses:
 ## Missing (in `nx2-shader`)
 
 The limitations below apply to the earlier clean-sheet translator in `crates/nx2-shader`. The
-active production recompiler `crates/nx2-shader-lichii` supports tessellation, geometry, full
+active production recompiler `crates/nx2-shader-recompiler` supports tessellation, geometry, full
 task/mesh, FP64/FP16/INT64 lowering, and the broader Maxwell/Ampere instruction set ported from
 Lichii.
 

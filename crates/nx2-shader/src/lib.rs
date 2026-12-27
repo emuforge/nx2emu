@@ -400,7 +400,7 @@ impl fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-/// A translation together with per-resource metadata needed by `nx2-lichii` (such as indirect
+/// A translation together with per-resource metadata needed by `nx2-render` (such as indirect
 /// storage buffer offsets and draw-time texture handle programs) without changing [`Translation`]
 /// or [`Resource`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
