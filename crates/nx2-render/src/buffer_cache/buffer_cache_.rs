@@ -2807,6 +2807,44 @@ impl BufferCache {
         })
     }
 
+    /// Returns the newest resolved GPU tick covering `[start, start + size)` when every GPU-written
+    /// byte in the range is already covered by queued `read_downloads` whose `GPURender` packets
+    /// have resolved their ticks. Returns `None` if any overlapping download is still unresolved
+    /// or if new GPU writes remain uncovered.
+    #[must_use]
+    pub fn try_unlent_in_flight_read_tick(&mut self, start: DAddr, size: u64) -> Option<u64> {
+        if self.read_downloads.is_empty() {
+            return None;
+        }
+        let covered = self.read_downloads_cover(start, size)
+            || (self.memory_tracker.is_region_preflushable(start, size)
+                && !self.has_gpu_writes_not_downloaded_at_fence(start, size));
+        if !covered {
+            return None;
+        }
+        let mut max_tick: Option<u64> = None;
+        for download in &mut self.read_downloads {
+            let overlaps = download.write_ranges.intersects(start, size)
+                || download
+                    .speculative_clean_ranges
+                    .as_ref()
+                    .is_some_and(|ranges| ranges.intersects(start, size));
+            if !overlaps {
+                continue;
+            }
+            if !Self::resolve_pending_read_download(download) || download.tick == u64::MAX {
+                return None;
+            }
+            max_tick = Some(max_tick.map_or(download.tick, |t| t.max(download.tick)));
+        }
+        max_tick
+    }
+
+    /// Records a guest CPU read-back of `[begin, end)` for read-back page tracking.
+    pub fn note_read_back_range(&mut self, begin: DAddr, end: DAddr, gpu_modified: bool) {
+        self.note_read_back(begin, end, gpu_modified);
+    }
+
     /// Whether every byte the bound compute storage and texture buffers would mark GPU-written for
     /// this dispatch already holds GPU writes. Call before the bindings are made (and mark).
     #[must_use]

@@ -403,7 +403,12 @@ impl ReadBack for Reader {
         let device_memory = Arc::clone(&rasterizer.device_memory);
         let mut drained = false;
         device_memory.apply_op_on_paddr(page, |address| {
-            if !drained && rasterizer.read_back_page_is_clean_fast(address, PAGE_SIZE) {
+            if !drained
+                && let Some(maybe_tick) = rasterizer.try_read_back_unlent(address, PAGE_SIZE)
+            {
+                if let Some(tick) = maybe_tick {
+                    last = last.max(Some(tick));
+                }
                 return;
             }
             if !drained {

@@ -9316,30 +9316,58 @@ impl RasterizerVulkan {
             || self.query_cache.holds_queries(addr, size as usize)
     }
 
-    /// Lock-free check for `Reader::read_back`: returns `true` when `get_flush_area` is
-    /// guaranteed to return `preemtive = true`, avoiding an unnecessary `GPURender` drain.
-    /// When returning `true` for a previously GPU-written buffer page, clears any stale read-trap
-    /// tracking so future GPU writes re-arm the core.
+    /// Fast unlent `Reader::read_back` check for a single device-address page: handles clean
+    /// buffer pages, already-completed buffer read downloads, and already-submitted in-flight
+    /// buffer read downloads without draining `GPURender`.
+    /// Returns `Some(None)` if the page is already clean/landed, `Some(Some(tick))` if the caller
+    /// only needs to wait on `tick` and call `land_reads_unlent(tick)`, or `None` if a full
+    /// drained `get_flush_area` pass is required.
     #[must_use]
-    pub fn read_back_page_is_clean_fast(&mut self, addr: DAddr, size: u64) -> bool {
+    pub fn try_read_back_unlent(&mut self, addr: DAddr, size: u64) -> Option<Option<u64>> {
         let start = align_down(addr, DEVICE_PAGESIZE as usize);
         let end = align_up(addr + size, DEVICE_PAGESIZE as usize);
         let len = end - start;
         if self.buffer_cache_runtime.nx2_owes(start, len)
             || self.texture_cache.page_filter.any(addr, size)
         {
-            return false;
+            return None;
         }
         if !self.buffer_cache.flushes_on_cpu_read() || !nx2_may_be_gpu_written(addr, size) {
-            return true;
+            return Some(None);
+        }
+        if !self.note_cpu_writes_unlent() {
+            return None;
         }
         if !self.buffer_cache.is_region_gpu_modified(start, len as usize)
             && !self.buffer_cache.has_pending_read_downloads_in(start, len)
         {
             self.buffer_cache.forget_read_traps(start, len);
-            return true;
+            return Some(None);
         }
-        false
+        let tick = self.buffer_cache.try_unlent_in_flight_read_tick(start, len)?;
+        let master = Arc::clone(self.scheduler.get_master_semaphore());
+        if master.is_free(tick) || {
+            master.refresh();
+            master.is_free(tick)
+        } {
+            if !self.buffer_cache.read_downloads_overlap_deferred_direct(tick) {
+                self.land_reads_unlent(tick);
+                if !self.buffer_cache.is_region_gpu_modified(start, len as usize)
+                    && !self.buffer_cache.has_pending_read_downloads_in(start, len)
+                {
+                    self.buffer_cache.forget_read_traps(start, len);
+                    self.buffer_cache.note_read_back_range(start, end, true);
+                    return Some(None);
+                }
+            }
+            return None;
+        }
+        if self.scheduler.is_submitted(tick) {
+            self.buffer_cache.forget_read_traps(start, len);
+            self.buffer_cache.note_read_back_range(start, end, true);
+            return Some(Some(tick));
+        }
+        None
     }
 
     pub fn get_flush_area(&mut self, addr: DAddr, size: u64) -> RasterizerDownloadArea {
