@@ -380,6 +380,22 @@ def print_prof_summary(prof, windows):
             f"slow={f.get('threed_slow',0)}({pct(f.get('threed_slow',0), tf_tot)}) "
             f"macros={f.get('macro_calls',0)}"
         )
+    if "waits" in prof:
+        w = prof["waits"]
+        secs = max(1, windows.get("waits", 1))
+        ms = lambda k: w.get(k, 0) / 1000.0 / secs
+        f_tot = ms("f_list_us") + ms("f_vdraw_us") + ms("f_vgame_us") + ms("f_sync_us") + ms("f_pic_us") + ms("f_work_us")
+        b_tot = ms("b_both_w_us") + ms("b_both_us") + ms("b_front_w_us") + ms("b_front_us")
+        print(
+            f"  Waits (ms/s): front={f_tot:.1f} (list={ms('f_list_us'):.1f} vdraw={ms('f_vdraw_us'):.1f} "
+            f"vgame={ms('f_vgame_us'):.1f} sync={ms('f_sync_us'):.1f} pic={ms('f_pic_us'):.1f} work={ms('f_work_us'):.1f})"
+        )
+        print(
+            f"                back={b_tot:.1f} (front_works={ms('b_front_us'):.1f} front_w={ms('b_front_w_us'):.1f} "
+            f"both={ms('b_both_us'):.1f} both_w={ms('b_both_w_us'):.1f}) | "
+            f"follower: draws_blocked={ms('fol_eng_us'):.1f}({w.get('fol_eng_cnt',0)//secs}/s) "
+            f"render_idle={ms('fol_ren_us'):.1f}({w.get('fol_ren_cnt',0)//secs}/s)"
+        )
     if "dyn_top" in prof:
         top = sorted(prof["dyn_top"].items(), key=lambda kv: kv[1], reverse=True)[:6]
         print("  DynamicState top dirty bits:", ", ".join(f"{k}={v}" for k, v in top))
@@ -593,6 +609,10 @@ def run_single(args, bin_path, tag):
         )
     if unlend_line:
         print(f"[bench:{tag}] {unlend_line.strip()}")
+    for pat in ("Vulkan tick waits", "Render follower drain us"):
+        matches = [l for l in log_lines if pat in l]
+        for m in matches[-3:]:
+            print(f"[bench:{tag}] {m.strip()}")
     split_idx = next((i for i, l in enumerate(log_lines) if "GPU split report:" in l), None)
     if split_idx is not None:
         print(f"[bench:{tag}] GPU split report:")

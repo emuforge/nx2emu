@@ -509,11 +509,20 @@ impl<P, L> Sender<P, L> {
         if ready() {
             return Waited::No;
         }
-        if poll_until(&mut ready, self.shared.engine_spin) {
-            return Waited::Polled;
+        let t0 = crate::perf_counters::enabled().then(Instant::now);
+        let res = if poll_until(&mut ready, self.shared.engine_spin) {
+            Waited::Polled
+        } else {
+            self.shared.e_wake.park_until(ready);
+            Waited::Parked
+        };
+        if let Some(t0) = t0 {
+            crate::perf_counters::WAITS
+                .follower_engine_wait_us
+                .add(t0.elapsed().as_micros() as u64);
+            crate::perf_counters::WAITS.follower_engine_wait_cnt.inc();
         }
-        self.shared.e_wake.park_until(ready);
-        Waited::Parked
+        res
     }
 }
 
@@ -533,7 +542,15 @@ impl<P, L> Receiver<P, L> {
             if self.read_at == self.sent_cache {
                 let sent = self.shared.sent.0.load(Ordering::Acquire);
                 if sent == self.read_at {
-                    if self.render_wait(wake_flag, &mut before_sleep) {
+                    let t0 = crate::perf_counters::enabled().then(Instant::now);
+                    let woke = self.render_wait(wake_flag, &mut before_sleep);
+                    if let Some(t0) = t0 {
+                        crate::perf_counters::WAITS
+                            .follower_render_wait_us
+                            .add(t0.elapsed().as_micros() as u64);
+                        crate::perf_counters::WAITS.follower_render_wait_cnt.inc();
+                    }
+                    if woke {
                         return Kind::Wake;
                     }
                     continue;

@@ -776,17 +776,39 @@ impl Worker {
         let list = holds().find(|(hold, _)| matches!(hold, Hold::List { .. }));
         let mut values = holds().filter(|(hold, _)| matches!(hold, Hold::Memory { .. })).peekable();
         let what = if let Some((_, front)) = list {
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::WAITS.front_list_us.add(time.as_micros() as u64);
+            }
             front.why
         } else if values.peek().is_some() {
             match values.any(|(_, front)| front.is_coming) {
-                true => "a value that the draws release",
-                false => "a value of the game",
+                true => {
+                    if crate::perf_counters::enabled() {
+                        crate::perf_counters::WAITS.front_val_draws_us.add(time.as_micros() as u64);
+                    }
+                    "a value that the draws release"
+                }
+                false => {
+                    if crate::perf_counters::enabled() {
+                        crate::perf_counters::WAITS.front_val_game_us.add(time.as_micros() as u64);
+                    }
+                    "a value of the game"
+                }
             }
         } else if holds().next().is_some() {
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::WAITS.front_syncpoint_us.add(time.as_micros() as u64);
+            }
             "a syncpoint"
         } else if !self.presents.is_empty() {
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::WAITS.front_picture_us.add(time.as_micros() as u64);
+            }
             "a picture"
         } else {
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::WAITS.front_work_us.add(time.as_micros() as u64);
+            }
             "work"
         };
         split.waits.add(what, time);

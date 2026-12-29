@@ -136,13 +136,32 @@ impl BackState {
                     };
                     let time = start.elapsed();
                     if time > Duration::from_micros(2) {
+                        let us = time.as_micros() as u64;
                         let what = match (ring.front_sleeps(), has_waits) {
-                            (true, true) => "both sleep, and the card has work somebody waits for",
-                            (true, false) => "both sleep",
+                            (true, true) => {
+                                if crate::perf_counters::enabled() {
+                                    crate::perf_counters::WAITS.back_both_wait_us.add(us);
+                                }
+                                "both sleep, and the card has work somebody waits for"
+                            }
+                            (true, false) => {
+                                if crate::perf_counters::enabled() {
+                                    crate::perf_counters::WAITS.back_both_us.add(us);
+                                }
+                                "both sleep"
+                            }
                             (false, true) => {
+                                if crate::perf_counters::enabled() {
+                                    crate::perf_counters::WAITS.back_front_wait_us.add(us);
+                                }
                                 "the front works, and the card has work somebody waits for"
                             }
-                            (false, false) => "the front works",
+                            (false, false) => {
+                                if crate::perf_counters::enabled() {
+                                    crate::perf_counters::WAITS.back_front_us.add(us);
+                                }
+                                "the front works"
+                            }
                         };
                         self.notes
                             .lock()

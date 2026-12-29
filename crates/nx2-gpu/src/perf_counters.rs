@@ -344,6 +344,59 @@ impl FrontCounters {
     }
 }
 
+/// Per-second thread sleep/wait microsecond budgets across `front`, `draws`, and `GPURender`.
+pub struct WaitsCounters {
+    /// `graphics` (`front`) sleep time waiting for GPU-written command lists (us).
+    pub front_list_us: Counter,
+    /// `graphics` (`front`) sleep time waiting for a semaphore value released by draws (us).
+    pub front_val_draws_us: Counter,
+    /// `graphics` (`front`) sleep time waiting for a semaphore value written by the game (us).
+    pub front_val_game_us: Counter,
+    /// `graphics` (`front`) sleep time waiting for a syncpoint (us).
+    pub front_syncpoint_us: Counter,
+    /// `graphics` (`front`) sleep time waiting for picture/present pacing (us).
+    pub front_picture_us: Counter,
+    /// `graphics` (`front`) sleep time waiting for new guest work (us).
+    pub front_work_us: Counter,
+    /// `draws` (`back`) sleep time when both front and back sleep and card has pending waits (us).
+    pub back_both_wait_us: Counter,
+    /// `draws` (`back`) sleep time when both front and back sleep (us).
+    pub back_both_us: Counter,
+    /// `draws` (`back`) sleep time while front works and card has pending waits (us).
+    pub back_front_wait_us: Counter,
+    /// `draws` (`back`) sleep time while front works (us).
+    pub back_front_us: Counter,
+    /// `draws` wait time blocked on full `GPURender` ring or synchronous drain (us).
+    pub follower_engine_wait_us: Counter,
+    /// Number of `draws` waits on `GPURender`.
+    pub follower_engine_wait_cnt: Counter,
+    /// `GPURender` wait time blocked on empty ring waiting for `draws` (us).
+    pub follower_render_wait_us: Counter,
+    /// Number of `GPURender` waits on `draws`.
+    pub follower_render_wait_cnt: Counter,
+}
+
+impl WaitsCounters {
+    const fn new() -> Self {
+        Self {
+            front_list_us: Counter::new(),
+            front_val_draws_us: Counter::new(),
+            front_val_game_us: Counter::new(),
+            front_syncpoint_us: Counter::new(),
+            front_picture_us: Counter::new(),
+            front_work_us: Counter::new(),
+            back_both_wait_us: Counter::new(),
+            back_both_us: Counter::new(),
+            back_front_wait_us: Counter::new(),
+            back_front_us: Counter::new(),
+            follower_engine_wait_us: Counter::new(),
+            follower_engine_wait_cnt: Counter::new(),
+            follower_render_wait_us: Counter::new(),
+            follower_render_wait_cnt: Counter::new(),
+        }
+    }
+}
+
 /// Global `RenderImageCache` counters.
 pub static RENDER_IMG: RenderImgCounters = RenderImgCounters::new();
 /// Global `GPURender` misc counters.
@@ -352,6 +405,8 @@ pub static RENDER_MISC: RenderMiscCounters = RenderMiscCounters::new();
 pub static DRAWS: DrawsCounters = DrawsCounters::new();
 /// Global `graphics` thread counters.
 pub static FRONT: FrontCounters = FrontCounters::new();
+/// Global inter-thread wait-time microsecond counters.
+pub static WAITS: WaitsCounters = WaitsCounters::new();
 
 static DYN_DIRTY_BITS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static FRONT_SLOW_METHODS: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
@@ -534,12 +589,34 @@ fn flush_inner(elapsed_ms: u64) {
          geom_binds={d_gb} sync_buf={d_sb} state_calls={d_sc} state_regs={d_sr} \
          pack={d_pc} p0={d_p0} p1={d_p1} p2={d_p2} p3_4={d_p34} p5p={d_p5p}"
     );
+    let w_fl = WAITS.front_list_us.take();
+    let w_fvd = WAITS.front_val_draws_us.take();
+    let w_fvg = WAITS.front_val_game_us.take();
+    let w_fs = WAITS.front_syncpoint_us.take();
+    let w_fp = WAITS.front_picture_us.take();
+    let w_fw = WAITS.front_work_us.take();
+    let w_bbw = WAITS.back_both_wait_us.take();
+    let w_bb = WAITS.back_both_us.take();
+    let w_bfw = WAITS.back_front_wait_us.take();
+    let w_bf = WAITS.back_front_us.take();
+    let w_few = WAITS.follower_engine_wait_us.take();
+    let w_fewc = WAITS.follower_engine_wait_cnt.take();
+    let w_frw = WAITS.follower_render_wait_us.take();
+    let w_frwc = WAITS.follower_render_wait_cnt.take();
+
     eprintln!(
         "[NX2_PROF epoch_ms={epoch_ms} up_ms={elapsed_ms}] front \
          poll_enter={f_pe} fast_poll={f_fp} spin_iters={f_si} \
          woke_job={f_wj} woke_word={f_ww} woke_tick={f_wt} poll_timeout={f_pt} \
          threed_fast={f_tf} threed_loop_skip={f_tl} threed_cb_fast={f_tc} \
          threed_slow={f_ts} macro_calls={f_mc}"
+    );
+    eprintln!(
+        "[NX2_PROF epoch_ms={epoch_ms} up_ms={elapsed_ms}] waits \
+         f_list_us={w_fl} f_vdraw_us={w_fvd} f_vgame_us={w_fvg} f_sync_us={w_fs} \
+         f_pic_us={w_fp} f_work_us={w_fw} \
+         b_both_w_us={w_bbw} b_both_us={w_bb} b_front_w_us={w_bfw} b_front_us={w_bf} \
+         fol_eng_us={w_few} fol_eng_cnt={w_fewc} fol_ren_us={w_frw} fol_ren_cnt={w_frwc}"
     );
 
     let mut top_dyn = [(0u64, 0usize); 6];
