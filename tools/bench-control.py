@@ -444,13 +444,17 @@ def run_single(args, bin_path, tag):
             stdout=logf,
             stderr=subprocess.STDOUT,
         )
-        while not os.path.exists(sock) and time.clock_gettime(time.CLOCK_MONOTONIC) - t0_mono < 25.0:
+        while not os.path.exists(sock) and time.clock_gettime(time.CLOCK_MONOTONIC) - t0_mono < 60.0:
             if proc.poll() is not None:
                 raise RuntimeError(f"nx2emu exited early with {proc.returncode}")
             time.sleep(0.2)
         if not os.path.exists(sock):
             proc.terminate()
-            raise RuntimeError("control socket did not appear within 25s")
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise RuntimeError("control socket did not appear within 60s")
 
         sets_resp = None
         for _ in range(20):
