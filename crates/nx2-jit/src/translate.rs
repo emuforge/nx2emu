@@ -86,8 +86,10 @@ pub const WORD_TLB_VBASE: usize = 31;
 pub const WORD_TLB_PADDR: usize = 32;
 /// Scratch slot used by inline atomic exchanges to preserve `VERSION` / resolved physical offset.
 pub const WORD_SCRATCH: usize = 33;
+/// Optional pointer to a pinned [`crate::tsc::FastClock`] for inline `rdtsc` `CNTPCT_EL0` reads.
+pub const WORD_FAST_CLOCK: usize = 34;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = 34;
+pub const WORD_ENTRIES: usize = 35;
 pub const ENTRIES: usize = 0x4_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -707,6 +709,34 @@ pub fn shared() -> Shared {
     let atomic = calls(WORD_ATOMIC, WORD_CORE, false);
     let ticks = {
         let start = code.len();
+        // Fast path: when `WORD_FAST_CLOCK` points to a running `tsc::FastClock` (`paused == u64::MAX`),
+        // compute `(((rdtsc - base_tsc) * mult) >> 32) - sub_ticks` inline with zero stack frame,
+        // zero XMM/MXCSR save/restore, and zero Rust FFI call.
+        code.extend([0x51, 0x52]); // PUSH RCX; PUSH RDX
+        table(&mut code, &[0x49, 0x8b, 0x8f], WORD_FAST_CLOCK); // MOV RCX, [R15 + WORD_FAST_CLOCK]
+        code.extend([0x48, 0x85, 0xc9]); // TEST RCX, RCX
+        code.extend([0x74, 0]); // JZ .slow
+        let jz_null = code.len() - 1;
+        code.extend([0x48, 0x83, 0x39, 0xff]); // CMP QWORD PTR [RCX + 0], -1
+        code.extend([0x75, 0]); // JNE .slow
+        let jne_paused = code.len() - 1;
+        code.extend([0x0f, 0x31]); // RDTSC -> EDX:EAX
+        code.extend([0x48, 0xc1, 0xe2, 0x20]); // SHL RDX, 32
+        code.extend([0x48, 0x09, 0xd0]); // OR RAX, RDX
+        code.extend([0x48, 0x2b, 0x41, 0x08]); // SUB RAX, [RCX + 8] (base_tsc)
+        code.extend([0x72, 0]); // JC .slow
+        let jc_base = code.len() - 1;
+        code.extend([0x48, 0xf7, 0x61, 0x10]); // MUL QWORD PTR [RCX + 16] (mult -> RDX:RAX)
+        code.extend([0x48, 0x0f, 0xac, 0xd0, 0x20]); // SHRD RAX, RDX, 32
+        code.extend([0x48, 0x2b, 0x41, 0x18]); // SUB RAX, [RCX + 24] (sub_ticks)
+        code.extend([0x72, 0]); // JC .slow
+        let jc_sub = code.len() - 1;
+        code.extend([0x5a, 0x59, 0xc3]); // POP RDX; POP RCX; RET
+        let slow = code.len();
+        for patch in [jz_null, jne_paused, jc_base, jc_sub] {
+            code[patch] = u8::try_from(slow - (patch + 1)).expect("short jump fits rel8");
+        }
+        code.extend([0x5a, 0x59]); // POP RDX; POP RCX
         code.extend([0x57, 0x56]); // PUSH RDI and RSI
         code.extend([0x48, 0x81, 0xec, 0xe0, 0, 0, 0]); // SUB RSP, 224
         keep(&mut code, false);

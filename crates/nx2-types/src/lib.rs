@@ -41,6 +41,12 @@ pub trait Clock: Send + Sync {
     fn ticks(&self) -> u64;
     /// Seconds since 1970, for the console's calendar.
     fn unix_seconds(&self) -> i64;
+    /// Optional address of a pinned `nx2_jit::tsc::FastClock` (`#[repr(C)]`) valid for the
+    /// lifetime of this `Clock`, allowing the x86-64 JIT to read `CNTPCT_EL0`/`CNTVCT_EL0` inline
+    /// via `rdtsc` when running. Returns `0` when unavailable.
+    fn fast_clock_addr(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]

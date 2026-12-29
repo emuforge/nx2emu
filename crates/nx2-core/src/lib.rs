@@ -268,6 +268,8 @@ struct HostClock {
     start: Instant,
     /// Calibrated invariant-TSC tick base when available, avoiding `clock_gettime` vDSO calls.
     tsc_start: Option<u64>,
+    /// Pinned lock-free RDTSC parameters read directly by the x86-64 JIT `CNTPCT_EL0` stub.
+    fast_clock: Option<Box<nx2_jit::tsc::FastClock>>,
     /// The ticks in all pauses until now.
     lost: AtomicU64,
     /// What it shows during a pause, or [`HostClock::RUNS`].
@@ -278,9 +280,14 @@ impl HostClock {
     const RUNS: u64 = u64::MAX;
 
     fn new() -> Self {
+        let tsc_start = nx2_jit::tsc::fast_ticks();
+        let fast_clock = nx2_jit::tsc::params().zip(tsc_start).map(|((base_tsc, mult), start)| {
+            Box::new(nx2_jit::tsc::FastClock::new_paused(base_tsc, mult, start))
+        });
         Self {
             start: Instant::now(),
-            tsc_start: nx2_jit::tsc::fast_ticks(),
+            tsc_start,
+            fast_clock,
             lost: AtomicU64::new(0),
             paused: AtomicU64::new(0),
         }
@@ -298,12 +305,21 @@ impl HostClock {
     fn go_on(&self) {
         let paused = self.paused.load(Ordering::Acquire);
         if paused != Self::RUNS {
-            self.lost.store(self.all() - paused, Ordering::Relaxed);
+            let lost = self.all() - paused;
+            self.lost.store(lost, Ordering::Relaxed);
+            if let Some(fast) = &self.fast_clock {
+                fast.sub_ticks.store(self.tsc_start.unwrap_or(0) + lost, Ordering::Release);
+                fast.paused.store(Self::RUNS, Ordering::Release);
+            }
             self.paused.store(Self::RUNS, Ordering::Release);
         }
     }
     fn stand_still(&self) {
-        self.paused.store(self.ticks(), Ordering::Release);
+        let now = self.ticks();
+        if let Some(fast) = &self.fast_clock {
+            fast.paused.store(now, Ordering::Release);
+        }
+        self.paused.store(now, Ordering::Release);
     }
 }
 
@@ -317,6 +333,9 @@ impl Clock for HostClock {
     fn unix_seconds(&self) -> i64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         i64::try_from(now.as_secs()).expect("the date is in this age")
+    }
+    fn fast_clock_addr(&self) -> usize {
+        self.fast_clock.as_deref().map_or(0, |fast| std::ptr::from_ref(fast) as usize)
     }
 }
 

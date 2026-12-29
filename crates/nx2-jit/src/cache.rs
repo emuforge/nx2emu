@@ -21,8 +21,9 @@ use crate::core::Core;
 use crate::trace::{Step, Trace, Usual, jump};
 use crate::translate::{
     self, AHEAD, Around, Atomic, ENTRIES, NUMBERS, Outside, Place, Ticks, WORD_ARITHMETIC,
-    WORD_ATOMIC, WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_FAST_TABLE, WORD_MXCSR,
-    WORD_NUMBERS, WORD_PADDR_MASK, WORD_STACK, WORD_TICKS, WORD_VERSIONS, WORDS,
+    WORD_ATOMIC, WORD_BUDGET, WORD_CORE, WORD_COUNTS, WORD_ENTRIES, WORD_FAST_CLOCK,
+    WORD_FAST_TABLE, WORD_MXCSR, WORD_NUMBERS, WORD_PADDR_MASK, WORD_STACK, WORD_TICKS,
+    WORD_VERSIONS, WORDS,
 };
 use crate::{Counts, Options};
 
@@ -110,9 +111,11 @@ impl Table {
         self.entries[WORD_COUNTS].store(&raw const *counts as u64, Relaxed);
     }
 
-    /// Reads the guest counter ticks. `WORD_CORE` holds the core passed to `function`.
-    pub fn ticks(&self, function: Ticks) {
+    /// Reads the guest counter ticks. `WORD_CORE` holds the core passed to `function`, and
+    /// `fast_clock` optionally points to a pinned `tsc::FastClock` for the inline `rdtsc` path.
+    pub fn ticks(&self, function: Ticks, fast_clock: usize) {
         self.entries[WORD_TICKS].store(function as usize as u64, Relaxed);
+        self.entries[WORD_FAST_CLOCK].store(fast_clock as u64, Relaxed);
     }
 
     /// The host's stack pointer where generated code returns.

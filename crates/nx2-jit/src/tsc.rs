@@ -6,6 +6,40 @@
 //! On hosts without invariant TSC (or non-x86-64 targets), [`fast_ticks`] returns `None` so
 //! callers fall back to `std::time::Instant`.
 
+use std::sync::atomic::AtomicU64;
+
+/// Lock-free calibrated RDTSC state read directly by the x86-64 JIT `ticks` stub.
+///
+/// Field offsets are part of the JIT ABI (`0`, `8`, `16`, `24`):
+/// - `0`: `paused` (`u64::MAX` while running; any other value falls back to [`Clock::ticks`])
+/// - `8`: `base_tsc` (raw `rdtsc` baseline)
+/// - `16`: `mult` (fixed-point `(COUNTER_HZ << 32) / tsc_hz`)
+/// - `24`: `sub_ticks` (ticks to subtract after scaling; borrow falls back to [`Clock::ticks`])
+#[repr(C)]
+pub struct FastClock {
+    /// `u64::MAX` when running, otherwise the paused tick value.
+    pub paused: AtomicU64,
+    /// Raw `rdtsc` baseline captured during calibration.
+    pub base_tsc: AtomicU64,
+    /// Fixed-point `(COUNTER_HZ << 32) / tsc_hz` multiplier.
+    pub mult: AtomicU64,
+    /// Offset ticks (`tsc_start + lost`) subtracted after scaling.
+    pub sub_ticks: AtomicU64,
+}
+
+impl FastClock {
+    /// Creates a paused `FastClock` anchored at `base_tsc`, `mult`, and `sub_ticks`.
+    #[must_use]
+    pub const fn new_paused(base_tsc: u64, mult: u64, sub_ticks: u64) -> Self {
+        Self {
+            paused: AtomicU64::new(0),
+            base_tsc: AtomicU64::new(base_tsc),
+            mult: AtomicU64::new(mult),
+            sub_ticks: AtomicU64::new(sub_ticks),
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod imp {
     use std::arch::x86_64::{__cpuid, _rdtsc};
@@ -104,12 +138,23 @@ mod imp {
         let delta = read_tsc().saturating_sub(clock.base_tsc);
         Some(((u128::from(delta) * u128::from(clock.mult)) >> 32) as u64)
     }
+
+    #[inline(always)]
+    pub fn params() -> Option<(u64, u64)> {
+        let clock = TSC_CLOCK.as_ref()?;
+        Some((clock.base_tsc, clock.mult))
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 mod imp {
     #[inline(always)]
     pub fn fast_ticks() -> Option<u64> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn params() -> Option<(u64, u64)> {
         None
     }
 }
@@ -120,6 +165,13 @@ mod imp {
 #[must_use]
 pub fn fast_ticks() -> Option<u64> {
     imp::fast_ticks()
+}
+
+/// Returns `(base_tsc, mult)` from the calibrated invariant TSC for [`FastClock`], or `None`.
+#[inline(always)]
+#[must_use]
+pub fn params() -> Option<(u64, u64)> {
+    imp::params()
 }
 
 #[cfg(test)]

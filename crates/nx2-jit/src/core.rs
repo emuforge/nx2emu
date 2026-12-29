@@ -106,7 +106,7 @@ impl Core {
         fault::catch();
         let table = cache.table();
         table.arithmetic(outside, &counts);
-        table.ticks(ticks);
+        table.ticks(ticks, clock.fast_clock_addr());
         Self {
             interpreter: Interpreter::new(space.clone(), Arc::clone(&clock)),
             clock,
@@ -322,5 +322,86 @@ impl Cpu for Core {
 
     fn invalidate(&mut self, start: VAddr, size: u64) {
         self.cache.invalidate(start.0, size);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use nx2_cpu::{Exit, ThreadContext};
+    use nx2_mem::{AddressSpace, Permission, PhysicalMemory};
+    use nx2_types::{Clock, PAGE_SIZE, PAddr, VAddr};
+
+    use crate::tsc::{self, FastClock};
+    use crate::{Jit, Options};
+
+    struct TestFastClock {
+        fast: Box<FastClock>,
+    }
+
+    impl Clock for TestFastClock {
+        fn ticks(&self) -> u64 {
+            match self.fast.paused.load(Ordering::Acquire) {
+                u64::MAX => tsc::fast_ticks()
+                    .unwrap_or(0)
+                    .saturating_sub(self.fast.sub_ticks.load(Ordering::Relaxed)),
+                paused => paused,
+            }
+        }
+        fn unix_seconds(&self) -> i64 {
+            0
+        }
+        fn fast_clock_addr(&self) -> usize {
+            std::ptr::from_ref(&*self.fast) as usize
+        }
+    }
+
+    #[test]
+    fn jit_cntpct_fast_clock_matches_running_and_paused_states() {
+        let Some(((base_tsc, mult), start_ticks)) = tsc::params().zip(tsc::fast_ticks()) else {
+            return;
+        };
+        let clock = Arc::new(TestFastClock {
+            fast: Box::new(FastClock::new_paused(base_tsc, mult, start_ticks)),
+        });
+        let phys = PhysicalMemory::new(PAGE_SIZE * 2);
+        let space = AddressSpace::new(phys.clone(), 39);
+        let pc = VAddr(0x1_0000);
+        space
+            .map(pc, PAddr(0), PAGE_SIZE, Permission { read: true, write: false, execute: true })
+            .unwrap();
+        // MRS X0, CNTPCT_EL0; SVC #0
+        phys.write(PAddr(0), 0xd53b_e020_u32);
+        phys.write(PAddr(4), 0xd400_0001_u32);
+
+        let jit = Jit::new(Options::default()).expect("x86-64 linux jit supported");
+        let mut core = jit.core(&space, clock.clone());
+
+        // Paused at 12345: fast path must fall back to Clock::ticks().
+        clock.fast.paused.store(12_345, Ordering::Release);
+        let mut ctx = ThreadContext { pc: pc.0, ..ThreadContext::default() };
+        ctx.x[1] = 0x1122_3344_5566_7788;
+        ctx.x[2] = 0x99aa_bbcc_ddee_ff00;
+        assert_eq!(core.run(&mut ctx, 10), Exit::Svc(0));
+        assert_eq!(ctx.x[0], 12_345);
+        assert_eq!(ctx.x[1], 0x1122_3344_5566_7788);
+        assert_eq!(ctx.x[2], 0x99aa_bbcc_ddee_ff00);
+
+        // Running: inline RDTSC path must track Clock::ticks() monotonically.
+        clock.fast.paused.store(u64::MAX, Ordering::Release);
+        let before = clock.ticks();
+        ctx.pc = pc.0;
+        ctx.x[0] = 0;
+        assert_eq!(core.run(&mut ctx, 10), Exit::Svc(0));
+        let after = clock.ticks();
+        assert!(
+            ctx.x[0] >= before && ctx.x[0] <= after + 10_000,
+            "inline rdtsc ticks {} outside [{before}, {after}]",
+            ctx.x[0]
+        );
+        assert_eq!(ctx.x[1], 0x1122_3344_5566_7788);
+        assert_eq!(ctx.x[2], 0x99aa_bbcc_ddee_ff00);
     }
 }
