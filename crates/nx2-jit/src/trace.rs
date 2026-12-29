@@ -7,7 +7,7 @@ use nx2_cpu::{Op, decode};
 use crate::translate::{LONGEST, bit, bits, can_fault, sign_extend, supported};
 
 /// Conditional jumps in one block. Behind many of them it is seldom reached.
-pub const JUMPS: usize = 8;
+pub const JUMPS: usize = 12;
 /// How far a jump's target is looked at for whether it needs the flags.
 const AHEAD: usize = 8;
 

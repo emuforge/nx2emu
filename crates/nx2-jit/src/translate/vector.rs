@@ -517,7 +517,7 @@ impl Block {
 
     /// A register that has the low `size` bytes of Vn, and zeros above them if `alone`: that of Vn itself, or `scratch`. It
     /// is only for reading.
-    fn read(&mut self, scratch: Reg, n: u32, size: u32, alone: bool) -> Reg {
+    pub(super) fn read(&mut self, scratch: Reg, n: u32, size: u32, alone: bool) -> Reg {
         let reg = self.hold_vector(n, true);
         let known = self.held.vectors[reg as usize].map_or(16, |held| held.size);
         if !alone || known <= size || size == 16 {

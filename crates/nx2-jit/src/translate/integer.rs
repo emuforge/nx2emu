@@ -482,6 +482,54 @@ impl Block {
         let (u, scalar) = (bit(word, 29), bit(word, 28));
         let scale = bits(word, 22, 2);
         let size = if bit(word, 30) && !scalar { 16 } else { 8 };
+        // Direct AVX/SSE paths into Vd without XMM0/XMM1 bounces for the hottest SIMD ops.
+        match op {
+            Op::Logic if !u && scale != 3 || u && scale == 0 => {
+                if n == m && !u && (scale == 0 || scale == 2) {
+                    // MOV Vd, Vn (encoded as ORR/AND Vd, Vn, Vn).
+                    let from = self.hold_vector(n, true);
+                    let known = self.held.vectors[from as usize].map_or(16, |h| h.size);
+                    let to = self.hold_vector(d, false);
+                    if to != from || known > size {
+                        self.get(to, n, 0, size);
+                    }
+                    self.is_now(to, d, size);
+                    return;
+                }
+                if n == m && u && scale == 0 {
+                    // EOR Vd, Vn, Vn -> zero vector without reading Vn.
+                    let to = self.hold_vector(d, false);
+                    self.sse(0x66, false, 0x0fef, to, to);
+                    self.is_now(to, d, size);
+                    return;
+                }
+                let a = self.read(0, n, size, true);
+                let b = self.read(1, m, size, true);
+                let to = self.hold_vector(d, false);
+                match (u, scale) {
+                    (true, 0) => self.three(0x66, 0xef, to, a, b), // VPXOR
+                    (false, 0) => self.three(0x66, 0xdb, to, a, b), // VPAND
+                    (false, 1) => self.three(0x66, 0xdf, to, b, a), // VPANDN (~b & a)
+                    _ => self.three(0x66, 0xeb, to, a, b),         // VPOR
+                }
+                self.is_now(to, d, size);
+                return;
+            }
+            Op::AddSub if size == 16 => {
+                let a = self.read(0, n, 16, true);
+                let b = self.read(1, m, 16, true);
+                let to = self.hold_vector(d, false);
+                let opcode = if u {
+                    [0xf8, 0xf9, 0xfa, 0xfb][scale as usize]
+                } else {
+                    [0xfc, 0xfd, 0xfe, 0xd4][scale as usize]
+                };
+                self.three(0x66, opcode, to, a, b);
+                self.is_now(to, d, 16);
+                return;
+            }
+            _ => {}
+        }
         self.get(0, n, 0, size);
         let second = matches!(
             op,
@@ -2040,6 +2088,22 @@ impl Block {
         match op {
             Op::DupGeneral | Op::DupElement => {
                 let scale = m.trailing_zeros();
+                if op == Op::DupElement && size == 16 && scale >= 2 {
+                    let vn = self.hold_vector(n, true);
+                    let to = self.hold_vector(d, false);
+                    let lane = (m >> (scale + 1)) as u8;
+                    let imm = if scale == 2 {
+                        lane * 0x55
+                    } else if lane == 0 {
+                        0x44
+                    } else {
+                        0xee
+                    };
+                    self.sse(0x66, false, 0x0f70, to, vn); // PSHUFD
+                    self.byte(imm);
+                    self.is_now(to, d, 16);
+                    return;
+                }
                 if op == Op::DupGeneral {
                     let from = self.x(n, RAX);
                     self.xmm_from(0, from);

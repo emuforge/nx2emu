@@ -149,7 +149,7 @@ pub type Outside = unsafe extern "C" fn(t: *mut ThreadContext, *const Counts, us
 pub type Ticks = unsafe extern "C" fn(*const Core) -> u64;
 
 /// The longest block, in instructions.
-pub const LONGEST: usize = 96;
+pub const LONGEST: usize = 128;
 /// The bits of an address space.
 pub const ADDRESS_BITS: u32 = 39;
 
@@ -1404,12 +1404,21 @@ impl Block {
             self.load_all();
             // Pre-allocate up to `TLB_SLOTS` loop-invariant software-TLB slots for base registers
             // that are never overwritten by non-base-update ops inside a barrier/call-free loop.
-            let has_barrier_or_call = trace.steps.iter().any(|step| {
-                matches!(
-                    step.op,
-                    Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk | Op::BranchReg
-                ) || ATOMIC.contains(&step.op)
-                    || (step.op == Op::B && bit(step.word, 31))
+            // Inlined leaf `BL ... RET` pairs never leave the loop on the hot path.
+            let has_barrier_or_call = trace.steps.iter().enumerate().any(|(idx, step)| {
+                matches!(step.op, Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk)
+                    || ATOMIC.contains(&step.op)
+                    || (step.op == Op::BranchReg && idx + 1 == trace.steps.len())
+                    || (step.op == Op::B && bit(step.word, 31) && {
+                        let calls = |s: &Step| match s.op {
+                            Op::B => bit(s.word, 31),
+                            op => op == Op::BranchReg,
+                        };
+                        let other = (idx + 1..trace.steps.len()).find(|&m| calls(&trace.steps[m]));
+                        !other.is_some_and(|m| {
+                            trace.steps[m].op == Op::BranchReg && m + 1 < trace.steps.len()
+                        })
+                    })
             });
             if !has_barrier_or_call {
                 // Entries: (guest, is_write, hits, max_span)
