@@ -449,9 +449,23 @@ impl ReadBack for Reader {
             let t_gpu = prof.then(std::time::Instant::now);
             card.wait(tick);
             if let Some(t) = t_gpu {
-                nx2_gpu::perf_counters::WAITS
-                    .read_back_gpu_wait_us
-                    .add(t.elapsed().as_micros() as u64);
+                thread_local! {
+                    static IS_CORE0: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+                }
+                let us = t.elapsed().as_micros() as u64;
+                nx2_gpu::perf_counters::WAITS.read_back_gpu_wait_us.add(us);
+                if !drained {
+                    nx2_gpu::perf_counters::WAITS.read_back_gpu_unlent_us.add(us);
+                }
+                let is_c0 = IS_CORE0
+                    .with(|cell| *cell.get_or_init(|| std::thread::current().name() == Some("core 0")));
+                if is_c0 {
+                    nx2_gpu::perf_counters::WAITS.read_back_gpu_c0_us.add(us);
+                    nx2_gpu::perf_counters::WAITS.read_back_gpu_c0_cnt.inc();
+                } else {
+                    nx2_gpu::perf_counters::WAITS.read_back_gpu_oth_us.add(us);
+                    nx2_gpu::perf_counters::WAITS.read_back_gpu_oth_cnt.inc();
+                }
             }
             let mut inner = lock(&renderer);
             inner.renderer.rasterizer.land_reads_unlent(tick);

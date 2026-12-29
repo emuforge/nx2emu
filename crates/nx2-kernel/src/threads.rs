@@ -214,6 +214,9 @@ impl Threads {
         })
     }
 
+    pub fn try_get(&self, id: ThreadId) -> Option<&Thread> {
+        self.all.get(id)
+    }
     pub fn get(&self, id: ThreadId) -> &Thread {
         self.all.get(id).expect("a thread that is there")
     }

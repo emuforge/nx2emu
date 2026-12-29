@@ -401,7 +401,10 @@ def print_prof_summary(prof, windows):
             f"                sync: read_back={w.get('rb_cnt',0)//secs}/s "
             f"(pre={w.get('rb_pre',0)//secs} inf={w.get('rb_inf',0)//secs} "
             f"new={w.get('rb_new',0)//secs} unsub={w.get('rb_unsub',0)//secs} "
-            f"lock={ms('rb_lock_us'):.1f} gpu={ms('rb_gpu_us'):.1f}) | "
+            f"lock={ms('rb_lock_us'):.1f} gpu={ms('rb_gpu_us'):.1f} "
+            f"[c0={ms('rb_g0_us'):.1f}({w.get('rb_g0_cnt',0)//secs}/s) "
+            f"oth={ms('rb_go_us'):.1f}({w.get('rb_go_cnt',0)//secs}/s) "
+            f"unlent={ms('rb_gu_us'):.1f}]) | "
             f"qflush={w.get('qf_cnt',0)//secs}/s ({ms('qf_wait_us'):.1f}) | "
             f"pres_wait={w.get('pw_cnt',0)//secs}/s ({ms('pw_us'):.1f})"
         )
@@ -410,7 +413,9 @@ def print_prof_summary(prof, windows):
         secs = max(1, windows.get("kernel", 1))
         kms = lambda key: k.get(key, 0) / 1000.0 / secs
         print(
-            f"  Kernel core 0 (ms/s): idle={kms('c0_idle_us'):.1f}({k.get('c0_idle_cnt',0)//secs}/s) "
+            f"  Kernel core 0 (ms/s): idle={kms('c0_idle_us'):.1f}({k.get('c0_idle_cnt',0)//secs}/s, "
+            f"empty={k.get('c0_woke_empty',0)//secs}/s: obj={kms('c0_idle_obj_us'):.1f} "
+            f"addr={kms('c0_idle_addr_us'):.1f} time={kms('c0_idle_time_us'):.1f} oth={kms('c0_idle_oth_us'):.1f}) "
             f"lock={kms('c0_lock_us'):.1f} svc={k.get('c0_svc',0)//secs}/s preempt={k.get('c0_preempt',0)//secs}/s"
         )
         print(
@@ -638,10 +643,26 @@ def run_single(args, bin_path, tag):
         )
     if unlend_line:
         print(f"[bench:{tag}] {unlend_line.strip()}")
-    for pat in ("Vulkan tick waits", "Render follower drain us"):
-        matches = [l for l in log_lines if pat in l]
-        for m in matches[-3:]:
-            print(f"[bench:{tag}] {m.strip()}")
+    sched_indices = [i for i, l in enumerate(log_lines) if "Scheduler per second:" in l]
+    if sched_indices:
+        last_sched = sched_indices[-1]
+        window_lines = log_lines[last_sched : last_sched + 60]
+        print(f"[bench:{tag}] {window_lines[0].strip()}")
+        for pat, limit in (
+            ("Vulkan tick waits", 3),
+            ("Render follower drain us", 4),
+            ("Submits ", 4),
+            ("Render pass ends ", 4),
+        ):
+            shown_n = 0
+            for l in window_lines[1:]:
+                if "Scheduler per second:" in l:
+                    break
+                if pat in l:
+                    print(f"[bench:{tag}] {l.strip()}")
+                    shown_n += 1
+                    if shown_n >= limit:
+                        break
     split_idx = next((i for i, l in enumerate(log_lines) if "GPU split report:" in l), None)
     if split_idx is not None:
         print(f"[bench:{tag}] GPU split report:")

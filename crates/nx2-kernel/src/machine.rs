@@ -18,6 +18,11 @@ use crate::{CORES, Config, Stopped};
 struct KernelProf {
     c0_idle_us: AtomicU64,
     c0_idle_cnt: AtomicU64,
+    c0_woke_empty: AtomicU64,
+    c0_idle_obj_us: AtomicU64,
+    c0_idle_addr_us: AtomicU64,
+    c0_idle_time_us: AtomicU64,
+    c0_idle_oth_us: AtomicU64,
     c0_lock_us: AtomicU64,
     c0_svc: AtomicU64,
     c0_preempt: AtomicU64,
@@ -41,6 +46,11 @@ impl KernelProf {
         Self {
             c0_idle_us: AtomicU64::new(0),
             c0_idle_cnt: AtomicU64::new(0),
+            c0_woke_empty: AtomicU64::new(0),
+            c0_idle_obj_us: AtomicU64::new(0),
+            c0_idle_addr_us: AtomicU64::new(0),
+            c0_idle_time_us: AtomicU64::new(0),
+            c0_idle_oth_us: AtomicU64::new(0),
             c0_lock_us: AtomicU64::new(0),
             c0_svc: AtomicU64::new(0),
             c0_preempt: AtomicU64::new(0),
@@ -107,12 +117,19 @@ fn maybe_flush_kernel_prof() {
     let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
     eprintln!(
         "[NX2_PROF epoch_ms={epoch_ms} up_ms={up_ms}] kernel \
-         c0_idle_us={} c0_idle_cnt={} c0_lock_us={} c0_svc={} c0_preempt={} \
+         c0_idle_us={} c0_idle_cnt={} c0_woke_empty={} \
+         c0_idle_obj_us={} c0_idle_addr_us={} c0_idle_time_us={} c0_idle_oth_us={} \
+         c0_lock_us={} c0_svc={} c0_preempt={} \
          w_time_us={} w_time_cnt={} w_obj_us={} w_obj_cnt={} \
          w_lock_us={} w_lock_cnt={} w_key_us={} w_key_cnt={} \
          w_addr_us={} w_addr_cnt={} w_ans_us={} w_ans_cnt={}",
         take(&KERNEL_PROF.c0_idle_us),
         take(&KERNEL_PROF.c0_idle_cnt),
+        take(&KERNEL_PROF.c0_woke_empty),
+        take(&KERNEL_PROF.c0_idle_obj_us),
+        take(&KERNEL_PROF.c0_idle_addr_us),
+        take(&KERNEL_PROF.c0_idle_time_us),
+        take(&KERNEL_PROF.c0_idle_oth_us),
         take(&KERNEL_PROF.c0_lock_us),
         take(&KERNEL_PROF.c0_svc),
         take(&KERNEL_PROF.c0_preempt),
@@ -269,17 +286,38 @@ pub fn run_core(
     let clock = Arc::clone(&m.config.clock);
     let tracing = m.config.trace.is_some();
     let mut waited = false;
+    let mut last_c0_id: Option<ThreadId> = None;
     while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {
         m.read_mail();
         let now = clock.ticks();
         let Some(id) = m.threads.schedule(core, now) else {
+            let idle_kind = if prof_c0 {
+                if waited {
+                    KERNEL_PROF.c0_woke_empty.fetch_add(1, Ordering::Relaxed);
+                }
+                match last_c0_id.and_then(|id| m.threads.try_get(id)).and_then(|t| t.on.as_ref()) {
+                    Some(On::Objects(_)) => 1u8,
+                    Some(On::Address(_)) => 2u8,
+                    Some(On::Time) => 3u8,
+                    _ => 0u8,
+                }
+            } else {
+                0u8
+            };
             let time = m.threads.begin_wait(core, now);
             drop(m);
             let t_idle = prof_c0.then(Instant::now);
             wake[core].wait(time);
             if let Some(t) = t_idle {
-                KERNEL_PROF.c0_idle_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let us = t.elapsed().as_micros() as u64;
+                KERNEL_PROF.c0_idle_us.fetch_add(us, Ordering::Relaxed);
                 KERNEL_PROF.c0_idle_cnt.fetch_add(1, Ordering::Relaxed);
+                match idle_kind {
+                    1 => KERNEL_PROF.c0_idle_obj_us.fetch_add(us, Ordering::Relaxed),
+                    2 => KERNEL_PROF.c0_idle_addr_us.fetch_add(us, Ordering::Relaxed),
+                    3 => KERNEL_PROF.c0_idle_time_us.fetch_add(us, Ordering::Relaxed),
+                    _ => KERNEL_PROF.c0_idle_oth_us.fetch_add(us, Ordering::Relaxed),
+                };
                 maybe_flush_kernel_prof();
             }
             let t_lk = prof_c0.then(Instant::now);
@@ -292,6 +330,9 @@ pub fn run_core(
             waited = true;
             continue;
         };
+        if prof_c0 {
+            last_c0_id = Some(id);
+        }
         if std::mem::take(&mut waited) {
             m.threads.hand_over_watch();
         }
