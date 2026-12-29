@@ -25,6 +25,7 @@ struct KernelProf {
     c0_idle_oth_us: AtomicU64,
     c0_lock_us: AtomicU64,
     c0_svc: AtomicU64,
+    c0_svc_counts: [AtomicU64; 128],
     c0_preempt: AtomicU64,
     c0_w_time_us: AtomicU64,
     c0_w_time_cnt: AtomicU64,
@@ -53,6 +54,7 @@ impl KernelProf {
             c0_idle_oth_us: AtomicU64::new(0),
             c0_lock_us: AtomicU64::new(0),
             c0_svc: AtomicU64::new(0),
+            c0_svc_counts: [const { AtomicU64::new(0) }; 128],
             c0_preempt: AtomicU64::new(0),
             c0_w_time_us: AtomicU64::new(0),
             c0_w_time_cnt: AtomicU64::new(0),
@@ -110,10 +112,8 @@ fn maybe_flush_kernel_prof() {
     {
         return;
     }
-    let epoch_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let epoch_ms =
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
     eprintln!(
         "[NX2_PROF epoch_ms={epoch_ms} up_ms={up_ms}] kernel \
@@ -146,6 +146,24 @@ fn maybe_flush_kernel_prof() {
         take(&KERNEL_PROF.c0_w_ans_us),
         take(&KERNEL_PROF.c0_w_ans_cnt),
     );
+    let mut top_svcs = [(0u64, 0usize); 6];
+    for (num, cell) in KERNEL_PROF.c0_svc_counts.iter().enumerate() {
+        let v = cell.swap(0, Ordering::Relaxed);
+        if v > top_svcs[5].0 {
+            top_svcs[5] = (v, num);
+            top_svcs.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        }
+    }
+    let mut svc_line = String::new();
+    for &(cnt, num) in &top_svcs {
+        if cnt != 0 {
+            use std::fmt::Write as _;
+            let _ = write!(svc_line, " s{num:02x}={cnt}");
+        }
+    }
+    if !svc_line.is_empty() {
+        eprintln!("[NX2_PROF epoch_ms={epoch_ms} up_ms={up_ms}] svc_top{svc_line}");
+    }
 }
 
 /// How many instructions a core runs before it looks whether something else is due.
@@ -379,8 +397,11 @@ pub fn run_core(
         if let Some(t) = t_lk {
             KERNEL_PROF.c0_lock_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
             match exit {
-                Exit::Svc(_) => {
+                Exit::Svc(num) => {
                     KERNEL_PROF.c0_svc.fetch_add(1, Ordering::Relaxed);
+                    if let Some(slot) = KERNEL_PROF.c0_svc_counts.get(num as usize) {
+                        slot.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Exit::Preempted => {
                     KERNEL_PROF.c0_preempt.fetch_add(1, Ordering::Relaxed);

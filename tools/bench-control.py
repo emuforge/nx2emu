@@ -432,6 +432,9 @@ def print_prof_summary(prof, windows):
     if "front_slow_top" in prof:
         top = sorted(prof["front_slow_top"].items(), key=lambda kv: kv[1], reverse=True)[:6]
         print("  Front slow top methods:     ", ", ".join(f"{k}={v}" for k, v in top))
+    if "svc_top" in prof:
+        top = sorted(prof["svc_top"].items(), key=lambda kv: kv[1], reverse=True)[:6]
+        print("  Kernel core 0 top SVCs:     ", ", ".join(f"{k}={v}" for k, v in top))
 
 
 def run_single(args, bin_path, tag):

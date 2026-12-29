@@ -476,7 +476,13 @@ impl Block {
 
     /// An AVX instruction for 128 bits, with two words of the core's table.
     fn with_table(&mut self, map: u8, opcode: u8, to: Reg, from: Reg, word: usize) {
-        self.code.extend([0xc4, 0xc0 | map, (!from & 15) << 3 | 1, opcode, 0x47 | to << 3]);
+        self.code.extend([
+            0xc4,
+            ((!to >> 3 & 1) << 7) | 0x40 | map,
+            (!from & 15) << 3 | 1,
+            opcode,
+            0x47 | (to & 7) << 3,
+        ]);
         let offset = Self::table(word).offset;
         self.byte(i8::try_from(offset).expect("the numbers are near") as u8);
     }
@@ -661,9 +667,20 @@ impl Block {
                     self.sse(0x66, false, 0x0f6e, 0, RAX);
                     self.set_number(d, 0, 4);
                 } else {
-                    self.number_of(0, n, f);
-                    self.set_number(d, 0, f.size());
+                    let from = self.hold_vector(n, true);
+                    let known = self.held.vectors[from as usize].map_or(16, |h| h.size);
+                    let to = self.hold_vector(d, false);
+                    if to != from || known > f.size() {
+                        self.get(to, n, 0, f.size());
+                    }
+                    self.is_now(to, d, f.size());
                 }
+            }
+            Op::FabsScalar if bits(word, 22, 2) != 3 => {
+                let a = self.read(0, n, f.size(), true);
+                let to = self.hold_vector(d, false);
+                self.with_table(1, 0xdb, to, a, WORD_NUMBERS + if f == Double { 6 } else { 0 }); // VPAND
+                self.is_now(to, d, f.size());
             }
             Op::FabsScalar | Op::FnegScalar => {
                 self.clobber();
@@ -902,11 +919,14 @@ impl Block {
                 let high = Address { offset: low.offset + size as i32, ..low };
                 self.place();
                 if load {
-                    // Both, before a register changes.
-                    self.load_vector(0, size, low);
-                    self.load_vector(1, size, high);
-                    self.set_v(register, 0);
-                    self.set_v(second, 1);
+                    // `resolve_guest` already validated the full `2 * size` span, and `can()`
+                    // guarantees `register != second`, so load directly into the destination XMMs.
+                    let v1 = self.hold_vector(register, false);
+                    self.load_vector(v1, size, low);
+                    self.is_now(v1, register, size);
+                    let v2 = self.hold_vector(second, false);
+                    self.load_vector(v2, size, high);
+                    self.is_now(v2, second, size);
                 } else {
                     self.transfer_vector(register, size, false, low);
                     self.transfer_vector(second, size, false, high);

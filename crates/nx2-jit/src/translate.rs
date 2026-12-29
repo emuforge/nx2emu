@@ -2538,12 +2538,36 @@ impl Block {
             }
             Op::CondSel => {
                 let holds = self.condition(bits(word, 12, 4));
+                let invert = bit(word, 30);
+                let inc = bit(word, 10);
+                // `CSET Xd, !cond` (`CSINC Xd, XZR, XZR, cond`): 2 instructions (`SETcc AL; MOVZX`).
+                if n == 31 && m == 31 && !invert && inc {
+                    if d != 31 {
+                        let to = self.result(d);
+                        if holds == CC_ALWAYS {
+                            self.number(to, 0);
+                        } else {
+                            self.code.extend([0x0f, 0x90 | (holds ^ 1), 0xc0]); // SETcc AL
+                            self.opcode_byte(false, 0x0fb6, to, RAX); // MOVZX to, AL
+                        }
+                    }
+                    return false;
+                }
+                // Plain `CSEL Xd, Xn, Xm, cond`: emit directly into `to` when `d != n`.
+                if !invert && !inc && d != 31 && holds != CC_ALWAYS && d != n {
+                    let a = self.x(n, RCX);
+                    let b = self.x(m, RDX);
+                    let to = self.result(d);
+                    self.mov(wide, to, b);
+                    self.rr(wide, 0x0f40 | u32::from(holds), to, a);
+                    return false;
+                }
                 let b = self.x(m, RDX);
                 self.mov(true, RDX, b);
-                if bit(word, 30) {
+                if invert {
                     self.rr(true, 0xf7, 2, RDX); // NOT leaves the flags alone.
                 }
-                if bit(word, 10) {
+                if inc {
                     self.add_number(true, RDX, RDX, 1);
                 }
                 let a = self.x(n, RCX);
@@ -2748,13 +2772,14 @@ impl Block {
                 let high = Address { offset: low.offset + (1 << size), ..low };
                 if load {
                     let (wide, opcode) = [(false, 0x8b), (true, 0x63), (true, 0x8b)][kind as usize];
-                    // The first register changes only when both loads are done.
+                    // `resolve_guest` already validated the full `2 << size` span before either
+                    // load, and `can()` guarantees `d != second`, so we can load directly into the
+                    // destination registers without bouncing through `RDX`.
                     self.place();
-                    self.rm(0, wide, opcode, RDX, low, false);
-                    let to = self.result(second);
-                    self.rm(0, wide, opcode, to, high, false);
-                    let to = self.result(d);
-                    self.mov(true, to, RDX);
+                    let to1 = self.result(d);
+                    self.rm(0, wide, opcode, to1, low, false);
+                    let to2 = self.result(second);
+                    self.rm(0, wide, opcode, to2, high, false);
                 } else {
                     self.store(size, d, low);
                     self.store(size, second, high);
