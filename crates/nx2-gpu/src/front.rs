@@ -38,7 +38,7 @@ const POLL_FAST: Duration = Duration::from_micros(20);
 const POLL_SLOW: Duration = Duration::from_micros(150);
 /// The same for a thread that the back half of the graphics work wakes ([`crate::split`]): only for what the game writes.
 const POLL_FOR_GAME: Duration = Duration::from_micros(150);
-const POLLS_FAST_FOR: Duration = Duration::from_micros(500);
+const POLLS_FAST_FOR: Duration = Duration::from_micros(100);
 /// `PendingPollPeriod` and `WordCheckPeriod` (gpu_thread.cpp:133-173): hardware-poll CPU-released
 /// semaphore words every 2 us inside 20 us bursts for up to 500 us before falling back to 150 us sleep.
 const PENDING_POLL_PERIOD: Duration = Duration::from_micros(20);
@@ -737,21 +737,22 @@ impl Worker {
             let step_end = (now + WORD_CHECK_PERIOD).min(poll_end);
             loop {
                 if prof {
-                    crate::perf_counters::FRONT.spin_iters.add(16);
+                    crate::perf_counters::FRONT.spin_iters.add(32);
                 }
-                for _ in 0..16 {
-                    match jobs.try_recv() {
-                        Ok(job) => {
-                            if prof {
-                                crate::perf_counters::FRONT.woke_job.inc();
-                            }
-                            return Ok(job);
+                for _ in 0..32 {
+                    std::hint::spin_loop();
+                }
+                match jobs.try_recv() {
+                    Ok(job) => {
+                        if prof {
+                            crate::perf_counters::FRONT.woke_job.inc();
                         }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            return Err(RecvTimeoutError::Disconnected);
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                        return Ok(job);
                     }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Err(RecvTimeoutError::Disconnected);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
                 now = Instant::now();
                 if now >= step_end {

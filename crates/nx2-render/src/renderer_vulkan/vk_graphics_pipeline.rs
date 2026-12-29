@@ -2034,30 +2034,139 @@ impl GraphicsBackSpec {
             &self.uniform_buffer_sizes,
         );
 
-        let engine = std::ptr::from_ref::<Maxwell3D>(maxwell3d) as usize;
-        let memory_id = gpu_memory.get_id();
         let channel_id = buffer_cache.current_channel_id();
         half.channel_id = channel_id;
-        let host_serial = gpu_memory.host_pointer_serial();
-        let map_serial = gpu_memory.map_serial();
-        let deletions = buffer_cache.buffer_deletions();
-        let ext_cpu_serial = buffer_cache.external_cpu_dirty_serial();
-        let tracked_write_serial = buffer_cache.tracked_write_serial();
-        let gpu_serial = buffer_cache.gpu_dirty_serial();
-        let sync_serial = nx2_gpu::nx2_fast_draw::sync_serial();
-        let draw_gen = buffer_cache.draw_generation();
-        let cb_write_serial = nx2_gpu::nx2_fast_draw::device_write_serial();
-        let root_tables_serial = maxwell3d.root_tables.serial;
-        let has_owed = buffer_cache.nx2_has_owed(buffer_runtime);
-
         let same_ssbo_pipeline =
             buffer_cache.last_graphics_storage_pipeline() == Some(self.pipeline_id);
+        let num_image_elements = self.shared.num_image_elements;
         let mut skip_storage_update = false;
-        if same_ssbo_pipeline {
-            if !self.has_any_ssbo {
-                skip_storage_update = true;
-            } else {
-                let snap = &mut caches.ssbo;
+        let mut deletions = u64::MAX;
+        if num_image_elements == 0 && !self.has_any_ssbo && same_ssbo_pipeline {
+            skip_storage_update = true;
+        } else {
+            let engine = std::ptr::from_ref::<Maxwell3D>(maxwell3d) as usize;
+            let memory_id = gpu_memory.get_id();
+            let host_serial = gpu_memory.host_pointer_serial();
+            let map_serial = gpu_memory.map_serial();
+            deletions = buffer_cache.buffer_deletions();
+            let ext_cpu_serial = buffer_cache.external_cpu_dirty_serial();
+            let tracked_write_serial = buffer_cache.tracked_write_serial();
+            let gpu_serial = buffer_cache.gpu_dirty_serial();
+            let sync_serial = nx2_gpu::nx2_fast_draw::sync_serial();
+            let draw_gen = buffer_cache.draw_generation();
+            let cb_write_serial = nx2_gpu::nx2_fast_draw::device_write_serial();
+            let root_tables_serial = maxwell3d.root_tables.serial;
+            let has_owed = buffer_cache.nx2_has_owed(buffer_runtime);
+
+            if same_ssbo_pipeline {
+                if !self.has_any_ssbo {
+                    skip_storage_update = true;
+                } else {
+                    let snap = &mut caches.ssbo;
+                    if snap.valid
+                        && snap.engine == engine
+                        && snap.memory_id == memory_id
+                        && snap.channel_id == channel_id
+                        && snap.host_serial == host_serial
+                        && snap.map_serial == map_serial
+                        && snap.deletions == deletions
+                        && snap.ext_cpu_serial == ext_cpu_serial
+                        && snap.sync_serial == sync_serial
+                        && snap.root_tables_serial == root_tables_serial
+                    {
+                        let gpu_changed = snap.gpu_serial != gpu_serial;
+                        if (!self.ssbo_has_indirect || !gpu_changed)
+                            && Self::cbufs_unchanged(
+                                &snap.cbufs,
+                                maxwell3d,
+                                buffer_cache,
+                                buffer_runtime,
+                                has_owed,
+                                snap.gpu_serial,
+                                snap.tracked_write_serial,
+                                snap.cb_write_serial,
+                                snap.draw_generation,
+                                gpu_serial,
+                                ext_cpu_serial,
+                                tracked_write_serial,
+                                cb_write_serial,
+                                draw_gen,
+                                delta,
+                            )
+                            && (!self.ssbo_has_indirect
+                                || buffer_cache.all_graphics_storage_clean_since(
+                                    buffer_runtime,
+                                    has_owed,
+                                    ext_cpu_serial,
+                                    snap.tracked_write_serial,
+                                    snap.cb_write_serial,
+                                ))
+                        {
+                            skip_storage_update = true;
+                            snap.gpu_serial = gpu_serial;
+                            snap.draw_generation = draw_gen;
+                            snap.tracked_write_serial = tracked_write_serial;
+                            snap.cb_write_serial = cb_write_serial;
+                        }
+                    }
+                }
+            }
+            if !skip_storage_update {
+                for stage in self.spec.stages() {
+                    buffer_cache.unbind_graphics_storage_buffers(buffer_runtime, stage);
+                    let info = &self.shared.stage_infos[stage];
+                    if self.spec.has_storage_buffers {
+                        for (ssbo_index, desc) in
+                            info.storage_buffers_descriptors.iter().enumerate()
+                        {
+                            debug_assert!(desc.count == 1);
+                            buffer_cache.bind_graphics_storage_buffer(
+                                buffer_runtime,
+                                maxwell3d,
+                                gpu_memory,
+                                stage,
+                                ssbo_index,
+                                desc.cbuf_index,
+                                desc.cbuf_offset,
+                                desc.is_written,
+                                desc.indirect_offset,
+                                desc.is_bindless_cbuf,
+                            );
+                        }
+                    }
+                }
+                if self.has_any_ssbo {
+                    let snap = &mut caches.ssbo;
+                    let all_watched = Self::capture_cbuf_snapshots(
+                        self.ssbo_stages_mask,
+                        &self.ssbo_only_cbufs,
+                        &self.ssbo_only_cbuf_ranges,
+                        maxwell3d,
+                        gpu_memory,
+                        buffer_cache,
+                        map_serial,
+                        &mut snap.cbufs,
+                    );
+                    snap.engine = engine;
+                    snap.memory_id = memory_id;
+                    snap.channel_id = channel_id;
+                    snap.host_serial = host_serial;
+                    snap.map_serial = map_serial;
+                    snap.deletions = deletions;
+                    snap.ext_cpu_serial = ext_cpu_serial;
+                    snap.tracked_write_serial = tracked_write_serial;
+                    snap.gpu_serial = gpu_serial;
+                    snap.sync_serial = sync_serial;
+                    snap.draw_generation = draw_gen;
+                    snap.cb_write_serial = cb_write_serial;
+                    snap.root_tables_serial = root_tables_serial;
+                    snap.valid = all_watched;
+                }
+            }
+
+            let mut cache_hit = false;
+            if num_image_elements != 0 && self.handle_cache_eligible {
+                let snap = &mut caches.handles_snap;
                 if snap.valid
                     && snap.engine == engine
                     && snap.memory_id == memory_id
@@ -2070,7 +2179,9 @@ impl GraphicsBackSpec {
                     && snap.root_tables_serial == root_tables_serial
                 {
                     let gpu_changed = snap.gpu_serial != gpu_serial;
-                    if (!self.ssbo_has_indirect || !gpu_changed)
+                    let can_check_indirect =
+                        !self.back_has_indirect_reads || (!gpu_changed && same_ssbo_pipeline);
+                    if can_check_indirect
                         && Self::cbufs_unchanged(
                             &snap.cbufs,
                             maxwell3d,
@@ -2088,7 +2199,7 @@ impl GraphicsBackSpec {
                             draw_gen,
                             delta,
                         )
-                        && (!self.ssbo_has_indirect
+                        && (!self.back_has_indirect_reads
                             || buffer_cache.all_graphics_storage_clean_since(
                                 buffer_runtime,
                                 has_owed,
@@ -2097,7 +2208,7 @@ impl GraphicsBackSpec {
                                 snap.cb_write_serial,
                             ))
                     {
-                        skip_storage_update = true;
+                        cache_hit = true;
                         snap.gpu_serial = gpu_serial;
                         snap.draw_generation = draw_gen;
                         snap.tracked_write_serial = tracked_write_serial;
@@ -2105,285 +2216,198 @@ impl GraphicsBackSpec {
                     }
                 }
             }
-        }
-        if !skip_storage_update {
-            for stage in self.spec.stages() {
-                buffer_cache.unbind_graphics_storage_buffers(buffer_runtime, stage);
-                let info = &self.shared.stage_infos[stage];
-                if self.spec.has_storage_buffers {
-                    for (ssbo_index, desc) in info.storage_buffers_descriptors.iter().enumerate() {
-                        debug_assert!(desc.count == 1);
-                        buffer_cache.bind_graphics_storage_buffer(
-                            buffer_runtime,
-                            maxwell3d,
-                            gpu_memory,
-                            stage,
-                            ssbo_index,
-                            desc.cbuf_index,
-                            desc.cbuf_offset,
-                            desc.is_written,
-                            desc.indirect_offset,
-                            desc.is_bindless_cbuf,
-                        );
-                    }
-                }
-            }
-            if self.has_any_ssbo {
-                let snap = &mut caches.ssbo;
-                let all_watched = Self::capture_cbuf_snapshots(
-                    self.ssbo_stages_mask,
-                    &self.ssbo_only_cbufs,
-                    &self.ssbo_only_cbuf_ranges,
-                    maxwell3d,
-                    gpu_memory,
-                    buffer_cache,
-                    map_serial,
-                    &mut snap.cbufs,
-                );
-                snap.engine = engine;
-                snap.memory_id = memory_id;
-                snap.channel_id = channel_id;
-                snap.host_serial = host_serial;
-                snap.map_serial = map_serial;
-                snap.deletions = deletions;
-                snap.ext_cpu_serial = ext_cpu_serial;
-                snap.tracked_write_serial = tracked_write_serial;
-                snap.gpu_serial = gpu_serial;
-                snap.sync_serial = sync_serial;
-                snap.draw_generation = draw_gen;
-                snap.cb_write_serial = cb_write_serial;
-                snap.root_tables_serial = root_tables_serial;
-                snap.valid = all_watched;
-            }
-        }
 
-        let num_image_elements = self.shared.num_image_elements;
-        let mut cache_hit = false;
-        if num_image_elements != 0 && self.handle_cache_eligible {
-            let snap = &mut caches.handles_snap;
-            if snap.valid
-                && snap.engine == engine
-                && snap.memory_id == memory_id
-                && snap.channel_id == channel_id
-                && snap.host_serial == host_serial
-                && snap.map_serial == map_serial
-                && snap.deletions == deletions
-                && snap.ext_cpu_serial == ext_cpu_serial
-                && snap.sync_serial == sync_serial
-                && snap.root_tables_serial == root_tables_serial
-            {
-                let gpu_changed = snap.gpu_serial != gpu_serial;
-                let can_check_indirect =
-                    !self.back_has_indirect_reads || (!gpu_changed && same_ssbo_pipeline);
-                if can_check_indirect
-                    && Self::cbufs_unchanged(
-                        &snap.cbufs,
-                        maxwell3d,
-                        buffer_cache,
-                        buffer_runtime,
-                        has_owed,
-                        snap.gpu_serial,
-                        snap.tracked_write_serial,
-                        snap.cb_write_serial,
-                        snap.draw_generation,
-                        gpu_serial,
-                        ext_cpu_serial,
-                        tracked_write_serial,
-                        cb_write_serial,
-                        draw_gen,
-                        delta,
-                    )
-                    && (!self.back_has_indirect_reads
-                        || buffer_cache.all_graphics_storage_clean_since(
+            if cache_hit {
+                half.handles.extend_from_slice(&caches.handles);
+            } else if num_image_elements != 0 {
+                const MAX_INLINE_HANDLE_CBUF_BYTES: u32 = 16384;
+                let mut can_defer_handles = buffer_runtime.has_render_inline();
+                if can_defer_handles
+                    && self.back_has_indirect_reads
+                    && (self.ssbo_has_indirect
+                        || !buffer_cache.can_defer_indirect_handles(
                             buffer_runtime,
                             has_owed,
-                            ext_cpu_serial,
-                            snap.tracked_write_serial,
-                            snap.cb_write_serial,
+                            &self.handle_ssbo_mask,
                         ))
                 {
-                    cache_hit = true;
-                    snap.gpu_serial = gpu_serial;
-                    snap.draw_generation = draw_gen;
-                    snap.tracked_write_serial = tracked_write_serial;
-                    snap.cb_write_serial = cb_write_serial;
+                    can_defer_handles = false;
                 }
-            }
-        }
-
-        if cache_hit {
-            half.handles.extend_from_slice(&caches.handles);
-        } else if num_image_elements != 0 {
-            const MAX_INLINE_HANDLE_CBUF_BYTES: u32 = 16384;
-            let mut can_defer_handles = buffer_runtime.has_render_inline();
-            if can_defer_handles
-                && self.back_has_indirect_reads
-                && (self.ssbo_has_indirect
-                    || !buffer_cache.can_defer_indirect_handles(
-                        buffer_runtime,
-                        has_owed,
-                        &self.handle_ssbo_mask,
-                    ))
-            {
-                can_defer_handles = false;
-            }
-            if can_defer_handles {
-                let direct_clear_serial = buffer_cache.deferred_direct_pages.clear_serial();
-                let dm = &caches.direct_handles;
-                let direct_memo_hit = dm.valid
-                    && !has_owed
-                    && dm.root_tables_loaded == maxwell3d.root_tables.loaded
-                    && dm.engine == engine
-                    && dm.memory_id == memory_id
-                    && dm.channel_id == channel_id
-                    && dm.map_serial == map_serial
-                    && dm.direct_clear_serial == direct_clear_serial
-                    && dm.gpu_serial == gpu_serial
-                    && dm.ext_cpu_serial == ext_cpu_serial
-                    && dm.tracked_write_serial == tracked_write_serial
-                    && (dm.root_stage_mask == 0 || {
-                        let mut rmask = dm.root_stage_mask;
-                        let mut ok = true;
-                        while rmask != 0 {
-                            let st = rmask.trailing_zeros() as usize;
-                            rmask &= rmask - 1;
-                            if maxwell3d.state.shader_stages[st].const_buffers[17].enabled {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        ok
-                    })
-                    && dm.slots[..dm.count as usize].iter().all(|&(st, sl, en, addr, sz)| {
-                        let cbuf =
-                            &maxwell3d.state.shader_stages[st as usize].const_buffers[sl as usize];
-                        cbuf.enabled == en && cbuf.address == addr && cbuf.size == sz
-                    });
-                if direct_memo_hit {
-                    if dm.root_range_count != 0 {
-                        let tables = &maxwell3d.root_tables.tables;
-                        let total_bytes = size_of_val(tables) as u32;
-                        // SAFETY: `tables` is POD `[u32; 64]` x 8 and recorded ranges satisfy
-                        // `w_begin + watch_size <= total_bytes`.
-                        let src_bytes = unsafe {
-                            std::slice::from_raw_parts(
-                                std::ptr::from_ref(tables).cast::<u8>(),
-                                total_bytes as usize,
-                            )
-                        };
-                        for &(w_begin, watch_size) in
-                            &dm.root_ranges[..dm.root_range_count as usize]
-                        {
-                            if (half.inline_cbuf_count as usize) >= half.inline_cbuf_slices.len() {
-                                can_defer_handles = false;
-                                break;
-                            }
-                            let Some((dst, ring_offset)) =
-                                buffer_runtime.alloc_render_inline(watch_size)
-                            else {
-                                can_defer_handles = false;
-                                break;
-                            };
-                            dst.copy_from_slice(
-                                &src_bytes[w_begin as usize..(w_begin + watch_size) as usize],
-                            );
-                            let idx = half.inline_cbuf_count as usize;
-                            half.inline_cbuf_slices[idx] = InlineCbufSlice {
-                                gpu_begin: ROOT_TABLE_INLINE_BASE + u64::from(w_begin),
-                                size: watch_size,
-                                ring_offset,
-                            };
-                            half.inline_cbuf_count += 1;
-                        }
-                    }
-                } else {
-                    let mut memo_slots = [(0u8, 0u8, false, 0u64, 0u32); 4];
-                    let mut memo_count = 0usize;
-                    let mut root_stage_mask = 0u8;
-                    let mut root_ranges = [(0u32, 0u32); 4];
-                    let mut root_range_count = 0usize;
-                    let mut non_root_inlined = false;
-                    let mut memo_eligible = !has_owed;
-                    let mut stages = self.handle_cbuf_stages_mask;
-                    'defer_handles: while stages != 0 {
-                        let stage = stages.trailing_zeros() as usize;
-                        stages &= stages - 1;
-                        let mut mask =
-                            self.handle_only_cbufs[stage] & ((1u32 << MAX_CONST_BUFFERS) - 1);
-                        let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
-                        while mask != 0 {
-                            let slot = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            let cbuf = &cbufs[slot];
-                            if slot == 17 && !cbuf.enabled && maxwell3d.root_tables.loaded {
-                                root_stage_mask |= 1u8 << stage;
-                                let tables = &maxwell3d.root_tables.tables;
-                                let total_bytes = size_of_val(tables) as u32;
-                                let (r_begin, r_end) = self.handle_only_cbuf_ranges[stage][slot];
-                                let w_begin = if r_begin < r_end && r_begin < total_bytes {
-                                    r_begin
-                                } else {
-                                    0
-                                };
-                                let w_end = if r_begin < r_end {
-                                    r_end.min(total_bytes)
-                                } else {
-                                    total_bytes
-                                };
-                                let watch_size = w_end.saturating_sub(w_begin);
-                                if watch_size == 0 {
-                                    continue;
+                if can_defer_handles {
+                    let direct_clear_serial = buffer_cache.deferred_direct_pages.clear_serial();
+                    let dm = &caches.direct_handles;
+                    let direct_memo_hit = dm.valid
+                        && !has_owed
+                        && dm.root_tables_loaded == maxwell3d.root_tables.loaded
+                        && dm.engine == engine
+                        && dm.memory_id == memory_id
+                        && dm.channel_id == channel_id
+                        && dm.map_serial == map_serial
+                        && dm.direct_clear_serial == direct_clear_serial
+                        && dm.gpu_serial == gpu_serial
+                        && dm.ext_cpu_serial == ext_cpu_serial
+                        && dm.tracked_write_serial == tracked_write_serial
+                        && (dm.root_stage_mask == 0 || {
+                            let mut rmask = dm.root_stage_mask;
+                            let mut ok = true;
+                            while rmask != 0 {
+                                let st = rmask.trailing_zeros() as usize;
+                                rmask &= rmask - 1;
+                                if maxwell3d.state.shader_stages[st].const_buffers[17].enabled {
+                                    ok = false;
+                                    break;
                                 }
+                            }
+                            ok
+                        })
+                        && dm.slots[..dm.count as usize].iter().all(|&(st, sl, en, addr, sz)| {
+                            let cbuf = &maxwell3d.state.shader_stages[st as usize].const_buffers
+                                [sl as usize];
+                            cbuf.enabled == en && cbuf.address == addr && cbuf.size == sz
+                        });
+                    if direct_memo_hit {
+                        if dm.root_range_count != 0 {
+                            let tables = &maxwell3d.root_tables.tables;
+                            let total_bytes = size_of_val(tables) as u32;
+                            // SAFETY: `tables` is POD `[u32; 64]` x 8 and recorded ranges satisfy
+                            // `w_begin + watch_size <= total_bytes`.
+                            let src_bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    std::ptr::from_ref(tables).cast::<u8>(),
+                                    total_bytes as usize,
+                                )
+                            };
+                            for &(w_begin, watch_size) in
+                                &dm.root_ranges[..dm.root_range_count as usize]
+                            {
                                 if (half.inline_cbuf_count as usize)
                                     >= half.inline_cbuf_slices.len()
                                 {
                                     can_defer_handles = false;
-                                    break 'defer_handles;
-                                }
-                                let slice_begin = ROOT_TABLE_INLINE_BASE + u64::from(w_begin);
-                                let slice_end = slice_begin + u64::from(watch_size);
-                                let already_inlined = half.inline_cbuf_slices
-                                    [..half.inline_cbuf_count as usize]
-                                    .iter()
-                                    .any(|s| {
-                                        slice_begin >= s.gpu_begin
-                                            && slice_end <= s.gpu_begin + u64::from(s.size)
-                                    });
-                                if already_inlined {
-                                    continue;
+                                    break;
                                 }
                                 let Some((dst, ring_offset)) =
                                     buffer_runtime.alloc_render_inline(watch_size)
                                 else {
                                     can_defer_handles = false;
-                                    break 'defer_handles;
-                                };
-                                // SAFETY: `tables` is POD `[u32; 64]` x 8 and `w_begin + watch_size <= total_bytes`.
-                                let src_bytes = unsafe {
-                                    std::slice::from_raw_parts(
-                                        std::ptr::from_ref(tables).cast::<u8>(),
-                                        total_bytes as usize,
-                                    )
+                                    break;
                                 };
                                 dst.copy_from_slice(
                                     &src_bytes[w_begin as usize..(w_begin + watch_size) as usize],
                                 );
                                 let idx = half.inline_cbuf_count as usize;
                                 half.inline_cbuf_slices[idx] = InlineCbufSlice {
-                                    gpu_begin: slice_begin,
+                                    gpu_begin: ROOT_TABLE_INLINE_BASE + u64::from(w_begin),
                                     size: watch_size,
                                     ring_offset,
                                 };
                                 half.inline_cbuf_count += 1;
-                                if memo_eligible && root_range_count < root_ranges.len() {
-                                    root_ranges[root_range_count] = (w_begin, watch_size);
-                                    root_range_count += 1;
-                                } else {
-                                    memo_eligible = false;
-                                }
-                                continue;
                             }
-                            if !cbuf.enabled || cbuf.size == 0 {
+                        }
+                    } else {
+                        let mut memo_slots = [(0u8, 0u8, false, 0u64, 0u32); 4];
+                        let mut memo_count = 0usize;
+                        let mut root_stage_mask = 0u8;
+                        let mut root_ranges = [(0u32, 0u32); 4];
+                        let mut root_range_count = 0usize;
+                        let mut non_root_inlined = false;
+                        let mut memo_eligible = !has_owed;
+                        let mut stages = self.handle_cbuf_stages_mask;
+                        'defer_handles: while stages != 0 {
+                            let stage = stages.trailing_zeros() as usize;
+                            stages &= stages - 1;
+                            let mut mask =
+                                self.handle_only_cbufs[stage] & ((1u32 << MAX_CONST_BUFFERS) - 1);
+                            let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+                            while mask != 0 {
+                                let slot = mask.trailing_zeros() as usize;
+                                mask &= mask - 1;
+                                let cbuf = &cbufs[slot];
+                                if slot == 17 && !cbuf.enabled && maxwell3d.root_tables.loaded {
+                                    root_stage_mask |= 1u8 << stage;
+                                    let tables = &maxwell3d.root_tables.tables;
+                                    let total_bytes = size_of_val(tables) as u32;
+                                    let (r_begin, r_end) =
+                                        self.handle_only_cbuf_ranges[stage][slot];
+                                    let w_begin = if r_begin < r_end && r_begin < total_bytes {
+                                        r_begin
+                                    } else {
+                                        0
+                                    };
+                                    let w_end = if r_begin < r_end {
+                                        r_end.min(total_bytes)
+                                    } else {
+                                        total_bytes
+                                    };
+                                    let watch_size = w_end.saturating_sub(w_begin);
+                                    if watch_size == 0 {
+                                        continue;
+                                    }
+                                    if (half.inline_cbuf_count as usize)
+                                        >= half.inline_cbuf_slices.len()
+                                    {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    }
+                                    let slice_begin = ROOT_TABLE_INLINE_BASE + u64::from(w_begin);
+                                    let slice_end = slice_begin + u64::from(watch_size);
+                                    let already_inlined = half.inline_cbuf_slices
+                                        [..half.inline_cbuf_count as usize]
+                                        .iter()
+                                        .any(|s| {
+                                            slice_begin >= s.gpu_begin
+                                                && slice_end <= s.gpu_begin + u64::from(s.size)
+                                        });
+                                    if already_inlined {
+                                        continue;
+                                    }
+                                    let Some((dst, ring_offset)) =
+                                        buffer_runtime.alloc_render_inline(watch_size)
+                                    else {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    };
+                                    // SAFETY: `tables` is POD `[u32; 64]` x 8 and `w_begin + watch_size <= total_bytes`.
+                                    let src_bytes = unsafe {
+                                        std::slice::from_raw_parts(
+                                            std::ptr::from_ref(tables).cast::<u8>(),
+                                            total_bytes as usize,
+                                        )
+                                    };
+                                    dst.copy_from_slice(
+                                        &src_bytes
+                                            [w_begin as usize..(w_begin + watch_size) as usize],
+                                    );
+                                    let idx = half.inline_cbuf_count as usize;
+                                    half.inline_cbuf_slices[idx] = InlineCbufSlice {
+                                        gpu_begin: slice_begin,
+                                        size: watch_size,
+                                        ring_offset,
+                                    };
+                                    half.inline_cbuf_count += 1;
+                                    if memo_eligible && root_range_count < root_ranges.len() {
+                                        root_ranges[root_range_count] = (w_begin, watch_size);
+                                        root_range_count += 1;
+                                    } else {
+                                        memo_eligible = false;
+                                    }
+                                    continue;
+                                }
+                                if !cbuf.enabled || cbuf.size == 0 {
+                                    if memo_eligible && memo_count < memo_slots.len() {
+                                        memo_slots[memo_count] = (
+                                            stage as u8,
+                                            slot as u8,
+                                            cbuf.enabled,
+                                            cbuf.address,
+                                            cbuf.size,
+                                        );
+                                        memo_count += 1;
+                                    } else {
+                                        memo_eligible = false;
+                                    }
+                                    continue;
+                                }
                                 if memo_eligible && memo_count < memo_slots.len() {
                                     memo_slots[memo_count] = (
                                         stage as u8,
@@ -2396,104 +2420,122 @@ impl GraphicsBackSpec {
                                 } else {
                                     memo_eligible = false;
                                 }
-                                continue;
-                            }
-                            if memo_eligible && memo_count < memo_slots.len() {
-                                memo_slots[memo_count] = (
-                                    stage as u8,
-                                    slot as u8,
-                                    cbuf.enabled,
-                                    cbuf.address,
-                                    cbuf.size,
-                                );
-                                memo_count += 1;
-                            } else {
-                                memo_eligible = false;
-                            }
-                            let (r_begin, r_end) = self.handle_only_cbuf_ranges[stage][slot];
-                            let w_begin =
-                                if r_begin < r_end && r_begin < cbuf.size { r_begin } else { 0 };
-                            let w_end =
-                                if r_begin < r_end { r_end.min(cbuf.size) } else { cbuf.size };
-                            let watch_size = w_end.saturating_sub(w_begin);
-                            if watch_size == 0 {
-                                continue;
-                            }
-                            let slice_begin = cbuf.address + u64::from(w_begin);
-                            let slice_end = slice_begin + u64::from(watch_size);
-                            let already_inlined = half.inline_cbuf_slices
-                                [..half.inline_cbuf_count as usize]
-                                .iter()
-                                .any(|s| {
-                                    slice_begin >= s.gpu_begin
-                                        && slice_end <= s.gpu_begin + u64::from(s.size)
-                                });
-                            if already_inlined {
-                                continue;
-                            }
-                            let first_page_off = slice_begin & DEVICE_PAGEMASK;
-                            if u64::from(watch_size) <= DEVICE_PAGESIZE - first_page_off {
-                                let Some(dev_page) = buffer_cache.lookup_gpu_page_device_fast(
-                                    gpu_memory,
-                                    slice_begin & !DEVICE_PAGEMASK,
-                                    map_serial,
-                                ) else {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
+                                let (r_begin, r_end) = self.handle_only_cbuf_ranges[stage][slot];
+                                let w_begin = if r_begin < r_end && r_begin < cbuf.size {
+                                    r_begin
+                                } else {
+                                    0
                                 };
-                                let dev_addr = dev_page + first_page_off;
-                                if nx2_may_be_gpu_written(dev_addr, u64::from(watch_size))
-                                    || (has_owed
-                                        && buffer_runtime.nx2_owes(dev_addr, u64::from(watch_size)))
-                                {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
+                                let w_end =
+                                    if r_begin < r_end { r_end.min(cbuf.size) } else { cbuf.size };
+                                let watch_size = w_end.saturating_sub(w_begin);
+                                if watch_size == 0 {
+                                    continue;
                                 }
-                                if !buffer_cache
-                                    .engine_written_pages
-                                    .any(dev_addr, u64::from(watch_size))
-                                {
-                                    if buffer_cache
-                                        .device_memory()
-                                        .is_range_cached(dev_addr, watch_size as usize)
+                                let slice_begin = cbuf.address + u64::from(w_begin);
+                                let slice_end = slice_begin + u64::from(watch_size);
+                                let already_inlined = half.inline_cbuf_slices
+                                    [..half.inline_cbuf_count as usize]
+                                    .iter()
+                                    .any(|s| {
+                                        slice_begin >= s.gpu_begin
+                                            && slice_end <= s.gpu_begin + u64::from(s.size)
+                                    });
+                                if already_inlined {
+                                    continue;
+                                }
+                                let first_page_off = slice_begin & DEVICE_PAGEMASK;
+                                if u64::from(watch_size) <= DEVICE_PAGESIZE - first_page_off {
+                                    let Some(dev_page) = buffer_cache.lookup_gpu_page_device_fast(
+                                        gpu_memory,
+                                        slice_begin & !DEVICE_PAGEMASK,
+                                        map_serial,
+                                    ) else {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    };
+                                    let dev_addr = dev_page + first_page_off;
+                                    if nx2_may_be_gpu_written(dev_addr, u64::from(watch_size))
+                                        || (has_owed
+                                            && buffer_runtime
+                                                .nx2_owes(dev_addr, u64::from(watch_size)))
                                     {
-                                        buffer_cache
-                                            .deferred_direct_pages
-                                            .mark(dev_addr, u64::from(watch_size));
-                                        nx2_gpu::nx2_fast_draw::note_deferred_direct(
-                                            dev_addr,
-                                            u64::from(watch_size),
-                                        );
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    }
+                                    if !buffer_cache
+                                        .engine_written_pages
+                                        .any(dev_addr, u64::from(watch_size))
+                                    {
+                                        if buffer_cache
+                                            .device_memory()
+                                            .is_range_cached(dev_addr, watch_size as usize)
+                                        {
+                                            buffer_cache
+                                                .deferred_direct_pages
+                                                .mark(dev_addr, u64::from(watch_size));
+                                            nx2_gpu::nx2_fast_draw::note_deferred_direct(
+                                                dev_addr,
+                                                u64::from(watch_size),
+                                            );
+                                            continue;
+                                        }
+                                        buffer_cache.watch_cbuf_snapshot_page(dev_addr);
+                                    }
+                                    if watch_size > MAX_INLINE_HANDLE_CBUF_BYTES
+                                        || (half.inline_cbuf_count as usize)
+                                            >= half.inline_cbuf_slices.len()
+                                    {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    }
+                                    let device_memory = buffer_cache.device_memory();
+                                    if let Some(src) =
+                                        device_memory.get_direct_ptr(dev_addr, watch_size as usize)
+                                    {
+                                        let Some((dst, ring_offset)) =
+                                            buffer_runtime.alloc_render_inline(watch_size)
+                                        else {
+                                            can_defer_handles = false;
+                                            break 'defer_handles;
+                                        };
+                                        // SAFETY: `src` is valid for `watch_size` bytes in guest RAM and
+                                        // `dst` is `watch_size` bytes inside `RenderInlineRing` (disjoint).
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                src,
+                                                dst.as_mut_ptr(),
+                                                watch_size as usize,
+                                            );
+                                        }
+                                        let idx = half.inline_cbuf_count as usize;
+                                        half.inline_cbuf_slices[idx] = InlineCbufSlice {
+                                            gpu_begin: slice_begin,
+                                            size: watch_size,
+                                            ring_offset,
+                                        };
+                                        half.inline_cbuf_count += 1;
+                                        non_root_inlined = true;
                                         continue;
                                     }
-                                    buffer_cache.watch_cbuf_snapshot_page(dev_addr);
-                                }
-                                if watch_size > MAX_INLINE_HANDLE_CBUF_BYTES
-                                    || (half.inline_cbuf_count as usize)
-                                        >= half.inline_cbuf_slices.len()
-                                {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
-                                }
-                                let device_memory = buffer_cache.device_memory();
-                                if let Some(src) =
-                                    device_memory.get_direct_ptr(dev_addr, watch_size as usize)
-                                {
+                                    let Some(paddr) = device_memory.get_pointer(dev_addr) else {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    };
+                                    if !device_memory
+                                        .physical()
+                                        .contains(paddr, u64::from(watch_size))
+                                    {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    }
                                     let Some((dst, ring_offset)) =
                                         buffer_runtime.alloc_render_inline(watch_size)
                                     else {
                                         can_defer_handles = false;
                                         break 'defer_handles;
                                     };
-                                    // SAFETY: `src` is valid for `watch_size` bytes in guest RAM and
-                                    // `dst` is `watch_size` bytes inside `RenderInlineRing` (disjoint).
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            src,
-                                            dst.as_mut_ptr(),
-                                            watch_size as usize,
-                                        );
-                                    }
+                                    device_memory.physical().copy_out(paddr, dst);
                                     let idx = half.inline_cbuf_count as usize;
                                     half.inline_cbuf_slices[idx] = InlineCbufSlice {
                                         gpu_begin: slice_begin,
@@ -2504,11 +2546,91 @@ impl GraphicsBackSpec {
                                     non_root_inlined = true;
                                     continue;
                                 }
-                                let Some(paddr) = device_memory.get_pointer(dev_addr) else {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
-                                };
-                                if !device_memory.physical().contains(paddr, u64::from(watch_size))
+                                let mut chunks =
+                                    [(0u64, std::ptr::null::<u8>(), nx2_types::PAddr(0), 0usize);
+                                        5];
+                                let mut chunk_count = 0usize;
+                                let mut all_direct = true;
+                                let mut cur = slice_begin;
+                                let mut rem = watch_size as usize;
+                                while rem > 0 {
+                                    if chunk_count >= chunks.len() {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    }
+                                    let page_off = cur & DEVICE_PAGEMASK;
+                                    let chunk = rem.min((DEVICE_PAGESIZE - page_off) as usize);
+                                    let Some(dev_page) = buffer_cache.lookup_gpu_page_device_fast(
+                                        gpu_memory,
+                                        cur & !DEVICE_PAGEMASK,
+                                        map_serial,
+                                    ) else {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    };
+                                    let dev_addr = dev_page + page_off;
+                                    if nx2_may_be_gpu_written(dev_addr, chunk as u64)
+                                        || (has_owed
+                                            && buffer_runtime.nx2_owes(dev_addr, chunk as u64))
+                                    {
+                                        can_defer_handles = false;
+                                        break 'defer_handles;
+                                    }
+                                    if all_direct
+                                        && (buffer_cache
+                                            .engine_written_pages
+                                            .any(dev_addr, chunk as u64)
+                                            || !buffer_cache
+                                                .device_memory()
+                                                .is_range_cached(dev_addr, chunk))
+                                    {
+                                        all_direct = false;
+                                    }
+                                    let device_memory = buffer_cache.device_memory();
+                                    if let Some(src) = device_memory.get_direct_ptr(dev_addr, chunk)
+                                    {
+                                        chunks[chunk_count] =
+                                            (dev_addr, src, nx2_types::PAddr(0), chunk);
+                                    } else {
+                                        let Some(paddr) = device_memory.get_pointer(dev_addr)
+                                        else {
+                                            can_defer_handles = false;
+                                            break 'defer_handles;
+                                        };
+                                        if !device_memory.physical().contains(paddr, chunk as u64) {
+                                            can_defer_handles = false;
+                                            break 'defer_handles;
+                                        }
+                                        chunks[chunk_count] =
+                                            (dev_addr, std::ptr::null(), paddr, chunk);
+                                    }
+                                    chunk_count += 1;
+                                    cur += chunk as u64;
+                                    rem -= chunk;
+                                }
+                                if all_direct {
+                                    for &(dev_addr, _, _, chunk) in &chunks[..chunk_count] {
+                                        let len = chunk as u64;
+                                        if buffer_cache
+                                            .deferred_direct_pages
+                                            .mark_added(dev_addr, len)
+                                        {
+                                            let page_start = dev_addr & !DEVICE_PAGEMASK;
+                                            let page_end = dev_addr
+                                                .saturating_add(len)
+                                                .saturating_add(DEVICE_PAGEMASK)
+                                                & !DEVICE_PAGEMASK;
+                                            nx2_gpu::nx2_fast_draw::note_deferred_direct(
+                                                page_start,
+                                                page_end - page_start,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if watch_size > MAX_INLINE_HANDLE_CBUF_BYTES
+                                    || (half.inline_cbuf_count as usize)
+                                        >= half.inline_cbuf_slices.len()
                                 {
                                     can_defer_handles = false;
                                     break 'defer_handles;
@@ -2519,7 +2641,26 @@ impl GraphicsBackSpec {
                                     can_defer_handles = false;
                                     break 'defer_handles;
                                 };
-                                device_memory.physical().copy_out(paddr, dst);
+                                let device_memory = buffer_cache.device_memory();
+                                let mut dst_off = 0usize;
+                                for &(_, src, paddr, chunk) in &chunks[..chunk_count] {
+                                    if !src.is_null() {
+                                        // SAFETY: `src` is valid for `chunk` bytes in guest RAM and
+                                        // `dst[dst_off..dst_off + chunk]` is inside `RenderInlineRing`.
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                src,
+                                                dst.as_mut_ptr().add(dst_off),
+                                                chunk,
+                                            );
+                                        }
+                                    } else {
+                                        device_memory
+                                            .physical()
+                                            .copy_out(paddr, &mut dst[dst_off..dst_off + chunk]);
+                                    }
+                                    dst_off += chunk;
+                                }
                                 let idx = half.inline_cbuf_count as usize;
                                 half.inline_cbuf_slices[idx] = InlineCbufSlice {
                                     gpu_begin: slice_begin,
@@ -2528,288 +2669,175 @@ impl GraphicsBackSpec {
                                 };
                                 half.inline_cbuf_count += 1;
                                 non_root_inlined = true;
-                                continue;
                             }
-                            let mut chunks =
-                                [(0u64, std::ptr::null::<u8>(), nx2_types::PAddr(0), 0usize); 5];
-                            let mut chunk_count = 0usize;
-                            let mut all_direct = true;
-                            let mut cur = slice_begin;
-                            let mut rem = watch_size as usize;
-                            while rem > 0 {
-                                if chunk_count >= chunks.len() {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
-                                }
-                                let page_off = cur & DEVICE_PAGEMASK;
-                                let chunk = rem.min((DEVICE_PAGESIZE - page_off) as usize);
-                                let Some(dev_page) = buffer_cache.lookup_gpu_page_device_fast(
-                                    gpu_memory,
-                                    cur & !DEVICE_PAGEMASK,
-                                    map_serial,
-                                ) else {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
-                                };
-                                let dev_addr = dev_page + page_off;
-                                if nx2_may_be_gpu_written(dev_addr, chunk as u64)
-                                    || (has_owed && buffer_runtime.nx2_owes(dev_addr, chunk as u64))
-                                {
-                                    can_defer_handles = false;
-                                    break 'defer_handles;
-                                }
-                                if all_direct
-                                    && (buffer_cache
-                                        .engine_written_pages
-                                        .any(dev_addr, chunk as u64)
-                                        || !buffer_cache
-                                            .device_memory()
-                                            .is_range_cached(dev_addr, chunk))
-                                {
-                                    all_direct = false;
-                                }
-                                let device_memory = buffer_cache.device_memory();
-                                if let Some(src) = device_memory.get_direct_ptr(dev_addr, chunk) {
-                                    chunks[chunk_count] =
-                                        (dev_addr, src, nx2_types::PAddr(0), chunk);
-                                } else {
-                                    let Some(paddr) = device_memory.get_pointer(dev_addr) else {
-                                        can_defer_handles = false;
-                                        break 'defer_handles;
-                                    };
-                                    if !device_memory.physical().contains(paddr, chunk as u64) {
-                                        can_defer_handles = false;
-                                        break 'defer_handles;
-                                    }
-                                    chunks[chunk_count] =
-                                        (dev_addr, std::ptr::null(), paddr, chunk);
-                                }
-                                chunk_count += 1;
-                                cur += chunk as u64;
-                                rem -= chunk;
-                            }
-                            if all_direct {
-                                for &(dev_addr, _, _, chunk) in &chunks[..chunk_count] {
-                                    let len = chunk as u64;
-                                    if buffer_cache.deferred_direct_pages.mark_added(dev_addr, len)
-                                    {
-                                        let page_start = dev_addr & !DEVICE_PAGEMASK;
-                                        let page_end = dev_addr
-                                            .saturating_add(len)
-                                            .saturating_add(DEVICE_PAGEMASK)
-                                            & !DEVICE_PAGEMASK;
-                                        nx2_gpu::nx2_fast_draw::note_deferred_direct(
-                                            page_start,
-                                            page_end - page_start,
-                                        );
-                                    }
-                                }
-                                continue;
-                            }
-                            if watch_size > MAX_INLINE_HANDLE_CBUF_BYTES
-                                || (half.inline_cbuf_count as usize)
-                                    >= half.inline_cbuf_slices.len()
-                            {
-                                can_defer_handles = false;
-                                break 'defer_handles;
-                            }
-                            let Some((dst, ring_offset)) =
-                                buffer_runtime.alloc_render_inline(watch_size)
-                            else {
-                                can_defer_handles = false;
-                                break 'defer_handles;
+                        }
+                        if can_defer_handles && memo_eligible && !non_root_inlined {
+                            caches.direct_handles = DirectHandleMemo {
+                                valid: true,
+                                root_tables_loaded: maxwell3d.root_tables.loaded,
+                                engine,
+                                memory_id,
+                                channel_id,
+                                map_serial,
+                                direct_clear_serial,
+                                gpu_serial,
+                                ext_cpu_serial,
+                                tracked_write_serial,
+                                count: memo_count as u8,
+                                slots: memo_slots,
+                                root_stage_mask,
+                                root_range_count: root_range_count as u8,
+                                root_ranges,
                             };
-                            let device_memory = buffer_cache.device_memory();
-                            let mut dst_off = 0usize;
-                            for &(_, src, paddr, chunk) in &chunks[..chunk_count] {
-                                if !src.is_null() {
-                                    // SAFETY: `src` is valid for `chunk` bytes in guest RAM and
-                                    // `dst[dst_off..dst_off + chunk]` is inside `RenderInlineRing`.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            src,
-                                            dst.as_mut_ptr().add(dst_off),
-                                            chunk,
-                                        );
-                                    }
-                                } else {
-                                    device_memory
-                                        .physical()
-                                        .copy_out(paddr, &mut dst[dst_off..dst_off + chunk]);
-                                }
-                                dst_off += chunk;
-                            }
-                            let idx = half.inline_cbuf_count as usize;
-                            half.inline_cbuf_slices[idx] = InlineCbufSlice {
-                                gpu_begin: slice_begin,
-                                size: watch_size,
-                                ring_offset,
-                            };
-                            half.inline_cbuf_count += 1;
-                            non_root_inlined = true;
                         }
                     }
-                    if can_defer_handles && memo_eligible && !non_root_inlined {
-                        caches.direct_handles = DirectHandleMemo {
-                            valid: true,
-                            root_tables_loaded: maxwell3d.root_tables.loaded,
-                            engine,
-                            memory_id,
-                            channel_id,
-                            map_serial,
-                            direct_clear_serial,
-                            gpu_serial,
-                            ext_cpu_serial,
-                            tracked_write_serial,
-                            count: memo_count as u8,
-                            slots: memo_slots,
-                            root_stage_mask,
-                            root_range_count: root_range_count as u8,
-                            root_ranges,
-                        };
-                    }
                 }
-            }
-            if can_defer_handles {
-                half.handles_deferred = true;
-            } else {
-                half.inline_cbuf_count = 0;
-                half.handles.reserve(num_image_elements);
-                let storage_alignment = self.shared.device.get_storage_buffer_alignment();
-                let read_u32_fast = |bc: &mut BufferCache, addr: GPUVAddr| -> u32 {
-                    bc.read_u32_fast(gpu_memory, addr, map_serial)
-                };
+                if can_defer_handles {
+                    half.handles_deferred = true;
+                } else {
+                    half.inline_cbuf_count = 0;
+                    half.handles.reserve(num_image_elements);
+                    let storage_alignment = self.shared.device.get_storage_buffer_alignment();
+                    let read_u32_fast = |bc: &mut BufferCache, addr: GPUVAddr| -> u32 {
+                        bc.read_u32_fast(gpu_memory, addr, map_serial)
+                    };
 
-                for stage in self.spec.stages() {
-                    let info = &self.shared.stage_infos[stage];
-                    let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
-                    let root_tables = &maxwell3d.root_tables;
-                    let read_cbuf_word =
-                        |bc: &mut BufferCache, cbuf_index: u32, offset: u32| -> u32 {
-                            let cbuf = &cbufs[cbuf_index as usize];
-                            if cbuf_index == 17 && !cbuf.enabled {
-                                let tables = &root_tables.tables;
-                                if root_tables.loaded
-                                    && offset % 4 == 0
-                                    && (offset as usize) < size_of_val(tables)
-                                {
-                                    return tables[offset as usize / 256]
-                                        [(offset as usize % 256) / 4];
+                    for stage in self.spec.stages() {
+                        let info = &self.shared.stage_infos[stage];
+                        let cbufs = &maxwell3d.state.shader_stages[stage].const_buffers;
+                        let root_tables = &maxwell3d.root_tables;
+                        let read_cbuf_word =
+                            |bc: &mut BufferCache, cbuf_index: u32, offset: u32| -> u32 {
+                                let cbuf = &cbufs[cbuf_index as usize];
+                                if cbuf_index == 17 && !cbuf.enabled {
+                                    let tables = &root_tables.tables;
+                                    if root_tables.loaded
+                                        && offset % 4 == 0
+                                        && (offset as usize) < size_of_val(tables)
+                                    {
+                                        return tables[offset as usize / 256]
+                                            [(offset as usize % 256) / 4];
+                                    }
+                                    return 0;
                                 }
-                                return 0;
+                                read_u32_fast(bc, cbuf.address + u64::from(offset))
+                            };
+                        let reader_bc = RefCell::new(&mut *buffer_cache);
+                        let mut reader: Option<BackHandleReader<'_, '_>> = None;
+                        let mut ptr_elem = self.stage_texture_ptr_base[stage];
+                        for desc in &info.texture_descriptors {
+                            if desc.count > 1 && desc.handle_program != !0 {
+                                let r = reader.get_or_insert_with(|| {
+                                    BackHandleReader::new(
+                                        info,
+                                        maxwell3d,
+                                        stage,
+                                        gpu_memory,
+                                        &reader_bc,
+                                        map_serial,
+                                        storage_alignment,
+                                    )
+                                });
+                                r.evaluate_all_into(
+                                    desc.handle_program,
+                                    desc.count,
+                                    &mut half.handles,
+                                );
+                                ptr_elem += desc.count as usize;
+                                continue;
                             }
-                            read_u32_fast(bc, cbuf.address + u64::from(offset))
-                        };
-                    let reader_bc = RefCell::new(&mut *buffer_cache);
-                    let mut reader: Option<BackHandleReader<'_, '_>> = None;
-                    let mut ptr_elem = self.stage_texture_ptr_base[stage];
-                    for desc in &info.texture_descriptors {
-                        if desc.count > 1 && desc.handle_program != !0 {
-                            let r = reader.get_or_insert_with(|| {
-                                BackHandleReader::new(
-                                    info,
-                                    maxwell3d,
-                                    stage,
-                                    gpu_memory,
-                                    &reader_bc,
-                                    map_serial,
-                                    storage_alignment,
-                                )
-                            });
-                            r.evaluate_all_into(desc.handle_program, desc.count, &mut half.handles);
-                            ptr_elem += desc.count as usize;
-                            continue;
-                        }
-                        for index in 0..desc.count {
-                            let element = ptr_elem + index as usize;
-                            let raw = if self.any_texture_is_storage_ptr
-                                && self.texture_is_storage_ptr[element]
-                            {
-                                0
-                            } else if desc.handle_program != !0 {
-                                let r = reader.get_or_insert_with(|| {
-                                    BackHandleReader::new(
-                                        info,
-                                        maxwell3d,
-                                        stage,
-                                        gpu_memory,
-                                        &reader_bc,
-                                        map_serial,
-                                        storage_alignment,
-                                    )
-                                });
-                                r.evaluate(desc.handle_program, index)
-                            } else {
-                                let offset = desc.cbuf_offset + (index << desc.size_shift);
-                                let mut bc = reader_bc.borrow_mut();
-                                let word = read_cbuf_word(&mut bc, desc.cbuf_index, offset);
-                                if desc.has_secondary {
-                                    let sec = read_cbuf_word(
-                                        &mut bc,
-                                        desc.secondary_cbuf_index,
-                                        desc.secondary_cbuf_offset,
-                                    );
-                                    (word << desc.shift_left) | (sec << desc.secondary_shift_left)
+                            for index in 0..desc.count {
+                                let element = ptr_elem + index as usize;
+                                let raw = if self.any_texture_is_storage_ptr
+                                    && self.texture_is_storage_ptr[element]
+                                {
+                                    0
+                                } else if desc.handle_program != !0 {
+                                    let r = reader.get_or_insert_with(|| {
+                                        BackHandleReader::new(
+                                            info,
+                                            maxwell3d,
+                                            stage,
+                                            gpu_memory,
+                                            &reader_bc,
+                                            map_serial,
+                                            storage_alignment,
+                                        )
+                                    });
+                                    r.evaluate(desc.handle_program, index)
                                 } else {
-                                    word
-                                }
-                            };
-                            half.handles.push(raw);
+                                    let offset = desc.cbuf_offset + (index << desc.size_shift);
+                                    let mut bc = reader_bc.borrow_mut();
+                                    let word = read_cbuf_word(&mut bc, desc.cbuf_index, offset);
+                                    if desc.has_secondary {
+                                        let sec = read_cbuf_word(
+                                            &mut bc,
+                                            desc.secondary_cbuf_index,
+                                            desc.secondary_cbuf_offset,
+                                        );
+                                        (word << desc.shift_left)
+                                            | (sec << desc.secondary_shift_left)
+                                    } else {
+                                        word
+                                    }
+                                };
+                                half.handles.push(raw);
+                            }
+                            ptr_elem += desc.count as usize;
                         }
-                        ptr_elem += desc.count as usize;
-                    }
-                    for desc in &info.image_descriptors {
-                        for index in 0..desc.count {
-                            let raw = if desc.handle_program != !0 {
-                                let r = reader.get_or_insert_with(|| {
-                                    BackHandleReader::new(
-                                        info,
-                                        maxwell3d,
-                                        stage,
-                                        gpu_memory,
-                                        &reader_bc,
-                                        map_serial,
-                                        storage_alignment,
-                                    )
-                                });
-                                r.evaluate(desc.handle_program, index)
-                            } else {
-                                let offset = desc.cbuf_offset + (index << desc.size_shift);
-                                let mut bc = reader_bc.borrow_mut();
-                                read_cbuf_word(&mut bc, desc.cbuf_index, offset)
-                            };
-                            half.handles.push(raw);
+                        for desc in &info.image_descriptors {
+                            for index in 0..desc.count {
+                                let raw = if desc.handle_program != !0 {
+                                    let r = reader.get_or_insert_with(|| {
+                                        BackHandleReader::new(
+                                            info,
+                                            maxwell3d,
+                                            stage,
+                                            gpu_memory,
+                                            &reader_bc,
+                                            map_serial,
+                                            storage_alignment,
+                                        )
+                                    });
+                                    r.evaluate(desc.handle_program, index)
+                                } else {
+                                    let offset = desc.cbuf_offset + (index << desc.size_shift);
+                                    let mut bc = reader_bc.borrow_mut();
+                                    read_cbuf_word(&mut bc, desc.cbuf_index, offset)
+                                };
+                                half.handles.push(raw);
+                            }
                         }
                     }
-                }
-                if self.handle_cache_eligible {
-                    let snap = &mut caches.handles_snap;
-                    let all_watched = Self::capture_cbuf_snapshots(
-                        self.handle_cbuf_stages_mask,
-                        &self.handle_only_cbufs,
-                        &self.handle_only_cbuf_ranges,
-                        maxwell3d,
-                        gpu_memory,
-                        buffer_cache,
-                        map_serial,
-                        &mut snap.cbufs,
-                    );
-                    caches.handles.clear();
-                    caches.handles.extend_from_slice(&half.handles);
-                    snap.engine = engine;
-                    snap.memory_id = memory_id;
-                    snap.channel_id = channel_id;
-                    snap.host_serial = host_serial;
-                    snap.map_serial = map_serial;
-                    snap.deletions = deletions;
-                    snap.ext_cpu_serial = ext_cpu_serial;
-                    snap.tracked_write_serial = tracked_write_serial;
-                    snap.gpu_serial = gpu_serial;
-                    snap.sync_serial = sync_serial;
-                    snap.draw_generation = draw_gen;
-                    snap.cb_write_serial = cb_write_serial;
-                    snap.root_tables_serial = root_tables_serial;
-                    snap.valid = all_watched;
+                    if self.handle_cache_eligible {
+                        let snap = &mut caches.handles_snap;
+                        let all_watched = Self::capture_cbuf_snapshots(
+                            self.handle_cbuf_stages_mask,
+                            &self.handle_only_cbufs,
+                            &self.handle_only_cbuf_ranges,
+                            maxwell3d,
+                            gpu_memory,
+                            buffer_cache,
+                            map_serial,
+                            &mut snap.cbufs,
+                        );
+                        caches.handles.clear();
+                        caches.handles.extend_from_slice(&half.handles);
+                        snap.engine = engine;
+                        snap.memory_id = memory_id;
+                        snap.channel_id = channel_id;
+                        snap.host_serial = host_serial;
+                        snap.map_serial = map_serial;
+                        snap.deletions = deletions;
+                        snap.ext_cpu_serial = ext_cpu_serial;
+                        snap.tracked_write_serial = tracked_write_serial;
+                        snap.gpu_serial = gpu_serial;
+                        snap.sync_serial = sync_serial;
+                        snap.draw_generation = draw_gen;
+                        snap.cb_write_serial = cb_write_serial;
+                        snap.root_tables_serial = root_tables_serial;
+                        snap.valid = all_watched;
+                    }
                 }
             }
         }
@@ -2829,10 +2857,12 @@ impl GraphicsBackSpec {
         );
         buffer_cache.bind_host_geometry_buffers(buffer_runtime, maxwell3d, is_indexed);
         buffer_cache.set_last_graphics_storage_pipeline(Some(self.pipeline_id));
-        let cur_del = buffer_cache.buffer_deletions();
-        if cur_del != deletions {
-            caches.ssbo.deletions = cur_del;
-            caches.handles_snap.deletions = cur_del;
+        if deletions != u64::MAX {
+            let cur_del = buffer_cache.buffer_deletions();
+            if cur_del != deletions {
+                caches.ssbo.deletions = cur_del;
+                caches.handles_snap.deletions = cur_del;
+            }
         }
         half.ensure_vertex_mask = buffer_cache.enabled_vertex_buffers_mask();
 
