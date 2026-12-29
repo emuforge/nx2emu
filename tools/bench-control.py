@@ -211,11 +211,21 @@ def run_perf_reports(perf_data):
     ]
     for name, extra, limit in queries:
         r = subprocess.run(
-            ["perf", "report", "-i", perf_data, "--stdio", "--no-children", "--no-source"]
+            [
+                "perf",
+                "report",
+                "-i",
+                perf_data,
+                "--stdio",
+                "-g",
+                "none",
+                "--no-children",
+                "--no-source",
+            ]
             + extra,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
         )
         raw_lines = [l for l in r.stdout.splitlines() if l.strip() and not l.startswith("#")][
@@ -563,7 +573,7 @@ def run_single(args, bin_path, tag):
                 perf_path,
             ]
             if args.callgraph:
-                perf_cmd += ["-g", "--call-graph", "lbr"]
+                perf_cmd += ["-g", "--call-graph", "dwarf,8192"]
             perf_cmd += ["--", "sleep", str(args.perf_seconds)]
             pr = subprocess.run(perf_cmd, capture_output=True, text=True, check=False)
             print(f"[bench:{tag}] perf rc={pr.returncode} {pr.stderr.strip().splitlines()[-1] if pr.stderr.strip() else ''}")
@@ -617,6 +627,7 @@ def run_single(args, bin_path, tag):
 
     log_lines = open(log_path, errors="replace").read().splitlines() if os.path.exists(log_path) else []
     unlend_line = next((l for l in reversed(log_lines) if "GPURender unlend stats" in l), None)
+    jit_lines = [l.strip() for l in log_lines if l.startswith("JIT counts:") or "were for the interpreter:" in l]
     prof_totals, prof_windows = parse_nx2_prof(log_lines, t0_epoch, win_start, win_end)
 
     print(f"[bench:{tag}] exit_code={exit_code} frames_total={len(shown_rel)}")
@@ -646,6 +657,8 @@ def run_single(args, bin_path, tag):
         )
     if unlend_line:
         print(f"[bench:{tag}] {unlend_line.strip()}")
+    for jl in jit_lines:
+        print(f"[bench:{tag}] {jl}")
     sched_indices = [i for i, l in enumerate(log_lines) if "Scheduler per second:" in l]
     if sched_indices:
         last_sched = sched_indices[-1]

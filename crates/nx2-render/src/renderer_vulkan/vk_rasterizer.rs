@@ -1500,6 +1500,7 @@ pub struct RasterizerVulkan {
     unlent_cb_applied: Vec<(DAddr, usize)>,
     unlent_tex_writes: Vec<(DAddr, u64)>,
     clean_inval: CleanInvalCache,
+    free_arenas: Vec<CommandArena>,
     unlent_stats: UnlentStats,
 }
 
@@ -2594,6 +2595,7 @@ impl RasterizerVulkan {
             unlent_cb_applied: Vec::new(),
             unlent_tex_writes: Vec::new(),
             clean_inval: CleanInvalCache::default(),
+            free_arenas: Vec::with_capacity(16),
             unlent_stats: UnlentStats::default(),
         }
     }
@@ -3992,7 +3994,8 @@ impl RasterizerVulkan {
                     {
                         self.scheduler.flush_pending_arena();
                     }
-                    self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+                    let arena = self.take_free_arena();
+                    self.buffer_cache_runtime.arena().begin_collect(arena);
                     let (vk_buf, page_off) = {
                         let Self {
                             buffer_cache,
@@ -4434,7 +4437,8 @@ impl RasterizerVulkan {
                 self.scheduler.flush_pending_arena();
             }
             self.buffer_cache.nx2_note_list_host_write(cpu_addr, copy_size);
-            self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+            let arena = self.take_free_arena();
+            self.buffer_cache_runtime.arena().begin_collect(arena);
             {
                 let Self {
                     buffer_cache,
@@ -4478,16 +4482,24 @@ impl RasterizerVulkan {
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");
         let mut commands = Some(commands);
+        let free_arenas = &mut self.free_arenas;
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::InlineUpload;
-            slot.inline_upload = PostedInlineUpload {
-                commands: commands.take().unwrap_or_default(),
-                stamp,
-                addr: cpu_addr,
-                size: copy_size,
-                query,
-                uploaded,
-            };
+            let mut old = std::mem::replace(
+                &mut slot.inline_upload,
+                PostedInlineUpload {
+                    commands: commands.take().unwrap_or_default(),
+                    stamp,
+                    addr: cpu_addr,
+                    size: copy_size,
+                    query,
+                    uploaded,
+                },
+            );
+            if free_arenas.len() < 16 {
+                old.commands.clear();
+                free_arenas.push(old.commands);
+            }
         });
         true
     }
@@ -8876,8 +8888,22 @@ impl RasterizerVulkan {
             && self.buffer_cache_runtime.nx2_slots().ready()
     }
 
+    #[inline]
+    fn take_free_arena(&mut self) -> CommandArena {
+        self.free_arenas.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    fn recycle_arena(&mut self, mut arena: CommandArena) {
+        if self.free_arenas.len() < 16 {
+            arena.clear();
+            self.free_arenas.push(arena);
+        }
+    }
+
     fn post_list_words(&mut self, commands: CommandArena, stamp: u64) {
         if commands.empty() {
+            self.recycle_arena(commands);
             return;
         }
         if !self.render_flush_active.load(Ordering::Relaxed) {
@@ -8887,10 +8913,17 @@ impl RasterizerVulkan {
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");
         let mut commands = Some(commands);
+        let free_arenas = &mut self.free_arenas;
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::ListWords;
-            slot.list_words =
-                PostedListWords { commands: commands.take().unwrap_or_default(), stamp };
+            let mut old = std::mem::replace(
+                &mut slot.list_words,
+                PostedListWords { commands: commands.take().unwrap_or_default(), stamp },
+            );
+            if free_arenas.len() < 16 {
+                old.commands.clear();
+                free_arenas.push(old.commands);
+            }
         });
     }
 
@@ -8916,7 +8949,8 @@ impl RasterizerVulkan {
         }
         let is_wide = self.takes_wide_grids();
         let bytes = count * 4;
-        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        let arena = self.take_free_arena();
+        self.buffer_cache_runtime.arena().begin_collect(arena);
         {
             let Self {
                 buffer_cache, buffer_cache_runtime, memory_allocator, unlend_capture, ..
@@ -8989,7 +9023,8 @@ impl RasterizerVulkan {
             self.scheduler.flush_pending_arena();
         }
         let guest_word = self.device_memory.read_u32(device_addr);
-        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        let arena = self.take_free_arena();
+        self.buffer_cache_runtime.arena().begin_collect(arena);
         let owed = {
             let (slots, arena) = self.buffer_cache_runtime.nx2_slots_and_arena();
             slots.note_owed(&self.memory_allocator, arena, None, device_addr, value, guest_word)
@@ -10340,7 +10375,8 @@ impl RasterizerVulkan {
         {
             self.scheduler.flush_pending_arena();
         }
-        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        let arena = self.take_free_arena();
+        self.buffer_cache_runtime.arena().begin_collect(arena);
         let mut list_copies = Vec::new();
         let cleared = {
             let Self {
@@ -10438,7 +10474,8 @@ impl RasterizerVulkan {
         {
             self.scheduler.flush_pending_arena();
         }
-        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        let arena = self.take_free_arena();
+        self.buffer_cache_runtime.arena().begin_collect(arena);
         let mut gpu_written: Vec<(DAddr, usize)> = Vec::new();
         let mut list_copies = Vec::new();
         let copied = {

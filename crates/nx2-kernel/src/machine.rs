@@ -27,6 +27,7 @@ struct KernelProf {
     c0_lock_us: AtomicU64,
     c0_svc: AtomicU64,
     c0_svc_counts: [AtomicU64; 128],
+    c0_s35_kind: [AtomicU64; 3],
     c0_preempt: AtomicU64,
     c0_w_time_us: AtomicU64,
     c0_w_time_cnt: AtomicU64,
@@ -56,6 +57,7 @@ impl KernelProf {
             c0_lock_us: AtomicU64::new(0),
             c0_svc: AtomicU64::new(0),
             c0_svc_counts: [const { AtomicU64::new(0) }; 128],
+            c0_s35_kind: [const { AtomicU64::new(0) }; 3],
             c0_preempt: AtomicU64::new(0),
             c0_w_time_us: AtomicU64::new(0),
             c0_w_time_cnt: AtomicU64::new(0),
@@ -163,7 +165,12 @@ fn maybe_flush_kernel_prof() {
         }
     }
     if !svc_line.is_empty() {
-        eprintln!("[NX2_PROF epoch_ms={epoch_ms} up_ms={up_ms}] svc_top{svc_line}");
+        let k0 = KERNEL_PROF.c0_s35_kind[0].swap(0, Ordering::Relaxed);
+        let k1 = KERNEL_PROF.c0_s35_kind[1].swap(0, Ordering::Relaxed);
+        let k2 = KERNEL_PROF.c0_s35_kind[2].swap(0, Ordering::Relaxed);
+        eprintln!(
+            "[NX2_PROF epoch_ms={epoch_ms} up_ms={up_ms}] svc_top{svc_line} s35k0={k0} s35k1={k1} s35k2={k2}"
+        );
     }
 }
 
@@ -365,6 +372,7 @@ pub fn run_core(
         let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
         drop(m);
         let mut exit = cpu.run(&mut context, BUDGET);
+        let mut s35_wake_only = false;
         if !tracing {
             let mut fast_svcs = 0u32;
             while let Exit::Svc(number) = exit {
@@ -453,7 +461,26 @@ pub fn run_core(
                                 } else {
                                     false
                                 }
-                            } else if kind <= 2 {
+                            } else if kind == 1 {
+                                let value = context.x[2] as u32;
+                                let next = value.wrapping_add(1);
+                                match space.compare_exchange(address, value, next) {
+                                    Ok(found) if found == value => {
+                                        if fast.addr_bucket(address.0).load(Ordering::SeqCst) == 0 {
+                                            context.x[0] = 0;
+                                            true
+                                        } else {
+                                            s35_wake_only = true;
+                                            false
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        context.x[0] = crate::results::INVALID_STATE.0.into();
+                                        true
+                                    }
+                                    Err(_) => false,
+                                }
+                            } else if kind == 2 {
                                 let value = context.x[2] as u32 as i32;
                                 if space
                                     .read::<u32>(address)
@@ -497,6 +524,12 @@ pub fn run_core(
                     if let Some(slot) = KERNEL_PROF.c0_svc_counts.get(num as usize) {
                         slot.fetch_add(1, Ordering::Relaxed);
                     }
+                    if num == 0x35 {
+                        let k = context.x[1] as usize;
+                        if k < 3 {
+                            KERNEL_PROF.c0_s35_kind[k].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 Exit::Preempted => {
                     KERNEL_PROF.c0_preempt.fetch_add(1, Ordering::Relaxed);
@@ -504,6 +537,18 @@ pub fn run_core(
                 _ => {}
             }
             maybe_flush_kernel_prof();
+        }
+        if s35_wake_only {
+            let address = VAddr(context.x[0]);
+            let count = context.x[3] as u32 as i32;
+            context.x[0] = 0;
+            m.threads.get_mut(id).context = Some(context);
+            if m.threads.get_mut(id).paused {
+                m.threads.wake_pause_waiters(id);
+            }
+            m.read_mail();
+            let _ = m.signal_address(address, 0, 0, count);
+            continue;
         }
         m.threads.get_mut(id).context = Some(context);
         if m.threads.get(id).paused {

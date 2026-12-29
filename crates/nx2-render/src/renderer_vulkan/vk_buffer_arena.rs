@@ -515,38 +515,38 @@ impl ArenaPlayer {
         if missing == 0 {
             return;
         }
-        let mut buffers = Vec::with_capacity(8);
-        let mut offsets = Vec::with_capacity(8);
-        let mut sizes = Vec::with_capacity(8);
-        let mut strides = Vec::with_capacity(8);
+        let mut buffers = [vk::Buffer::null(); NUM_VERTEX_BUFFERS];
+        let mut offsets = [0u64; NUM_VERTEX_BUFFERS];
+        let mut sizes = [0u64; NUM_VERTEX_BUFFERS];
+        let mut strides = [0u64; NUM_VERTEX_BUFFERS];
+        let mut run_len = 0usize;
         let mut run_first = 0u32;
         let mut run_extended = false;
         let flush_run = |player: &mut Self,
                          scheduler: &mut Scheduler,
                          run_first: u32,
                          run_extended: bool,
-                         buffers: &mut Vec<vk::Buffer>,
-                         offsets: &mut Vec<u64>,
-                         sizes: &mut Vec<u64>,
-                         strides: &mut Vec<u64>| {
-            if buffers.is_empty() {
+                         run_len: &mut usize,
+                         buffers: &[vk::Buffer; NUM_VERTEX_BUFFERS],
+                         offsets: &[u64; NUM_VERTEX_BUFFERS],
+                         sizes: &[u64; NUM_VERTEX_BUFFERS],
+                         strides: &[u64; NUM_VERTEX_BUFFERS]| {
+            let len = *run_len;
+            if len == 0 {
                 return;
             }
-            player.note_vertices_bound(scheduler, run_first, buffers.len());
+            player.note_vertices_bound(scheduler, run_first, len);
             record_vertices_range(
                 scheduler,
                 run_first,
                 run_extended,
                 player.pass_strides,
-                buffers,
-                offsets,
-                if run_extended { sizes } else { &[] },
-                if run_extended { strides } else { &[] },
+                &buffers[..len],
+                &offsets[..len],
+                if run_extended { &sizes[..len] } else { &[] },
+                if run_extended { &strides[..len] } else { &[] },
             );
-            buffers.clear();
-            offsets.clear();
-            sizes.clear();
-            strides.clear();
+            *run_len = 0;
         };
         while missing != 0 {
             let slot = missing.trailing_zeros();
@@ -558,36 +558,39 @@ impl ArenaPlayer {
                     scheduler,
                     run_first,
                     run_extended,
-                    &mut buffers,
-                    &mut offsets,
-                    &mut sizes,
-                    &mut strides,
+                    &mut run_len,
+                    &buffers,
+                    &offsets,
+                    &sizes,
+                    &strides,
                 );
                 continue;
             }
             let b = self.bound_vertices[idx];
-            if !buffers.is_empty()
-                && (slot != run_first + buffers.len() as u32 || b.extended != run_extended)
+            if run_len != 0
+                && (slot != run_first + run_len as u32 || b.extended != run_extended)
             {
                 flush_run(
                     self,
                     scheduler,
                     run_first,
                     run_extended,
-                    &mut buffers,
-                    &mut offsets,
-                    &mut sizes,
-                    &mut strides,
+                    &mut run_len,
+                    &buffers,
+                    &offsets,
+                    &sizes,
+                    &strides,
                 );
             }
-            if buffers.is_empty() {
+            if run_len == 0 {
                 run_first = slot;
                 run_extended = b.extended;
             }
-            buffers.push(b.buffer);
-            offsets.push(b.offset);
-            sizes.push(b.size);
-            strides.push(b.stride);
+            buffers[run_len] = b.buffer;
+            offsets[run_len] = b.offset;
+            sizes[run_len] = b.size;
+            strides[run_len] = b.stride;
+            run_len += 1;
             self.bound_vertices[idx].epoch = epoch;
             self.bound_in_epoch_mask |= 1u32 << slot;
         }
@@ -596,10 +599,11 @@ impl ArenaPlayer {
             scheduler,
             run_first,
             run_extended,
-            &mut buffers,
-            &mut offsets,
-            &mut sizes,
-            &mut strides,
+            &mut run_len,
+            &buffers,
+            &offsets,
+            &sizes,
+            &strides,
         );
     }
 
