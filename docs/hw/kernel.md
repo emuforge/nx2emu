@@ -59,8 +59,11 @@ table and takes no thread of the host.
 
 ## Waiting
 
-A look at a value and the wait for it happen under one lock, which every system call has. So a signal comes either
-before the look or after the wait has begun, and none is lost.
+A look at a value and the wait for it happen under one lock, which blocking system calls take. So a signal comes either
+before the look or after the wait has begun, and none is lost. Stateless system calls (`GetSystemTick`,
+`GetCurrentProcessorNumber`, `GetThreadId`, `GetInfo`, etc.) and uncontended `SignalToAddress`
+(`SignalAndIncrementIfEqual` via atomic CAS when no waiters are queued on that address bucket) complete lock-free
+without taking the kernel lock.
 
 - **Locks.** A lock is a word with its owner's handle, and bit 30 says that others wait. The kernel is only asked
   then. `ArbitrateUnlock` gives the lock to the most urgent thread that waits, and to that one the others that do.
@@ -72,10 +75,10 @@ before the look or after the wait has begun, and none is lost.
   (`k_address_arbiter.cpp`).
 - **Objects.** `WaitSynchronization` waits for events, threads and the process. An event stays signalled until it is
   cleared.
-- A wait with a time limit ends two ticks after its deadline.
+- A wait with a time limit ends two ticks after its deadline, and sleeping cores wake on the earliest queued deadline.
 
 Something outside of the kernel, such as the graphics processor, signals an event without that lock. It leaves the
-event's number for core 0 and wakes that core.
+event's number for core 0 and wakes that core through an atomic `Bell`.
 
 ### Threads that must not be interrupted
 At 0x108 of its storage a thread finds what it adds to the system counter to get the time that it ran. The kernel writes it when the

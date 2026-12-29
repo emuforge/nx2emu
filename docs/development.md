@@ -188,6 +188,20 @@ clocks (`nvidia-smi`), and `perf record` samples, then prints and saves a combin
 report to `/tmp/nx2-profile/report.txt`. Pass `--frame-trace` (or `--gpu-sites`) only when GPU
 hardware pass timestamps are needed, as frame tracing disables unlent `GPURender` draws.
 
+### Scripted A/B benchmarking (`tools/bench-control.py`)
+
+For repeatable, unattended A/B comparisons on standalone `nx2emu`, `tools/bench-control.py` drives
+the app via `--control-socket`, waits for a settled window, and optionally captures Linux `perf`
+profiles (including JIT block symbols via `NX2EMU_JIT_PERFMAP=1`), reference screenshots
+(`--ref-screenshot`), and live `gpu_accuracy` toggle checks (`--verify-accuracy`):
+
+```text
+python3 tools/bench-control.py --ab /path/to/baseline target/release/nx2emu \
+  --rom path/to/game.nx --rounds 2 --no-gpu-profile
+```
+
+Set `NX2EMU_JIT_DUMP_PC=0x...` to disassemble a single guest PC's compiled x86-64 trace to stderr.
+
 ## The lab (`nx2emu-lab`)
 
 `apps/nx2emu-lab` is built on `forge-lab` and provides unattended sweeps and interactive sessions:

@@ -457,8 +457,9 @@ impl ReadBack for Reader {
                 if !drained {
                     nx2_gpu::perf_counters::WAITS.read_back_gpu_unlent_us.add(us);
                 }
-                let is_c0 = IS_CORE0
-                    .with(|cell| *cell.get_or_init(|| std::thread::current().name() == Some("core 0")));
+                let is_c0 = IS_CORE0.with(|cell| {
+                    *cell.get_or_init(|| std::thread::current().name() == Some("core 0"))
+                });
                 if is_c0 {
                     nx2_gpu::perf_counters::WAITS.read_back_gpu_c0_us.add(us);
                     nx2_gpu::perf_counters::WAITS.read_back_gpu_c0_cnt.inc();

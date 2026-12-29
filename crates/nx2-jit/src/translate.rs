@@ -1183,7 +1183,9 @@ impl Block {
                         | Op::DcClean
                         | Op::Structures
                         | Op::StructureElement
-                ) || (s.op == Op::BranchReg && s.const_u64.is_none() && j + 1 == trace.steps.len())
+                ) || (s.op == Op::BranchReg
+                    && s.const_u64.is_none()
+                    && j + 1 == trace.steps.len())
                     || (((s.op == Op::B && bit(s.word, 31))
                         || (s.op == Op::BranchReg
                             && s.const_u64.is_some()
@@ -1480,7 +1482,7 @@ impl Block {
                         candidates.push((guest, is_write, 1, span));
                     }
                 }
-                candidates.sort_by(|a, b| b.2.cmp(&a.2));
+                candidates.sort_by_key(|a| std::cmp::Reverse(a.2));
                 let take = candidates.len().min(TLB_SLOTS);
                 if take > 0 {
                     self.rr(false, 0x31, RAX, RAX); // XOR EAX, EAX -> 0 (invalid limit)

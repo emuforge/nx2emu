@@ -628,10 +628,9 @@ impl Writes {
                 while bits != 0 {
                     let lane = bits.trailing_zeros();
                     bits &= bits - 1;
-                    packet.words.push(RegPair {
-                        index: reg_base + lane,
-                        value: regs_chunk[lane as usize],
-                    });
+                    packet
+                        .words
+                        .push(RegPair { index: reg_base + lane, value: regs_chunk[lane as usize] });
                 }
             }
         }

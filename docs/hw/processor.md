@@ -68,7 +68,7 @@ by `nx2_core::fastest_cpu()` (or explicitly via `nx2emu-dev boot FILE --jit`).
 
 ### Linux x86-64 recompiler
 
-`nx2-jit` makes x86-64 code out of blocks of up to 64 instructions, with an emitter of its own. It
+`nx2-jit` makes x86-64 code out of blocks of up to 128 instructions, with an emitter of its own. It
 needs Linux on `x86_64` and a processor with BMI1, BMI2, LZCNT, SSE4.2, PCLMULQDQ, AVX2, FMA, and
 F16C.
 
@@ -79,12 +79,15 @@ in registers and flags. The code was 19% to 26% smaller, and there is one large 
 two translators, and not of what Cranelift can do at best. The risk of our own is a mistake with registers. The made blocks
 are the safety against it: an operation goes in only together with them.
 
-- **A block follows the program:** over a jump to where it goes, into a function and back out of it, and on behind a
-  conditional jump forward. It ends at a conditional jump back, or at the eighth conditional jump. The way out in the
-  middle writes back only what has changed until there.
-- **Registers** stay in the host's from one instruction to the next: up to eight of X and SP, and up to twelve of V. They
-  are written back where a block ends and before the interpreter's function needs them.
-- **A loop** whose last jump goes to its start, and that uses no more registers than that, keeps them for all of its rounds.
+- **A block follows the program:** over a jump to where it goes, into a function and back out of it, over read-only
+  GOT/PLT targets folded from non-writable pages (`AddressSpace::fetch_ro_u64`), and on behind a conditional jump
+  forward. It ends at a conditional jump back, or at the twelfth conditional jump. The way out in the middle writes
+  back only what has changed until there.
+- **Registers** stay in the host's from one instruction to the next: up to nine of X and SP (including `RBP`), and up
+  to twelve of V, evicting dead registers first. They are written back where a block ends and before the interpreter's
+  function needs them.
+- **A loop** whose last jump goes to its start pins up to five hot GPRs and loop-invariant software-TLB slots across
+  all of its rounds.
 - **A block follows the usual way.** At first it goes on behind each conditional jump, and counts how often it is left at
   each one. After 4,096 runs it is made again and goes where each jump mostly went, without counting. In a game, 65% of
   the runs of blocks ended at a jump in their middle before, and nearly three quarters of those jumps are taken at least
@@ -103,23 +106,26 @@ are the safety against it: an operation goes in only together with them.
   other operands has overflowed or was divided by zero, and the host's is right. A small operand that is to be zero stops the host, and the interpreter does
   that instruction. A stop takes long, so after eight at one instruction its block is made again, and then looks for
   small operands before most kinds of arithmetic.
-- **One code cache for all cores of an address space.** Blocks jump to the next one directly, and the distance of that jump
-  is changed when the block is made or taken away. A jump to a register looks into a table that each core has.
-- **A call of the guest is a call of the host,** which also puts the address to return to on the host's stack. When a
-  return goes to that address, the host returns, and otherwise it looks into the table. This forgets all calls when
+- **One code cache for all cores of an address space** (1 GiB `MAP_NORESERVE` arena). Blocks jump to the next one
+  directly, and the distance of that jump is changed when the block is made or taken away. A jump to a register looks
+  into a 64K-entry (1 MiB) table that each core has.
+- **A call of the guest is a call of the host,** paired with a self-healing 2-deep return stack. When a return matches
+  the predicted address, the host returns directly, and otherwise it looks into the table. This forgets all calls when
   generated code comes back, which it does after 65,536 instructions at the latest.
 - **What is seldom needed is apart:** ways out, and calls of the interpreter. In a game, much of the time goes into
   fetching code: it runs so much of it that it is not in the host's first cache, and often not in the second.
-- **Memory** is accessed through `AddressSpace::host_view`. An address is checked before its first use in a block, as the
-  guest's 64 bits could otherwise reach memory of the host. When the host faults, the registers are brought to where they
-  were before the instruction, and the interpreter does it: it tells the renderer's tracker, or gives the guest's fault.
-- **Changed code:** IC IVAU, an unmapping and a change of permission take blocks away. No core starts such a block
-  after that. One that is in it comes to its end first, or to the end of a loop's round, as on a console before its next
-  ISB.
+- **Memory** is accessed through `AddressSpace::host_view`, accelerated by a 6-slot disp8 software TLB (shared across
+  reads and writes of the same base register), straight-line and cross-branch base coalescing, and an inline fast path
+  for contiguous cross-4K-page accesses. An address is checked before its first use in a block, as the guest's 64 bits
+  could otherwise reach memory of the host. When the host faults, the registers are brought to where they were before
+  the instruction, and the interpreter does it: it tells the renderer's tracker, or gives the guest's fault.
+- **Changed code:** IC IVAU, an unmapping and a change of permission take blocks away (and invalidate folded read-only
+  targets). No core starts such a block after that. One that is in it comes to its end first, or to the end of a loop's
+  round, as on a console before its next ISB.
 
 **Where it differs from the interpreter:**
 
-- A run can end up to 63 instructions before its budget, where the next block does not fit. A request to halt is only
+- A run can end up to 127 instructions before its budget, where the next block does not fit. A request to halt is only
   seen between runs of generated code, so up to 65,536 instructions later. The interpreter looks at each instruction.
 - When a store of several registers crosses into a page that does not allow it, the first ones can be written already. The
   fault and the registers are the same.

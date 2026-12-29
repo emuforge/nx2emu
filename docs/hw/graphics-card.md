@@ -48,12 +48,18 @@ Key Vulkan capabilities used by `nx2-render`:
 
 - **`draws` (`GPUBack`):** updates Maxwell/Ampere 3D, Compute, 2D, and DMA engine state, tracks
   buffer/texture/query cache residency, streams small modified uniforms into `RenderInlineRing`
-  (or reuses clean stream slots via `UniformStreamReuse`), and posts unlent draws, clears, and
-  compute dispatches into `nx2_render_follower` without waiting.
+  (or reuses clean stream slots via `UniformStreamReuse` and a 512-slot zero-copy page memo), and
+  posts unlent draws, clears (including already-zero render-target clears), DMA buffer copies/clears,
+  and compute dispatches into `nx2_render_follower` using pooled `CommandArena` buffers without
+  waiting.
 - **`GPURender` (`vk_rasterizer.rs`):** consumes the lock-free SPSC packet ring, resolves deferred
-  uniform streams on its exclusive `RenderUniformResolver`, writes descriptor buffers, and records
-  Vulkan command chunks into `VulkanScheduler`. Synchronous `Lent` calls (such as barriered CPU
-  readbacks or cross-thread resource transitions) drain `GPURender` before returning.
+  uniform streams and memoized inline texture handles (`DeferredHandleCache` + `RenderImageCache`)
+  on its exclusive `RenderUniformResolver`, skips non-vertex dynamic state updates when only vertex
+  input changed, writes descriptor buffers, and records Vulkan command chunks into
+  `VulkanScheduler` (flushing on a 128-draw native budget or deferred-flush windows). Clean,
+  in-flight, and completed buffer readbacks complete unlent using the active
+  `gpu_modified_page_filter`; only barriered readbacks or cross-thread resource transitions drain
+  `GPURender` before returning.
 - **`VulkanWorker` (`vk_scheduler.rs`):** submits recorded command chunks to the Vulkan queue and
   manages frame pacing (`FramePacer`). On multi-CCD Linux CPUs, `VulkanWorker` is pinned to the
   secondary L3 cache domain so it does not contend with guest cores on the primary L3 domain.

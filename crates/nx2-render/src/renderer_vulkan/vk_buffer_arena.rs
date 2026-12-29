@@ -567,9 +567,7 @@ impl ArenaPlayer {
                 continue;
             }
             let b = self.bound_vertices[idx];
-            if run_len != 0
-                && (slot != run_first + run_len as u32 || b.extended != run_extended)
-            {
+            if run_len != 0 && (slot != run_first + run_len as u32 || b.extended != run_extended) {
                 flush_run(
                     self,
                     scheduler,

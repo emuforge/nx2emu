@@ -280,11 +280,7 @@ impl Cache {
                 (start + shared.outside, shared.atomic - shared.outside, "jit_shared_outside"),
                 (start + shared.atomic, shared.ticks - shared.atomic, "jit_shared_atomic"),
                 (start + shared.ticks, shared.look_up - shared.ticks, "jit_shared_ticks"),
-                (
-                    start + shared.look_up,
-                    shared.rsqrte_lut - shared.look_up,
-                    "jit_shared_look_up",
-                ),
+                (start + shared.look_up, shared.rsqrte_lut - shared.look_up, "jit_shared_look_up"),
             ];
             for (addr, len, name) in stubs {
                 let _ = writeln!(w, "{addr:x} {len:x} {name}");
@@ -512,8 +508,7 @@ impl Cache {
             let nsteps = trace.steps.len();
             let _ = writeln!(w, "{code:x} {:x} jit_{kind}_0x{pc:x}_n{nsteps}", made.code.len());
             if !made.far.is_empty() {
-                let _ =
-                    writeln!(w, "{far_code:x} {:x} jit_far_0x{pc:x}_n{nsteps}", made.far.len());
+                let _ = writeln!(w, "{far_code:x} {:x} jit_far_0x{pc:x}_n{nsteps}", made.far.len());
             }
             if state.made.len() & 255 == 0 {
                 let _ = w.flush();

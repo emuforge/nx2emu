@@ -1423,9 +1423,9 @@ unsafe fn copy_in_if_changed(at: *mut u8, data: &[u8]) -> bool {
             true
         }
         16 if (at as usize) & 15 == 0 => {
+            let mask: u32;
             // SAFETY: `at` is 16-byte aligned in guest memory and `from` has 16 bytes.
             // Aligned 16-byte SSE2 loads/stores preserve 8-byte atomicity on x86-64 WB memory.
-            let mask: u32;
             unsafe {
                 asm!(
                     "movdqa {g}, [{at}]",

@@ -96,11 +96,27 @@ fn written_gpr_mask(op: Op, word: u32) -> u32 {
         | Op::LdStSimdUnscaled
         | Op::LdStSimdReg
         | Op::LdStSimdUnsigned => 0,
-        Op::B => if bit(word, 31) { 1u32 << 30 } else { 0 },
-        Op::BranchReg => if bits(word, 21, 2) == 1 { 1u32 << 30 } else { 0 },
+        Op::B => {
+            if bit(word, 31) {
+                1u32 << 30
+            } else {
+                0
+            }
+        }
+        Op::BranchReg => {
+            if bits(word, 21, 2) == 1 {
+                1u32 << 30
+            } else {
+                0
+            }
+        }
         Op::Svc | Op::Brk => u32::MAX,
         Op::LdStUnsigned | Op::LdStUnscaled | Op::LdStReg => {
-            if bits(word, 22, 2) != 0 { reg_bit(rd) } else { 0 }
+            if bits(word, 22, 2) != 0 {
+                reg_bit(rd)
+            } else {
+                0
+            }
         }
         Op::Pair => {
             let load = bit(word, 22);
@@ -108,7 +124,13 @@ fn written_gpr_mask(op: Op, word: u32) -> u32 {
             (if load { reg_bit(rd) | reg_bit(rt2) } else { 0 })
                 | (if writeback { reg_bit(rn) } else { 0 })
         }
-        Op::PairSimd => if bits(word, 23, 2) != 2 { reg_bit(rn) } else { 0 },
+        Op::PairSimd => {
+            if bits(word, 23, 2) != 2 {
+                reg_bit(rn)
+            } else {
+                0
+            }
+        }
         Op::LdStIndexed | Op::Ldra => reg_bit(rd) | reg_bit(rn),
         Op::LdStSimdIndexed | Op::Structures | Op::StructureElement | Op::Stg | Op::Stgp => {
             reg_bit(rn)
@@ -260,7 +282,8 @@ impl Trace {
                         link = Some(next);
                         known_gpr[30] = Some(next);
                     }
-                    let end = known(target) || i32::try_from(target.wrapping_sub(pc) as i64).is_err();
+                    let end =
+                        known(target) || i32::try_from(target.wrapping_sub(pc) as i64).is_err();
                     trace.steps.push(step);
                     if end {
                         at = target;
@@ -298,7 +321,8 @@ impl Trace {
                         link = Some(next);
                         known_gpr[30] = Some(next);
                     }
-                    let end = known(target) || i32::try_from(target.wrapping_sub(pc) as i64).is_err();
+                    let end =
+                        known(target) || i32::try_from(target.wrapping_sub(pc) as i64).is_err();
                     trace.steps.push(step);
                     if end {
                         at = target;
