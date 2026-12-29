@@ -833,8 +833,11 @@ impl Block {
                 self.is_now(to, d, size);
             }
             Op::Fcmp => {
-                self.arithmetic(op, word);
-                if bits(word, 22, 2) == 3 {
+                let half = bits(word, 22, 2) == 3;
+                if half || !self.around.fast_fp {
+                    self.arithmetic(op, word);
+                }
+                if half {
                     self.compare_half(word);
                 } else {
                     self.compare(word, f);
@@ -1051,10 +1054,14 @@ impl Block {
                 | Op::FsubScalar
                 | Op::FmulScalar
                 | Op::FdivScalar
+                | Op::FsqrtScalar
                 | Op::FmaddScalar => bits(word, 22, 2) != 3,
-                Op::Fadd | Op::Fsub | Op::Fmul | Op::Fmla | Op::Fmls => {
+                Op::Fcvt => bits(word, 22, 2) != 3 && bits(word, 15, 2) != 3,
+                Op::CvtfInt => !(bit(word, 16) && bit(word, 31)),
+                Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fmla | Op::Fmls => {
                     bit(word, 21) && bit(word, 30)
                 }
+                Op::Fsqrt => !bit(word, 20) && bit(word, 30),
                 Op::FmulElement | Op::FmlaFmlsElement => {
                     bit(word, 23) && !bit(word, 28) && bit(word, 30)
                 }
@@ -1349,6 +1356,13 @@ impl Block {
                     self.set_number(d, 0, 4);
                     return;
                 }
+                if fast_fp_direct {
+                    let a = self.read(0, n, f.size(), true);
+                    let to = self.hold_vector(d, false);
+                    self.three(scalar, 0x51, to, a, a); // VSQRTSS/VSQRTSD (preserves upper zeros of `a`)
+                    self.is_now(to, d, f.size());
+                    return;
+                }
                 self.number_of(0, n, f);
                 self.sse(scalar, false, 0x0f51, 0, 0);
                 self.check_number(f);
@@ -1405,6 +1419,19 @@ impl Block {
                     self.set_number(d, 0, if to_kind == 1 { 8 } else { 4 });
                     return;
                 }
+                if fast_fp_direct {
+                    let a = self.read(1, n, f.size(), false);
+                    let to = self.hold_vector(d, false);
+                    if to != a {
+                        self.sse(0, false, 0x0f57, to, to);
+                        self.sse(scalar, false, 0x0f5a, to, a);
+                    } else {
+                        self.sse(0, false, 0x0f57, 0, 0);
+                        self.three(scalar, 0x5a, to, 0, a);
+                    }
+                    self.is_now(to, d, if f == Double { 4 } else { 8 });
+                    return;
+                }
                 self.number_of(1, n, f);
                 self.sse(0, false, 0x0f57, 0, 0);
                 self.sse(scalar, false, 0x0f5a, 0, 1);
@@ -1420,6 +1447,13 @@ impl Block {
                 } else if bit(word, 16) {
                     self.mov(false, RAX, from);
                     (from, long) = (RAX, true);
+                }
+                if fast_fp_direct {
+                    let to = self.hold_vector(d, false);
+                    self.sse(0, false, 0x0f57, to, to);
+                    self.sse(scalar, long, 0x0f2a, to, from);
+                    self.is_now(to, d, f.size());
+                    return;
                 }
                 self.sse(0, false, 0x0f57, 0, 0);
                 self.sse(scalar, long, 0x0f2a, 0, from);
@@ -1745,19 +1779,14 @@ impl Block {
             Op::FaddPair | Op::FmaxPair | Op::FmaxnmPair | Op::FminPair | Op::FminnmPair
         );
         let fused = matches!(op, Op::Fmla | Op::Fmls | Op::FmlaFmlsElement);
+        let fast_direct_vec = self.around.fast_fp && size == 16 && !pairs;
         // These need both in registers that they can change.
         let copies = pairs
             || matches!(
                 op,
-                Op::Fdiv
-                    | Op::Fsqrt
-                    | Op::Fmax
-                    | Op::Fmaxnm
-                    | Op::Fmin
-                    | Op::Fminnm
-                    | Op::Fmulx
-                    | Op::FmulxElement
-            );
+                Op::Fmax | Op::Fmaxnm | Op::Fmin | Op::Fminnm | Op::Fmulx | Op::FmulxElement
+            )
+            || (!fast_direct_vec && matches!(op, Op::Fdiv | Op::Fsqrt));
         let (mut a, mut b) = (0, 1);
         if copies {
             self.get(0, n, 0, size);
@@ -1781,7 +1810,7 @@ impl Block {
             }
         } else if copies {
             self.get(1, m, 0, size);
-        } else {
+        } else if op != Op::Fsqrt {
             b = self.read(1, m, size, true);
         }
         let op = match op {
@@ -1809,14 +1838,21 @@ impl Block {
                     self.is_now(to, d, 16);
                     return true;
                 }
-                Op::Fadd | Op::Fsub | Op::Fmul | Op::FmulElement => {
+                Op::Fadd | Op::Fsub | Op::Fmul | Op::FmulElement | Op::Fdiv => {
                     let opcode = match op {
                         Op::Fadd => 0x58,
                         Op::Fsub => 0x5c,
+                        Op::Fdiv => 0x5e,
                         _ => 0x59,
                     };
                     let to = self.hold_vector(d, false);
                     self.three(vector, opcode, to, a, b);
+                    self.is_now(to, d, 16);
+                    return true;
+                }
+                Op::Fsqrt => {
+                    let to = self.hold_vector(d, false);
+                    self.sse(vector, false, 0x0f51, to, a);
                     self.is_now(to, d, 16);
                     return true;
                 }

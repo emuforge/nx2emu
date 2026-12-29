@@ -46,11 +46,11 @@ pub const WORD_SCRATCH: usize = 7;
 /// Optional pointer to a pinned [`crate::tsc::FastClock`] for inline `rdtsc` `CNTPCT_EL0` reads.
 pub const WORD_FAST_CLOCK: usize = 8;
 /// Number of intra-block / loop-invariant software-TLB cache slots.
-pub const TLB_SLOTS: usize = 4;
+pub const TLB_SLOTS: usize = 6;
 /// Words per software-TLB slot: `[vbase, host_paddr, limit]`.
 pub const TLB_STRIDE: usize = 3;
 /// Software-TLB cache (`TLB_SLOTS` consecutive `(vbase, host_paddr, limit)` triples), placed in
-/// words `9..21` so every slot word fits in an `i8` `disp8` offset from `R15`.
+/// words `9..27` so every slot word fits in an `i8` `disp8` offset from `R15`.
 pub const WORD_TLB_BASE: usize = 9;
 /// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign,
 /// infinity (above which are NaNs), and the smallest normal number. Then for one 64-bit number:
@@ -2064,9 +2064,9 @@ impl Block {
                 .or_else(|| self.cached_tlb.iter().position(Option::is_none))
                 .or_else(|| {
                     (0..TLB_SLOTS).find_map(|k| {
-                        let idx = (usize::from(self.tlb_next) + k) & (TLB_SLOTS - 1);
+                        let idx = (usize::from(self.tlb_next) + k) % TLB_SLOTS;
                         if self.cached_tlb[idx].is_none_or(|c| c.loop_limit.is_none()) {
-                            self.tlb_next = (idx as u8).wrapping_add(1);
+                            self.tlb_next = ((idx + 1) % TLB_SLOTS) as u8;
                             Some(idx)
                         } else {
                             None
