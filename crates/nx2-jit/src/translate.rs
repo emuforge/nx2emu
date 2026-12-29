@@ -33,22 +33,31 @@ pub const WORD_BUDGET: usize = 0;
 pub const WORD_STACK: usize = 1;
 /// MXCSR for generated code, and the host's behind it.
 pub const WORD_MXCSR: usize = 2;
-/// What an atomic access is done with: the core, and a function, which is an [`Atomic`].
-pub const WORD_CORE: usize = 4;
-pub const WORD_ATOMIC: usize = 5;
-/// The versions of [`nx2_mem::Version`].
-pub const WORD_VERSIONS: usize = 6;
-/// What the interpreter's arithmetic is done with: a function, which is an [`Outside`], and its counts.
-pub const WORD_ARITHMETIC: usize = 7;
-pub const WORD_COUNTS: usize = 8;
-/// Reads the guest counter ticks, which is a [`Ticks`].
-pub const WORD_TICKS: usize = 9;
+/// The guest's flags while generated code runs, as LAHF and SETO give them: N, Z, C and V are bits 15, 14, 8 and 0, and the
+/// others are anything. The context gets them when it leaves, and for the interpreter's arithmetic.
+pub const WORD_FLAGS: usize = 4;
+const FLAG_BITS: u32 = 0xc101;
+/// Pointer to `AddressSpace::fast_table()` (`*const AtomicU64`) for inline 4 KiB software-TLB lookups.
+pub const WORD_FAST_TABLE: usize = 5;
+/// Mask `0x0000_00ff_ffff_f000` for extracting the 4 KiB-aligned guest physical page from `fast_table`.
+pub const WORD_PADDR_MASK: usize = 6;
+/// Scratch slot used by inline atomic exchanges to preserve `VERSION` / resolved physical offset.
+pub const WORD_SCRATCH: usize = 7;
+/// Optional pointer to a pinned [`crate::tsc::FastClock`] for inline `rdtsc` `CNTPCT_EL0` reads.
+pub const WORD_FAST_CLOCK: usize = 8;
+/// Number of intra-block / loop-invariant software-TLB cache slots.
+pub const TLB_SLOTS: usize = 4;
+/// Words per software-TLB slot: `[vbase, host_paddr, limit]`.
+pub const TLB_STRIDE: usize = 3;
+/// Software-TLB cache (`TLB_SLOTS` consecutive `(vbase, host_paddr, limit)` triples), placed in
+/// words `9..21` so every slot word fits in an `i8` `disp8` offset from `R15`.
+pub const WORD_TLB_BASE: usize = 9;
 /// Numbers for the check of results, first for lanes of 32 bits and then of 64: all bits but the sign,
 /// infinity (above which are NaNs), and the smallest normal number. Then for one 64-bit number:
 /// infinity and the smallest normal number, both shifted left by one bit. Finally 1.0 in 32 and 64 bits
 /// for flushing denormal winners of FMAX/FMIN under DAZ/FTZ.
-/// Must stay at `10..28` so every entry fits in an `i8` `disp8` offset from `R15`.
-pub const WORD_NUMBERS: usize = 10;
+/// Words `21..=31` (`+0..=+10`, used by `with_table`) all fit in an `i8` `disp8` offset from `R15`.
+pub const WORD_NUMBERS: usize = WORD_TLB_BASE + TLB_STRIDE * TLB_SLOTS;
 pub const NUMBERS: [u64; 18] = {
     let (all, inf, least, one) = (0x7fff_ffff, 0x7f80_0000, 0x0080_0000, 0x3f80_0000);
     let (all_64, inf_64, least_64, one_64) =
@@ -74,26 +83,18 @@ pub const NUMBERS: [u64; 18] = {
         one_64,
     ]
 };
-/// The guest's flags while generated code runs, as LAHF and SETO give them: N, Z, C and V are bits 15, 14, 8 and 0, and the
-/// others are anything. The context gets them when it leaves, and for the interpreter's arithmetic.
-pub const WORD_FLAGS: usize = 28;
-const FLAG_BITS: u32 = 0xc101;
-/// Pointer to `AddressSpace::fast_table()` (`*const AtomicU64`) for inline 4 KiB software-TLB lookups.
-pub const WORD_FAST_TABLE: usize = 29;
-/// Mask `0x0000_00ff_ffff_f000` for extracting the 4 KiB-aligned guest physical page from `fast_table`.
-pub const WORD_PADDR_MASK: usize = 30;
-/// Scratch slot used by inline atomic exchanges to preserve `VERSION` / resolved physical offset.
-pub const WORD_SCRATCH: usize = 31;
-/// Optional pointer to a pinned [`crate::tsc::FastClock`] for inline `rdtsc` `CNTPCT_EL0` reads.
-pub const WORD_FAST_CLOCK: usize = 32;
-/// Number of intra-block / loop-invariant software-TLB cache slots.
-pub const TLB_SLOTS: usize = 4;
-/// Words per software-TLB slot: `[vbase, paddr, limit]`.
-pub const TLB_STRIDE: usize = 3;
-/// Software-TLB cache (`TLB_SLOTS` consecutive `(vbase, paddr, limit)` triples).
-pub const WORD_TLB_BASE: usize = 34;
+/// What an atomic access is done with: the core, and a function, which is an [`Atomic`].
+pub const WORD_CORE: usize = WORD_NUMBERS + NUMBERS.len();
+pub const WORD_ATOMIC: usize = WORD_CORE + 1;
+/// The versions of [`nx2_mem::Version`].
+pub const WORD_VERSIONS: usize = WORD_CORE + 2;
+/// What the interpreter's arithmetic is done with: a function, which is an [`Outside`], and its counts.
+pub const WORD_ARITHMETIC: usize = WORD_CORE + 3;
+pub const WORD_COUNTS: usize = WORD_CORE + 4;
+/// Reads the guest counter ticks, which is a [`Ticks`].
+pub const WORD_TICKS: usize = WORD_CORE + 5;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = WORD_TLB_BASE + TLB_STRIDE * TLB_SLOTS;
+pub const WORD_ENTRIES: usize = WORD_TICKS + 1;
 pub const ENTRIES: usize = 0x4_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -774,8 +775,31 @@ pub fn shared() -> Shared {
         code.extend([0x5e, 0x5f, 0xc3]); // POP RSI, POP RDI, RET
         start
     };
-    // As in `look_up`: MOV EAX, EDX, SHL and AND EAX, CMP RDX, JNE, and JMP.
+    // Return-stack mismatch from `go_back()`: check 1-2 frames deeper on the host stack so a
+    // single unmatched call or frame skip self-heals the host RSB instead of poisoning every
+    // subsequent `RET` for the rest of the slice, then fall back to the `WORD_ENTRIES` table.
     let look_up = code.len();
+    // Depth 1: if RSP + 32 < [R15 + WORD_STACK] && [RSP + 24] == RDX => ADD RSP, 16; RET 8
+    code.extend([0x48, 0x8d, 0x44, 0x24, 0x20]); // LEA RAX, [RSP + 32]
+    table(&mut code, &[0x49, 0x3b, 0x87], WORD_STACK); // CMP RAX, [R15 + WORD_STACK]
+    code.extend([0x73, 0]); // JAE .hash
+    let jae_d1 = code.len() - 1;
+    code.extend([0x48, 0x3b, 0x54, 0x24, 0x18]); // CMP RDX, [RSP + 24]
+    code.extend([0x75, 7]); // JNE +7 (over ADD RSP, 16; RET 8)
+    code.extend([0x48, 0x83, 0xc4, 0x10, 0xc2, 0x08, 0x00]); // ADD RSP, 16; RET 8
+    // Depth 2: if RSP + 48 < [R15 + WORD_STACK] && [RSP + 40] == RDX => ADD RSP, 32; RET 8
+    code.extend([0x48, 0x8d, 0x44, 0x24, 0x30]); // LEA RAX, [RSP + 48]
+    table(&mut code, &[0x49, 0x3b, 0x87], WORD_STACK); // CMP RAX, [R15 + WORD_STACK]
+    code.extend([0x73, 0]); // JAE .hash
+    let jae_d2 = code.len() - 1;
+    code.extend([0x48, 0x3b, 0x54, 0x24, 0x28]); // CMP RDX, [RSP + 40]
+    code.extend([0x75, 7]); // JNE +7
+    code.extend([0x48, 0x83, 0xc4, 0x20, 0xc2, 0x08, 0x00]); // ADD RSP, 32; RET 8
+    let hash_start = code.len();
+    for patch in [jae_d1, jae_d2] {
+        code[patch] = u8::try_from(hash_start - (patch + 1)).expect("short jump fits rel8");
+    }
+    // As in `look_up`: MOV EAX, EDX, SHL and AND EAX, CMP RDX, JNE, and JMP.
     code.extend([0x8b, 0xc2, 0xc1, 0xe0, 2, 0x25]);
     code.extend((16 * ENTRIES as u32 - 16).to_le_bytes());
     let entry = Block::table(WORD_ENTRIES).offset;
@@ -1198,6 +1222,7 @@ impl Block {
                 self.code.len() as i64
             };
             self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false);
+            self.rr(true, 0x03, RAX, RSI); // ADD RAX, RSI -> host_paddr = RSI + paddr
             if refill.update_slot {
                 self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
                 self.rm(
@@ -1228,7 +1253,7 @@ impl Block {
                     );
                 }
             }
-            self.rr(true, 0x0b, RCX, RAX);
+            self.rr(true, 0x03, RCX, RAX); // ADD RCX, RAX -> host_addr = RSI + paddr + page_off
             self.byte(0xe9); // JMP rejoin
             self.distance(refill.rejoin);
             let perm_reason = if refill.is_write { 4u64 } else { 3u64 };
@@ -1244,7 +1269,7 @@ impl Block {
             jmp_common.push(self.code.len());
             if let Some(fc) = from_cross {
                 patch_far(&mut self.asm.code, fc);
-                self.emit_cross_page_fast_path(refill.is_write, refill.rejoin);
+                self.emit_cross_page_fast_path(refill.is_write, refill.rejoin, true);
                 self.number(RAX, EXIT_SOFT_FAULT | (2 << 8));
                 self.code.extend([0xe9, 0, 0, 0, 0]);
                 jmp_common.push(self.code.len());
@@ -1273,7 +1298,7 @@ impl Block {
             jmp_common.push(self.code.len());
             if let Some(fc) = miss.from_cross {
                 self.arrive(fc);
-                self.emit_cross_page_fast_path(miss.is_write, miss.rejoin);
+                self.emit_cross_page_fast_path(miss.is_write, miss.rejoin, false);
                 self.number(RAX, EXIT_SOFT_FAULT | (2 << 8));
                 self.code.extend([0xe9, 0, 0, 0, 0]);
                 jmp_common.push(self.code.len());
@@ -1448,7 +1473,7 @@ impl Block {
     /// physical pages (`paddr1 == paddr0 + 4096`), computes `RCX = paddr0 | (ea & 0xfff)` and
     /// jumps straight back to `rejoin` without exiting to the interpreter. Otherwise falls through
     /// to the `EXIT_SOFT_FAULT` miss tail.
-    fn emit_cross_page_fast_path(&mut self, is_write: bool, rejoin: i64) {
+    fn emit_cross_page_fast_path(&mut self, is_write: bool, rejoin: i64, add_rsi: bool) {
         let mut misses = Vec::with_capacity(4);
         // Ensure `page + 1 < (1 << (ADDRESS_BITS - 12))`.
         self.ri(true, 7, RDX, (1 << (ADDRESS_BITS - 12)) - 1); // CMP RDX, max_page - 1
@@ -1484,6 +1509,9 @@ impl Block {
         self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNE fallthrough
         misses.push(self.code.len());
         self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX (RCX already holds ea & 0xfff)
+        if add_rsi {
+            self.rr(true, 0x03, RCX, RSI); // ADD RCX, RSI -> host address
+        }
         self.byte(0xe9); // JMP rejoin
         self.distance(rejoin);
         let miss_here = self.code.len();
@@ -1572,7 +1600,7 @@ impl Block {
                 RCX,
                 Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx + 1),
                 false,
-            ); // ADD RCX, [PADDR]
+            ); // ADD RCX, [HOST_PADDR] -> direct host pointer in RCX
             let rejoin = self.here();
             self.tlb_refills.push(TlbRefill {
                 from,
@@ -1589,7 +1617,7 @@ impl Block {
                 pc: self.pc,
                 left: self.length - self.now,
             });
-            return Address { base: RSI, index: Some((RCX, 0)), offset: 0 };
+            return Address { base: RCX, index: None, offset: 0 };
         }
         // 1. Compute 64-bit guest EA into RCX without modifying flags or ea_base.
         if offset == 0 {
@@ -1659,11 +1687,12 @@ impl Block {
                 Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx),
                 false,
             );
+            self.lea(true, RDX, Address { base: RSI, index: Some((RAX, 0)), offset: 0 });
             self.rm(
                 0,
                 true,
                 0x89,
-                RAX,
+                RDX,
                 Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx + 1),
                 false,
             );

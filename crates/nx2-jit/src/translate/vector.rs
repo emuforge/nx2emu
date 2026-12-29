@@ -1696,8 +1696,20 @@ impl Block {
     /// Multiplies `reg` by 1.0 in place (`VMULPS` or `VMULPD`) to flush denormals under DAZ/FTZ.
     fn flush_denormals(&mut self, reg: Reg, double: bool) {
         let (pp, word) = if double { (1, WORD_NUMBERS + 16) } else { (0, WORD_NUMBERS + 14) };
-        let offset = i8::try_from(Self::table(word).offset).expect("the numbers are near") as u8;
-        self.code.extend([0xc4, 0xc1, (!reg & 15) << 3 | pp, 0x59, 0x47 | (reg & 7) << 3, offset]);
+        let offset = Self::table(word).offset;
+        if let Ok(disp8) = i8::try_from(offset) {
+            self.code.extend([
+                0xc4,
+                0xc1,
+                (!reg & 15) << 3 | pp,
+                0x59,
+                0x47 | (reg & 7) << 3,
+                disp8 as u8,
+            ]);
+        } else {
+            self.code.extend([0xc4, 0xc1, (!reg & 15) << 3 | pp, 0x59, 0x87 | (reg & 7) << 3]);
+            self.code.extend(offset.to_le_bytes());
+        }
     }
 
     /// `FRSQRTE` and `FRECPE` for single and double precision, scalar and vector.
