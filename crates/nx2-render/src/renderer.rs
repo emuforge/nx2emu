@@ -395,6 +395,8 @@ impl ReadBack for Reader {
     /// the renderer's lock for the first only.
     fn read_back(&self, page: PAddr) {
         let Some(renderer) = self.0.upgrade() else { return };
+        let prof = nx2_gpu::perf_counters::enabled();
+        let t_lock = prof.then(std::time::Instant::now);
         let mut last = None;
         let mut inner = lock(&renderer);
         let rasterizer = &mut inner.renderer.rasterizer;
@@ -422,10 +424,22 @@ impl ReadBack for Reader {
             }
             last = last.max(rasterizer.submit_read(area.start_address, size));
         });
+        if let Some(t) = t_lock
+            && drained
+        {
+            nx2_gpu::perf_counters::WAITS.read_back_calls.inc();
+            nx2_gpu::perf_counters::WAITS.read_back_lock_us.add(t.elapsed().as_micros() as u64);
+        }
         if let Some(tick) = last {
             let card = Arc::clone(rasterizer.scheduler.get_master_semaphore());
             drop(inner);
+            let t_gpu = prof.then(std::time::Instant::now);
             card.wait(tick);
+            if let Some(t) = t_gpu {
+                nx2_gpu::perf_counters::WAITS
+                    .read_back_gpu_wait_us
+                    .add(t.elapsed().as_micros() as u64);
+            }
             let mut inner = lock(&renderer);
             inner.renderer.rasterizer.land_reads_unlent(tick);
         }

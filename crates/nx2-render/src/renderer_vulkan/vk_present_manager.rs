@@ -82,7 +82,13 @@ impl PresentManager {
         let frame = self.free_queue.pop_front().expect("a free presentation frame");
 
         // Wait for the presentation to be finished so all frame resources are free
-        scheduler.wait(state_tracker, self.frames[frame].present_done);
+        let done = self.frames[frame].present_done;
+        let t_wait = nx2_gpu::perf_counters::enabled().then(std::time::Instant::now);
+        scheduler.wait(state_tracker, done);
+        if let Some(t) = t_wait {
+            nx2_gpu::perf_counters::WAITS.present_wait_cnt.inc();
+            nx2_gpu::perf_counters::WAITS.present_wait_us.add(t.elapsed().as_micros() as u64);
+        }
         frame
     }
 

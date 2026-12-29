@@ -397,6 +397,28 @@ def print_prof_summary(prof, windows):
             f"follower: draws_blocked={ms('fol_eng_us'):.1f}({w.get('fol_eng_cnt',0)//secs}/s) "
             f"render_idle={ms('fol_ren_us'):.1f}({w.get('fol_ren_cnt',0)//secs}/s)"
         )
+        print(
+            f"                sync: read_back={w.get('rb_cnt',0)//secs}/s "
+            f"(lock={ms('rb_lock_us'):.1f} gpu={ms('rb_gpu_us'):.1f}) | "
+            f"qflush={w.get('qf_cnt',0)//secs}/s ({ms('qf_wait_us'):.1f}) | "
+            f"pres_wait={w.get('pw_cnt',0)//secs}/s ({ms('pw_us'):.1f})"
+        )
+    if "kernel" in prof:
+        k = prof["kernel"]
+        secs = max(1, windows.get("kernel", 1))
+        kms = lambda key: k.get(key, 0) / 1000.0 / secs
+        print(
+            f"  Kernel core 0 (ms/s): idle={kms('c0_idle_us'):.1f}({k.get('c0_idle_cnt',0)//secs}/s) "
+            f"lock={kms('c0_lock_us'):.1f} svc={k.get('c0_svc',0)//secs}/s preempt={k.get('c0_preempt',0)//secs}/s"
+        )
+        print(
+            f"    thread waits (ms/s): obj={kms('w_obj_us'):.1f}({k.get('w_obj_cnt',0)//secs}/s) "
+            f"key={kms('w_key_us'):.1f}({k.get('w_key_cnt',0)//secs}/s) "
+            f"time={kms('w_time_us'):.1f}({k.get('w_time_cnt',0)//secs}/s) "
+            f"lock={kms('w_lock_us'):.1f}({k.get('w_lock_cnt',0)//secs}/s) "
+            f"addr={kms('w_addr_us'):.1f}({k.get('w_addr_cnt',0)//secs}/s) "
+            f"ans={kms('w_ans_us'):.1f}({k.get('w_ans_cnt',0)//secs}/s)"
+        )
     if "dyn_top" in prof:
         top = sorted(prof["dyn_top"].items(), key=lambda kv: kv[1], reverse=True)[:6]
         print("  DynamicState top dirty bits:", ", ".join(f"{k}={v}" for k, v in top))

@@ -1,8 +1,9 @@
 //! The state that all cores share, and what a core does with it.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::{Cpu, Exit};
 
@@ -11,8 +12,124 @@ use crate::events::Events;
 use crate::memories::Memories;
 use crate::process::Process;
 use crate::sessions::Sessions;
-use crate::threads::{ThreadId, Threads};
+use crate::threads::{On, ThreadId, Threads};
 use crate::{CORES, Config, Stopped};
+
+struct KernelProf {
+    c0_idle_us: AtomicU64,
+    c0_idle_cnt: AtomicU64,
+    c0_lock_us: AtomicU64,
+    c0_svc: AtomicU64,
+    c0_preempt: AtomicU64,
+    c0_w_time_us: AtomicU64,
+    c0_w_time_cnt: AtomicU64,
+    c0_w_obj_us: AtomicU64,
+    c0_w_obj_cnt: AtomicU64,
+    c0_w_lock_us: AtomicU64,
+    c0_w_lock_cnt: AtomicU64,
+    c0_w_key_us: AtomicU64,
+    c0_w_key_cnt: AtomicU64,
+    c0_w_addr_us: AtomicU64,
+    c0_w_addr_cnt: AtomicU64,
+    c0_w_ans_us: AtomicU64,
+    c0_w_ans_cnt: AtomicU64,
+    last_flush_ms: AtomicU64,
+}
+
+impl KernelProf {
+    const fn new() -> Self {
+        Self {
+            c0_idle_us: AtomicU64::new(0),
+            c0_idle_cnt: AtomicU64::new(0),
+            c0_lock_us: AtomicU64::new(0),
+            c0_svc: AtomicU64::new(0),
+            c0_preempt: AtomicU64::new(0),
+            c0_w_time_us: AtomicU64::new(0),
+            c0_w_time_cnt: AtomicU64::new(0),
+            c0_w_obj_us: AtomicU64::new(0),
+            c0_w_obj_cnt: AtomicU64::new(0),
+            c0_w_lock_us: AtomicU64::new(0),
+            c0_w_lock_cnt: AtomicU64::new(0),
+            c0_w_key_us: AtomicU64::new(0),
+            c0_w_key_cnt: AtomicU64::new(0),
+            c0_w_addr_us: AtomicU64::new(0),
+            c0_w_addr_cnt: AtomicU64::new(0),
+            c0_w_ans_us: AtomicU64::new(0),
+            c0_w_ans_cnt: AtomicU64::new(0),
+            last_flush_ms: AtomicU64::new(0),
+        }
+    }
+}
+
+static KERNEL_PROF: KernelProf = KernelProf::new();
+static KERNEL_PROF_ENABLED: OnceLock<bool> = OnceLock::new();
+static KERNEL_PROF_START: OnceLock<Instant> = OnceLock::new();
+
+#[inline]
+pub(crate) fn profile_enabled() -> bool {
+    *KERNEL_PROF_ENABLED.get_or_init(|| {
+        std::env::var("NX2EMU_GPU_PROFILE")
+            .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
+    })
+}
+
+pub(crate) fn note_core0_wait_finished(on: &On, us: u64) {
+    let (us_ctr, cnt_ctr) = match on {
+        On::Time => (&KERNEL_PROF.c0_w_time_us, &KERNEL_PROF.c0_w_time_cnt),
+        On::Objects(_) => (&KERNEL_PROF.c0_w_obj_us, &KERNEL_PROF.c0_w_obj_cnt),
+        On::Lock { .. } => (&KERNEL_PROF.c0_w_lock_us, &KERNEL_PROF.c0_w_lock_cnt),
+        On::Key { .. } => (&KERNEL_PROF.c0_w_key_us, &KERNEL_PROF.c0_w_key_cnt),
+        On::Address(_) => (&KERNEL_PROF.c0_w_addr_us, &KERNEL_PROF.c0_w_addr_cnt),
+        On::Answer(_) | On::Pause(_) => (&KERNEL_PROF.c0_w_ans_us, &KERNEL_PROF.c0_w_ans_cnt),
+    };
+    us_ctr.fetch_add(us, Ordering::Relaxed);
+    cnt_ctr.fetch_add(1, Ordering::Relaxed);
+}
+
+fn maybe_flush_kernel_prof() {
+    let start = KERNEL_PROF_START.get_or_init(Instant::now);
+    let up_ms = start.elapsed().as_millis() as u64;
+    let last = KERNEL_PROF.last_flush_ms.load(Ordering::Relaxed);
+    if up_ms.saturating_sub(last) < 1000 {
+        return;
+    }
+    if KERNEL_PROF
+        .last_flush_ms
+        .compare_exchange(last, up_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
+    eprintln!(
+        "[NX2_PROF epoch_ms={epoch_ms} up_ms={up_ms}] kernel \
+         c0_idle_us={} c0_idle_cnt={} c0_lock_us={} c0_svc={} c0_preempt={} \
+         w_time_us={} w_time_cnt={} w_obj_us={} w_obj_cnt={} \
+         w_lock_us={} w_lock_cnt={} w_key_us={} w_key_cnt={} \
+         w_addr_us={} w_addr_cnt={} w_ans_us={} w_ans_cnt={}",
+        take(&KERNEL_PROF.c0_idle_us),
+        take(&KERNEL_PROF.c0_idle_cnt),
+        take(&KERNEL_PROF.c0_lock_us),
+        take(&KERNEL_PROF.c0_svc),
+        take(&KERNEL_PROF.c0_preempt),
+        take(&KERNEL_PROF.c0_w_time_us),
+        take(&KERNEL_PROF.c0_w_time_cnt),
+        take(&KERNEL_PROF.c0_w_obj_us),
+        take(&KERNEL_PROF.c0_w_obj_cnt),
+        take(&KERNEL_PROF.c0_w_lock_us),
+        take(&KERNEL_PROF.c0_w_lock_cnt),
+        take(&KERNEL_PROF.c0_w_key_us),
+        take(&KERNEL_PROF.c0_w_key_cnt),
+        take(&KERNEL_PROF.c0_w_addr_us),
+        take(&KERNEL_PROF.c0_w_addr_cnt),
+        take(&KERNEL_PROF.c0_w_ans_us),
+        take(&KERNEL_PROF.c0_w_ans_cnt),
+    );
+}
 
 /// How many instructions a core runs before it looks whether something else is due.
 /// Event wakeups, priority changes, and thread pauses signal `halts[core]` immediately (checked
@@ -147,6 +264,7 @@ pub fn run_core(
     stop: &AtomicBool,
 ) {
     nx2_types::affinity::pin_cpu_core(core);
+    let prof_c0 = core == 0 && profile_enabled();
     let mut m = lock(machine);
     let mut waited = false;
     while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {
@@ -155,8 +273,18 @@ pub fn run_core(
         let Some(id) = m.threads.schedule(core, now) else {
             let time = m.threads.begin_wait(core, now);
             drop(m);
+            let t_idle = prof_c0.then(Instant::now);
             wake[core].wait(time);
+            if let Some(t) = t_idle {
+                KERNEL_PROF.c0_idle_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                KERNEL_PROF.c0_idle_cnt.fetch_add(1, Ordering::Relaxed);
+                maybe_flush_kernel_prof();
+            }
+            let t_lk = prof_c0.then(Instant::now);
             m = lock(machine);
+            if let Some(t) = t_lk {
+                KERNEL_PROF.c0_lock_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             let ticks = m.config.clock.ticks().saturating_sub(now);
             m.threads.end_wait(core, ticks);
             waited = true;
@@ -171,7 +299,21 @@ pub fn run_core(
         let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
         drop(m);
         let exit = cpu.run(&mut context, BUDGET);
+        let t_lk = prof_c0.then(Instant::now);
         m = lock(machine);
+        if let Some(t) = t_lk {
+            KERNEL_PROF.c0_lock_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+            match exit {
+                Exit::Svc(_) => {
+                    KERNEL_PROF.c0_svc.fetch_add(1, Ordering::Relaxed);
+                }
+                Exit::Preempted => {
+                    KERNEL_PROF.c0_preempt.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            maybe_flush_kernel_prof();
+        }
         m.threads.get_mut(id).context = Some(context);
         if m.threads.get(id).paused {
             m.threads.wake_pause_waiters(id);

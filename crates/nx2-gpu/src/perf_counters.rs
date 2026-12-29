@@ -377,6 +377,20 @@ pub struct WaitsCounters {
     pub follower_render_wait_us: Counter,
     /// Number of `GPURender` waits on `draws`.
     pub follower_render_wait_cnt: Counter,
+    /// Guest CPU `Reader::read_back` invocations that entered the slow path.
+    pub read_back_calls: Counter,
+    /// Time guest CPU spent waiting on host GPU in `Reader::read_back` (`card.wait`, us).
+    pub read_back_gpu_wait_us: Counter,
+    /// Time guest CPU spent holding/acquiring renderer lock in `Reader::read_back` (us).
+    pub read_back_lock_us: Counter,
+    /// `flush_query_results` invocations that waited on GPU fences.
+    pub query_flush_calls: Counter,
+    /// Time `draws` spent in `flush_query_results` waiting for host GPU fences (us).
+    pub query_flush_wait_us: Counter,
+    /// `PresentManager::get_render_frame` waits on previous frame's `present_done` tick.
+    pub present_wait_cnt: Counter,
+    /// Time spent in `PresentManager::get_render_frame` waiting on `present_done` (us).
+    pub present_wait_us: Counter,
 }
 
 impl WaitsCounters {
@@ -396,6 +410,13 @@ impl WaitsCounters {
             follower_engine_wait_cnt: Counter::new(),
             follower_render_wait_us: Counter::new(),
             follower_render_wait_cnt: Counter::new(),
+            read_back_calls: Counter::new(),
+            read_back_gpu_wait_us: Counter::new(),
+            read_back_lock_us: Counter::new(),
+            query_flush_calls: Counter::new(),
+            query_flush_wait_us: Counter::new(),
+            present_wait_cnt: Counter::new(),
+            present_wait_us: Counter::new(),
         }
     }
 }
@@ -607,6 +628,13 @@ fn flush_inner(elapsed_ms: u64) {
     let w_fewc = WAITS.follower_engine_wait_cnt.take();
     let w_frw = WAITS.follower_render_wait_us.take();
     let w_frwc = WAITS.follower_render_wait_cnt.take();
+    let w_rbc = WAITS.read_back_calls.take();
+    let w_rbg = WAITS.read_back_gpu_wait_us.take();
+    let w_rbl = WAITS.read_back_lock_us.take();
+    let w_qfc = WAITS.query_flush_calls.take();
+    let w_qfw = WAITS.query_flush_wait_us.take();
+    let w_pwc = WAITS.present_wait_cnt.take();
+    let w_pw = WAITS.present_wait_us.take();
 
     eprintln!(
         "[NX2_PROF epoch_ms={epoch_ms} up_ms={elapsed_ms}] front \
@@ -620,7 +648,9 @@ fn flush_inner(elapsed_ms: u64) {
          f_list_us={w_fl} f_vdraw_us={w_fvd} f_vgame_us={w_fvg} f_sync_us={w_fs} \
          f_pic_us={w_fp} f_work_us={w_fw} \
          b_both_w_us={w_bbw} b_both_us={w_bb} b_front_w_us={w_bfw} b_front_us={w_bf} \
-         fol_eng_us={w_few} fol_eng_cnt={w_fewc} fol_ren_us={w_frw} fol_ren_cnt={w_frwc}"
+         fol_eng_us={w_few} fol_eng_cnt={w_fewc} fol_ren_us={w_frw} fol_ren_cnt={w_frwc} \
+         rb_cnt={w_rbc} rb_gpu_us={w_rbg} rb_lock_us={w_rbl} \
+         qf_cnt={w_qfc} qf_wait_us={w_qfw} pw_cnt={w_pwc} pw_us={w_pw}"
     );
 
     let mut top_dyn = [(0u64, 0usize); 6];

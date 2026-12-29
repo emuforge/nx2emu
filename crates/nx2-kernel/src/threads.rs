@@ -4,7 +4,7 @@
 //! waits for another core and may run here.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nx2_cpu::{Halt, ThreadContext};
 use nx2_types::{COUNTER_HZ, Id, Table, VAddr};
@@ -94,6 +94,8 @@ pub struct Thread {
     pub on: Option<On>,
     /// When its wait ends, in ticks. The second number keeps the order of those with the same time.
     deadline: Option<(u64, i64)>,
+    /// Start timestamp of the current wait when `NX2EMU_GPU_PROFILE=1` is active (core 0 only).
+    wait_since: Option<Instant>,
     /// Those that wait for a lock of this one.
     waiters: Vec<ThreadId>,
     /// Its next wait for objects ends at once.
@@ -199,6 +201,7 @@ impl Threads {
             base: priority,
             on: None,
             deadline: None,
+            wait_since: None,
             waiters: Vec::new(),
             cancelled: false,
             paused: false,
@@ -285,6 +288,8 @@ impl Threads {
         let deadline = until.map(|until| (until, self.next()));
         let thread = self.get_mut(id);
         (thread.state, thread.deadline) = (State::Waiting, deadline);
+        thread.wait_since =
+            (core == 0 && crate::machine::profile_enabled()).then(Instant::now);
         self.enlist(id, on);
         if let Some(deadline) = deadline {
             self.deadlines.insert(deadline, id);
@@ -355,8 +360,13 @@ impl Threads {
     /// Ends a thread's wait. `values` go into its registers, from X0 on.
     pub fn finish(&mut self, id: ThreadId, values: &[u64]) {
         debug_assert_eq!(self.get(id).state, State::Waiting);
-        self.delist(id);
+        let on = self.delist(id);
         let thread = self.get_mut(id);
+        if let Some(since) = thread.wait_since.take()
+            && let Some(on) = &on
+        {
+            crate::machine::note_core0_wait_finished(on, since.elapsed().as_micros() as u64);
+        }
         let deadline = thread.deadline.take();
         let context = thread.context.as_mut().expect("it is off its core");
         context.x[..values.len()].copy_from_slice(values);

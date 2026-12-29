@@ -9634,10 +9634,15 @@ impl RasterizerVulkan {
         }
         // C++ waits for an operation queued behind the pending report writes, which the fencing thread runs. That thread
         // needs the rasterizer that this one holds, so the fences up to it are waited for and run here.
+        let t_wait = nx2_gpu::perf_counters::enabled().then(std::time::Instant::now);
         self.fence_manager.sync_operation(Operation::Noop);
         FenceManager::signal_fence(self, Operation::Noop);
         self.scheduler.flush_deferred(&mut self.state_tracker);
         FenceManager::wait_pending_fences(self, true);
+        if let Some(t) = t_wait {
+            nx2_gpu::perf_counters::WAITS.query_flush_calls.inc();
+            nx2_gpu::perf_counters::WAITS.query_flush_wait_us.add(t.elapsed().as_micros() as u64);
+        }
     }
 
     pub fn flush_and_invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
