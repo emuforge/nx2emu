@@ -145,7 +145,16 @@ thread_local! {
     static T_DEVICE_WRITE_RING: [Cell<(DAddr, DAddr)>; DEVICE_WRITE_RING_SIZE] =
         const { [const { Cell::new((0, 0)) }; DEVICE_WRITE_RING_SIZE] };
     static T_NO_UNIFORM_KEEPS: Cell<bool> = const { Cell::new(false) };
-    /// Single `const`-initialized TLS `RefCell` for `Delta`.
+    /// `Cell`-based device write ranges and constant-buffer bind masks so `note_device_data_unchecked`,
+    /// `note_bind`, and uniform-delta `take_delta` never pay `RefCell` borrow-flag overhead.
+    static T_DEV_BEGIN: [Cell<DAddr>; Delta::MAX_WRITES] =
+        const { [const { Cell::new(0) }; Delta::MAX_WRITES] };
+    static T_DEV_END: [Cell<DAddr>; Delta::MAX_WRITES] =
+        const { [const { Cell::new(0) }; Delta::MAX_WRITES] };
+    static T_NUM_DEV_WRITES: Cell<u32> = const { Cell::new(0) };
+    static T_BINDS: [Cell<u32>; 5] = const { [const { Cell::new(0) }; 5] };
+    static T_HAS_GPU_WRITES: Cell<bool> = const { Cell::new(false) };
+    /// Single `const`-initialized TLS `RefCell` for full-delta GPU write ranges.
     static G_THREAD_DELTA: RefCell<ThreadDelta> = const { RefCell::new(ThreadDelta::NEW) };
     /// Fast thread-local prefilter for guest RAM ranges referenced by in-flight zero-copy
     /// `GPURender` reads (direct deferred UBOs and deferred indirect handle SSBOs).
@@ -495,34 +504,94 @@ impl Delta {
 /// The upstream reference `TakeDelta` in `nx2_fast_draw.h:366-380` instead of memcpy/memset of all 544 bytes).
 #[inline(always)]
 pub fn take_delta(out: &mut Delta) {
-    G_THREAD_DELTA.with_borrow_mut(|state| {
-        let delta = &mut state.delta;
-        out.binds = delta.binds;
-        let nw = (delta.num_writes as usize).min(Delta::MAX_WRITES);
-        out.num_writes = nw as u32;
-        if nw != 0 {
-            out.write_begin[..nw].copy_from_slice(&delta.write_begin[..nw]);
-            out.write_end[..nw].copy_from_slice(&delta.write_end[..nw]);
+    T_BINDS.with(|binds| {
+        for (dst, src) in out.binds.iter_mut().zip(binds.iter()) {
+            *dst = src.replace(0);
         }
-        let ndw = (delta.num_device_writes as usize).min(Delta::MAX_WRITES);
-        out.num_device_writes = ndw as u32;
-        if ndw != 0 {
-            out.device_begin[..ndw].copy_from_slice(&delta.device_begin[..ndw]);
-            out.device_end[..ndw].copy_from_slice(&delta.device_end[..ndw]);
-        }
-        out.no_uniform_keeps = delta.no_uniform_keeps || T_NO_UNIFORM_KEEPS.get();
-        delta.binds = [0; 5];
-        delta.num_writes = 0;
-        delta.num_device_writes = 0;
-        delta.no_uniform_keeps = false;
-        T_NO_UNIFORM_KEEPS.set(false);
     });
+    let ndw = (T_NUM_DEV_WRITES.replace(0) as usize).min(Delta::MAX_WRITES);
+    out.num_device_writes = ndw as u32;
+    if ndw != 0 {
+        T_DEV_BEGIN.with(|begins| {
+            for i in 0..ndw {
+                out.device_begin[i] = begins[i].get();
+            }
+        });
+        T_DEV_END.with(|ends| {
+            for i in 0..ndw {
+                out.device_end[i] = ends[i].get();
+            }
+        });
+    }
+    let mut no_keeps = T_NO_UNIFORM_KEEPS.replace(false);
+    if T_HAS_GPU_WRITES.replace(false) {
+        G_THREAD_DELTA.with_borrow_mut(|state| {
+            let delta = &mut state.delta;
+            let nw = (delta.num_writes as usize).min(Delta::MAX_WRITES);
+            out.num_writes = nw as u32;
+            if nw != 0 {
+                out.write_begin[..nw].copy_from_slice(&delta.write_begin[..nw]);
+                out.write_end[..nw].copy_from_slice(&delta.write_end[..nw]);
+            }
+            no_keeps |= delta.no_uniform_keeps;
+            delta.num_writes = 0;
+            delta.no_uniform_keeps = false;
+        });
+    } else {
+        out.num_writes = 0;
+    }
+    out.no_uniform_keeps = no_keeps;
 }
 
-/// Reads or changes `g_delta`.
-#[inline(always)]
+/// Reads or changes `g_delta` (cold/rare path; keeps `Cell` mirrors in sync).
+#[inline]
 pub fn with_delta<R>(f: impl FnOnce(&mut Delta) -> R) -> R {
-    G_THREAD_DELTA.with_borrow_mut(|state| f(&mut state.delta))
+    G_THREAD_DELTA.with_borrow_mut(|state| {
+        let delta = &mut state.delta;
+        T_BINDS.with(|binds| {
+            for (dst, src) in delta.binds.iter_mut().zip(binds.iter()) {
+                *dst = src.get();
+            }
+        });
+        let ndw = (T_NUM_DEV_WRITES.get() as usize).min(Delta::MAX_WRITES);
+        delta.num_device_writes = ndw as u32;
+        if ndw != 0 {
+            T_DEV_BEGIN.with(|begins| {
+                for i in 0..ndw {
+                    delta.device_begin[i] = begins[i].get();
+                }
+            });
+            T_DEV_END.with(|ends| {
+                for i in 0..ndw {
+                    delta.device_end[i] = ends[i].get();
+                }
+            });
+        }
+        delta.no_uniform_keeps |= T_NO_UNIFORM_KEEPS.get();
+        let ret = f(delta);
+        T_BINDS.with(|binds| {
+            for (src, dst) in delta.binds.iter().zip(binds.iter()) {
+                dst.set(*src);
+            }
+        });
+        let new_ndw = (delta.num_device_writes as usize).min(Delta::MAX_WRITES);
+        T_NUM_DEV_WRITES.set(new_ndw as u32);
+        if new_ndw != 0 {
+            T_DEV_BEGIN.with(|begins| {
+                for i in 0..new_ndw {
+                    begins[i].set(delta.device_begin[i]);
+                }
+            });
+            T_DEV_END.with(|ends| {
+                for i in 0..new_ndw {
+                    ends[i].set(delta.device_end[i]);
+                }
+            });
+        }
+        T_NO_UNIFORM_KEEPS.set(delta.no_uniform_keeps);
+        T_HAS_GPU_WRITES.set(delta.num_writes != 0 || delta.no_uniform_keeps);
+        ret
+    })
 }
 
 /// Adds [begin, end) to a delta's range list: extends a range it touches or overlaps, else appends
@@ -598,10 +667,77 @@ fn append_range_slow(
     true
 }
 
-#[inline]
+#[inline(always)]
+fn append_device_range_tls(begin: DAddr, end: DAddr) -> bool {
+    let used = (T_NUM_DEV_WRITES.get() as usize).min(Delta::MAX_WRITES);
+    if used == 0 {
+        T_DEV_BEGIN.with(|b| b[0].set(begin));
+        T_DEV_END.with(|e| e[0].set(end));
+        T_NUM_DEV_WRITES.set(1);
+        return false;
+    }
+    let last = used - 1;
+    let last_b = T_DEV_BEGIN.with(|b| b[last].get());
+    let last_e = T_DEV_END.with(|e| e[last].get());
+    if begin <= last_e && last_b <= end {
+        T_DEV_BEGIN.with(|b| b[last].set(last_b.min(begin)));
+        T_DEV_END.with(|e| e[last].set(last_e.max(end)));
+        return false;
+    }
+    if last > 0 {
+        let prev = last - 1;
+        let prev_b = T_DEV_BEGIN.with(|b| b[prev].get());
+        let prev_e = T_DEV_END.with(|e| e[prev].get());
+        if begin <= prev_e && prev_b <= end {
+            T_DEV_BEGIN.with(|b| b[prev].set(prev_b.min(begin)));
+            T_DEV_END.with(|e| e[prev].set(prev_e.max(end)));
+            return false;
+        }
+    }
+    append_device_range_tls_slow(used, begin, end)
+}
+
+#[inline(never)]
+fn append_device_range_tls_slow(used: usize, begin: DAddr, end: DAddr) -> bool {
+    let last = used - 1;
+    for i in 0..last {
+        let ib = T_DEV_BEGIN.with(|b| b[i].get());
+        let ie = T_DEV_END.with(|e| e[i].get());
+        if begin <= ie && ib <= end {
+            T_DEV_BEGIN.with(|b| b[i].set(ib.min(begin)));
+            T_DEV_END.with(|e| e[i].set(ie.max(end)));
+            return false;
+        }
+    }
+    if used < Delta::MAX_WRITES {
+        T_DEV_BEGIN.with(|b| b[used].set(begin));
+        T_DEV_END.with(|e| e[used].set(end));
+        T_NUM_DEV_WRITES.set((used + 1) as u32);
+        return false;
+    }
+    let mut best = 0;
+    let mut best_growth = u64::MAX;
+    for i in 0..Delta::MAX_WRITES {
+        let ib = T_DEV_BEGIN.with(|b| b[i].get());
+        let ie = T_DEV_END.with(|e| e[i].get());
+        let growth = (ie.max(end) - ib.min(begin)) - (ie - ib);
+        if growth < best_growth {
+            best = i;
+            best_growth = growth;
+        }
+    }
+    T_DEV_BEGIN.with(|b| b[best].set(b[best].get().min(begin)));
+    T_DEV_END.with(|e| e[best].set(e[best].get().max(end)));
+    true
+}
+
+#[inline(always)]
 pub fn note_bind(stage: usize, slot: u32) {
     if uniform_delta_enabled() {
-        with_delta(|delta| delta.binds[stage] |= 1 << slot);
+        T_BINDS.with(|binds| {
+            let cur = binds[stage].get();
+            binds[stage].set(cur | (1 << slot));
+        });
     }
 }
 
@@ -657,20 +793,8 @@ pub fn note_device_data_unchecked(begin: DAddr, end: DAddr) {
     T_DEVICE_WRITE_RING.with(|ring| {
         ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)].set((begin, end));
     });
-    if !T_NO_UNIFORM_KEEPS.get() {
-        G_THREAD_DELTA.with_borrow_mut(|state| {
-            let overflow = append_range(
-                &mut state.delta.device_begin,
-                &mut state.delta.device_end,
-                &mut state.delta.num_device_writes,
-                begin,
-                end,
-            );
-            if overflow {
-                state.delta.no_uniform_keeps = true;
-                T_NO_UNIFORM_KEEPS.set(true);
-            }
-        });
+    if !T_NO_UNIFORM_KEEPS.get() && append_device_range_tls(begin, end) {
+        T_NO_UNIFORM_KEEPS.set(true);
     }
 }
 
@@ -690,9 +814,9 @@ pub fn note_constant_and_device_data_with(
         ring[serial as usize & (DEVICE_WRITE_RING_SIZE - 1)].set((dev_begin, dev_end));
     });
     if !T_NO_UNIFORM_KEEPS.get() {
-        G_THREAD_DELTA.with_borrow_mut(|state| {
-            let delta = &mut state.delta;
-            if full {
+        if full {
+            let overflow = G_THREAD_DELTA.with_borrow_mut(|state| {
+                let delta = &mut state.delta;
                 delta.no_uniform_keeps |= append_range(
                     &mut delta.write_begin,
                     &mut delta.write_end,
@@ -700,20 +824,17 @@ pub fn note_constant_and_device_data_with(
                     gpu_begin,
                     gpu_end,
                 );
-            }
-            if !delta.no_uniform_keeps {
-                delta.no_uniform_keeps = append_range(
-                    &mut delta.device_begin,
-                    &mut delta.device_end,
-                    &mut delta.num_device_writes,
-                    dev_begin,
-                    dev_end,
-                );
-            }
-            if delta.no_uniform_keeps {
+                delta.no_uniform_keeps
+            });
+            T_HAS_GPU_WRITES.set(true);
+            if overflow {
                 T_NO_UNIFORM_KEEPS.set(true);
+                return;
             }
-        });
+        }
+        if append_device_range_tls(dev_begin, dev_end) {
+            T_NO_UNIFORM_KEEPS.set(true);
+        }
     }
 }
 

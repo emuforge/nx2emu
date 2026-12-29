@@ -961,6 +961,13 @@ impl Queue {
         self.here().is_none_or(|renderer| renderer.may_be_gpu_written(addr, size))
     }
 
+    pub(crate) fn gpu_written_pages_bitmap(
+        &mut self,
+    ) -> Option<(&'static [std::sync::atomic::AtomicU64], &'static std::sync::atomic::AtomicU64)>
+    {
+        self.here().and_then(|renderer| renderer.gpu_written_pages_bitmap())
+    }
+
     pub(crate) fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
         match self.here() {
             Some(renderer) => renderer.invalidate_region(addr, size, which),

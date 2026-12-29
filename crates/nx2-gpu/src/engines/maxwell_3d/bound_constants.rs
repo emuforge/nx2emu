@@ -10,6 +10,8 @@
 // write that changes nothing is hidden from the uniforms that a draw keeps only while whole draws are reused, as only then
 // `handle_memory_unchanged` learns of the processor's writes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use nx2_types::{PAGE_SIZE, PAddr};
 
 use super::fast_draw::{ChannelMemory, fast_draw_headers_size, fast_draw_samplers_size};
@@ -39,6 +41,8 @@ struct Slot {
     /// The page that was written last, and where it is in memory.
     cached_page: DAddr,
     cached_place: Option<PAddr>,
+    /// `G_NX2_GPU_WRITTEN_GENERATION` at which `cached_page` was verified not GPU-written.
+    cached_clean_gen: u64,
 }
 
 impl Slot {
@@ -52,6 +56,7 @@ impl Slot {
         device: None,
         cached_page: DAddr::MAX,
         cached_place: None,
+        cached_clean_gen: 0,
     };
 
     #[inline(always)]
@@ -122,6 +127,7 @@ impl BoundConstantBuffers {
             device,
             cached_page: DAddr::MAX,
             cached_place: None,
+            cached_clean_gen: 0,
         };
         &mut self.slots[0]
     }
@@ -169,6 +175,29 @@ fn multipage_write(memory: &crate::space::Memory, device: DAddr, data: &[u8]) {
     memory.ranges.write_block_unsafe(&memory.physical, device, data);
 }
 
+#[inline(always)]
+fn bitmap_may_be_gpu_written(bitmap: &[AtomicU64], addr: DAddr, size: u64) -> bool {
+    if size == 0 {
+        return false;
+    }
+    let first = addr >> 12;
+    let last = (addr + size - 1) >> 12;
+    if last >= bitmap.len() as u64 * 64 {
+        return true;
+    }
+    let mut page = first;
+    while page <= last {
+        let bit = page & 63;
+        let bits = (64 - bit).min(last - page + 1);
+        let mask = (if bits == 64 { !0 } else { (1u64 << bits) - 1 }) << bit;
+        if (bitmap[(page >> 6) as usize].load(Ordering::Relaxed) & mask) != 0 {
+            return true;
+        }
+        page += bits;
+    }
+    false
+}
+
 impl Context<'_> {
     /// `WriteBoundConstantBuffer`: writes constants to the buffer that is selected, from `offset` in it on. `false` when the
     /// general path has to, and nothing is written then.
@@ -181,8 +210,7 @@ impl Context<'_> {
         data: &[u8],
     ) -> bool {
         let full_fast_draw = nx2_fast_draw::enabled();
-        if !(full_fast_draw || nx2_fast_draw::uniform_delta_enabled())
-            || !self.shared.renderer.is_rasterizer()
+        if !(full_fast_draw || nx2_fast_draw::uniform_delta_enabled()) || !self.shared.is_rasterizer
         {
             return false;
         }
@@ -237,11 +265,13 @@ impl Context<'_> {
         let device = base + u64::from(offset);
         let page_offset = device % PAGE_SIZE;
         // Where it is in memory, when it is in one page.
-        let place = if size as u64 <= PAGE_SIZE - page_offset {
+        let single_page = size as u64 <= PAGE_SIZE - page_offset;
+        let place = if single_page {
             let page = device - page_offset;
             if bound.cached_page != page {
                 bound.cached_page = page;
                 bound.cached_place = memory.ranges.place(page);
+                bound.cached_clean_gen = 0;
             }
             bound.cached_place.map(|place| PAddr(place.0 + page_offset))
         } else {
@@ -250,8 +280,30 @@ impl Context<'_> {
         // Data that memory already holds changes neither the texture handles nor the uniforms a delta draw
         // keeps from the draw before. On cached pages that the card did not write, the processor's writes
         // notify the caches directly, so an identical write is also a no-op for the host caches.
+        let gpu_written_bitmap = self.shared.gpu_written_bitmap;
+        let may_be_gpu = if let Some((bitmap, gen_atom)) = gpu_written_bitmap {
+            if single_page {
+                let cur_gen = gen_atom.load(Ordering::Relaxed);
+                if bound.cached_clean_gen == cur_gen {
+                    false
+                } else {
+                    let page_idx = bound.cached_page >> 12;
+                    let written = match bitmap.get((page_idx >> 6) as usize) {
+                        Some(word) => (word.load(Ordering::Relaxed) >> (page_idx & 63)) & 1 != 0,
+                        None => true,
+                    };
+                    if !written {
+                        bound.cached_clean_gen = cur_gen;
+                    }
+                    written
+                }
+            } else {
+                bitmap_may_be_gpu_written(bitmap, device, size as u64)
+            }
+        } else {
+            self.shared.renderer.may_be_gpu_written(device, size as u64)
+        };
         let renderer = &mut self.shared.renderer;
-        let may_be_gpu = renderer.may_be_gpu_written(device, size as u64);
         if crate::perf_counters::enabled() {
             crate::perf_counters::DRAWS.gpu_wr_chk.inc();
             if may_be_gpu {

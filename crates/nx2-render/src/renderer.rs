@@ -1480,6 +1480,16 @@ impl Renderer for VulkanRenderer {
         nx2_may_be_gpu_written(addr, size)
     }
 
+    fn gpu_written_pages_bitmap(
+        &self,
+    ) -> Option<(&'static [std::sync::atomic::AtomicU64], &'static std::sync::atomic::AtomicU64)>
+    {
+        Some((
+            &crate::buffer_cache::nx2::G_NX2_GPU_WRITTEN_PAGES,
+            &crate::buffer_cache::nx2::G_NX2_GPU_WRITTEN_GENERATION,
+        ))
+    }
+
     fn read_gpu_written_command_list(
         &mut self,
         addr: DAddr,

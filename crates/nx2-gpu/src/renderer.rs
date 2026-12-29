@@ -742,6 +742,14 @@ pub trait Renderer: Send {
         self.expects_no_rasterizer("Nx2MayBeGpuWritten");
         true
     }
+    /// Direct handle to the global 4 KiB GPU-written page bitmap and its monotonic generation
+    /// counter, allowing hot paths to inline `may_be_gpu_written` without dynamic dispatch.
+    fn gpu_written_pages_bitmap(
+        &self,
+    ) -> Option<(&'static [std::sync::atomic::AtomicU64], &'static std::sync::atomic::AtomicU64)>
+    {
+        None
+    }
     /// `ReadGpuWrittenCommandList`: a part of a command list, at most to the end of its page, when the card may have written
     /// there. From the first time on the renderer copies the page behind each work that writes it.
     fn read_gpu_written_command_list(

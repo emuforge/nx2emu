@@ -282,6 +282,11 @@ pub struct Shared {
     pub syncpoints: Arc<dyn Syncpoints>,
     /// What draws.
     pub renderer: Queue,
+    /// Cached `renderer.is_rasterizer()` result (avoids virtual dispatch per CB write).
+    pub(crate) is_rasterizer: bool,
+    /// Cached direct handle to the renderer's global 4 KiB GPU-written page bitmap + generation.
+    pub(crate) gpu_written_bitmap:
+        Option<(&'static [std::sync::atomic::AtomicU64], &'static std::sync::atomic::AtomicU64)>,
     /// How much was done.
     pub counts: Counts,
     /// What was not understood, and how often.
@@ -718,6 +723,8 @@ impl Gpu {
         semaphores: Arc<Semaphores>,
     ) -> Self {
         let ending = renderer.ending();
+        let is_rasterizer = renderer.is_rasterizer();
+        let gpu_written_bitmap = renderer.gpu_written_pages_bitmap();
         renderer.set_semaphores(semaphores.clone());
         let default_dirty = crate::engines::maxwell_3d::DirtyState::default();
         let mut state_pack_meta = Box::new([0u32; MACRO_REGISTERS_START]);
@@ -730,6 +737,8 @@ impl Gpu {
             spaces: SpaceMap::default(),
             syncpoints,
             renderer,
+            is_rasterizer,
+            gpu_written_bitmap,
             counts: Counts::default(),
             unknown: BTreeMap::new(),
             missing: BTreeMap::new(),
