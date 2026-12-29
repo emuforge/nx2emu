@@ -310,6 +310,7 @@ impl ActivePageRefCounts {
 pub struct FastPageBitmap {
     words: Box<[u64]>,
     last_marked_page: u64,
+    generation: u64,
 }
 
 /// Clearable single-threaded 4 KiB page bitmap for tracking in-flight zero-copy `GPURender` reads:
@@ -463,7 +464,18 @@ impl Default for FastPageBitmap {
 
 impl FastPageBitmap {
     pub fn new() -> Self {
-        Self { words: vec![0; NUM_WORDS as usize].into_boxed_slice(), last_marked_page: !0 }
+        Self {
+            words: vec![0; NUM_WORDS as usize].into_boxed_slice(),
+            last_marked_page: !0,
+            generation: 0,
+        }
+    }
+
+    /// Monotonically incremented whenever a previously unmarked page bit transitions `0 -> 1`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn any(&self, address: u64, size: u64) -> bool {
@@ -502,7 +514,12 @@ impl FastPageBitmap {
                 return;
             }
             if first < NUM_PAGES {
-                self.words[(first >> 6) as usize] |= 1 << (first & 63);
+                let word = &mut self.words[(first >> 6) as usize];
+                let bit = 1u64 << (first & 63);
+                if (*word & bit) == 0 {
+                    *word |= bit;
+                    self.generation = self.generation.wrapping_add(1);
+                }
                 self.last_marked_page = first;
             }
             return;
@@ -510,12 +527,21 @@ impl FastPageBitmap {
         if last >= NUM_PAGES {
             return;
         }
+        let mut added = false;
         let mut page = first;
         while page <= last {
             let bit = page & 63;
             let count = (64 - bit).min(last - page + 1);
-            self.words[(page >> 6) as usize] |= mask_of(bit, count);
+            let word = &mut self.words[(page >> 6) as usize];
+            let mask = mask_of(bit, count);
+            if (*word & mask) != mask {
+                *word |= mask;
+                added = true;
+            }
             page += count;
+        }
+        if added {
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -539,6 +565,7 @@ impl FastPageBitmap {
                 return false;
             }
             *word |= bit;
+            self.generation = self.generation.wrapping_add(1);
             return true;
         }
         if last >= NUM_PAGES {
@@ -556,6 +583,9 @@ impl FastPageBitmap {
                 added = true;
             }
             page += count;
+        }
+        if added {
+            self.generation = self.generation.wrapping_add(1);
         }
         added
     }

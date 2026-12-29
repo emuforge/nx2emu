@@ -3423,6 +3423,45 @@ impl BufferCache {
                         || self.memory_tracker.is_region_cpu_modified(device_addr, bytes))
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
+                    let single_page = (device_addr & DEVICE_PAGEMASK) + bytes <= DEVICE_PAGESIZE;
+                    let page_idx = device_addr >> crate::cache_types::DEVICE_PAGEBITS;
+                    let zcopy_epoch = (
+                        nx2::nx2_gpu_written_generation(),
+                        self.engine_written_pages.generation(),
+                        self.deferred_direct_pages.clear_serial(),
+                    );
+                    let memo_hit = single_page
+                        && self.zcopy_page_memo_epoch == zcopy_epoch
+                        && self.zcopy_page_memo.contains(&page_idx);
+                    if memo_hit {
+                        shots += 1;
+                        let mut touch = self.uniform_touches[stage][slot];
+                        self.touch_buffer_once(&mut touch, binding.buffer_id);
+                        self.uniform_touches[stage][slot] = touch;
+                        deferred_mask |= 1u32 << index;
+                        last_bound_size = size;
+                        if reuse_enabled && size <= REUSE_MAX_BYTES {
+                            self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
+                            self.uniform_keep.ranges[stage][slot] = (device_addr, size);
+                            self.uniform_keep.deferred_bound_sizes[stage][slot] = size;
+                        } else {
+                            self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
+                        }
+                        let entry_index = runtime.reserve_deferred_uniform_entry();
+                        deferred_out.push(DeferredStreamUniform {
+                            device_addr: device_addr
+                                & super::uniform_stream_reuse::DEFERRED_ADDR_MASK,
+                            size,
+                            bound_size: size,
+                            entry_index,
+                            stage: stage as u8,
+                            slot: index as u8,
+                        });
+                        if nx2_gpu::perf_counters::enabled() {
+                            nx2_gpu::perf_counters::DRAWS.ubo_bind_direct_zero_copy.inc();
+                        }
+                        continue;
+                    }
                     let may_be_gpu_mod = nx2::nx2_may_be_gpu_written(device_addr, bytes);
                     if !may_be_gpu_mod
                         || !self.memory_tracker.is_region_gpu_modified(device_addr, bytes)
@@ -3435,15 +3474,27 @@ impl BufferCache {
                             // `RenderInlineRing` copy on `draws` and the intermediate buffer hop.
                             if self.deferred_direct_pages.mark_added(device_addr, bytes) {
                                 let page_start = device_addr & !DEVICE_PAGEMASK;
-                                let page_end =
-                                    device_addr.saturating_add(bytes).saturating_add(DEVICE_PAGEMASK)
-                                        & !DEVICE_PAGEMASK;
+                                let page_end = device_addr
+                                    .saturating_add(bytes)
+                                    .saturating_add(DEVICE_PAGEMASK)
+                                    & !DEVICE_PAGEMASK;
                                 nx2_fast_draw::note_deferred_direct(
                                     page_start,
                                     page_end - page_start,
                                 );
                             }
                             self.shader_read_pages.mark(device_addr, bytes);
+                            if single_page && !may_be_gpu_mod {
+                                if self.zcopy_page_memo_epoch != zcopy_epoch {
+                                    self.zcopy_page_memo = [u64::MAX; 8];
+                                    self.zcopy_page_memo_epoch = zcopy_epoch;
+                                    self.zcopy_page_memo_next = 0;
+                                }
+                                let idx = (self.zcopy_page_memo_next as usize) & 7;
+                                self.zcopy_page_memo[idx] = page_idx;
+                                self.zcopy_page_memo_next =
+                                    self.zcopy_page_memo_next.wrapping_add(1);
+                            }
                             shots += 1;
                             let mut touch = self.uniform_touches[stage][slot];
                             self.touch_buffer_once(&mut touch, binding.buffer_id);

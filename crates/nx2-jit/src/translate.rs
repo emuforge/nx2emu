@@ -1138,21 +1138,35 @@ impl Block {
             };
             let mut group_write = op0.is_write;
             let mut clobbered = false;
+            let mut past_branch = false;
             for j in i + 1..trace.steps.len() {
                 let s = &trace.steps[j];
-                if ends_a_block(s.op)
-                    || matches!(
-                        s.op,
-                        Op::Barrier
-                            | Op::Ldar
-                            | Op::Stlr
-                            | Op::DcClean
-                            | Op::Structures
-                            | Op::StructureElement
-                    )
+                if matches!(
+                    s.op,
+                    Op::BranchReg
+                        | Op::Svc
+                        | Op::Brk
+                        | Op::Barrier
+                        | Op::Ldar
+                        | Op::Stlr
+                        | Op::DcClean
+                        | Op::Structures
+                        | Op::StructureElement
+                ) || (s.op == Op::B && bit(s.word, 31))
                     || ATOMIC.contains(&s.op)
                 {
                     break;
+                }
+                if s.op == Op::B {
+                    // Unconditional non-call branch inlined into the trace emits no host code.
+                    continue;
+                }
+                if matches!(s.op, Op::BCond | Op::Cbz | Op::Tbz) {
+                    // Forward conditional branch inlined into the trace: keep scanning along the
+                    // hot path without upgrading a read-only group to write permission.
+                    past_branch = true;
+                    clobbered = true;
+                    continue;
                 }
                 if self.coalesce[j] == CoalesceRole::None
                     && let Some(op_j) = coalesce_op(s)
@@ -1160,6 +1174,13 @@ impl Block {
                 {
                     if matches!(op_j.writeback, Some((true, _))) {
                         break;
+                    }
+                    if past_branch && op_j.is_write && !group_write {
+                        if op_j.loads_into_base || op_j.writeback.is_some() {
+                            break;
+                        }
+                        clobbered = true;
+                        continue;
                     }
                     let Some(eff_off) = base_shift.checked_add(op_j.offset) else { break };
                     let Some(eff_end) = eff_off.checked_add(op_j.span as i32) else { break };
@@ -2997,6 +3018,20 @@ impl Block {
             b
         };
         let a = self.x(n, RAX);
+        if opcode == 3 && d == 31 {
+            // `TST` (`ANDS XZR, ...`): emit native `TEST` directly (zero `MOV` and macro-fuses
+            // with a following conditional branch).
+            match number {
+                Some(imm) => {
+                    self.opcode(0, wide, 0xf7, 0, 0, a, false);
+                    self.byte(0xc0 | (a & 7));
+                    self.code.extend(imm.to_le_bytes());
+                }
+                None => self.rr(wide, 0x85, b, a),
+            }
+            self.set_flags(false);
+            return;
+        }
         let to =
             if op == Op::LogicImm && opcode != 3 { self.result_or_sp(d) } else { self.result(d) };
         let work = if to == b && to != a { RAX } else { to };

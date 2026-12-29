@@ -1130,6 +1130,12 @@ pub struct BufferCache {
     /// Streamed constant-buffer pages write-watched for `GraphicsBackSpec::cbufs_unchanged` so
     /// unchanging SSBO/handle cbufs stay valid across draws without forcing a buffer upload.
     pub(super) cbuf_watch_pages: FastHashSet<DAddr>,
+    /// 8-slot L1 memo of verified single-page zero-copy UBO pages (clean in `G_NX2_GPU_WRITTEN`,
+    /// clean in `engine_written_pages`, and already marked in `deferred_direct_pages` +
+    /// `shader_read_pages`) to avoid touching four 2 MiB bitmaps on every UBO ring-buffer bind.
+    pub(super) zcopy_page_memo: [u64; 8],
+    pub(super) zcopy_page_memo_epoch: (u64, u64, u64),
+    pub(super) zcopy_page_memo_next: u8,
 }
 
 /// `StorageBufferBinding`'s recent results.
@@ -2381,5 +2387,8 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
             .ok()
             .expect("exact length"),
         cbuf_watch_pages: FastHashSet::default(),
+        zcopy_page_memo: [u64::MAX; 8],
+        zcopy_page_memo_epoch: (u64::MAX, u64::MAX, u64::MAX),
+        zcopy_page_memo_next: 0,
     }
 }
