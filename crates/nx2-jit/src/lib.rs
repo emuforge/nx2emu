@@ -24,6 +24,7 @@ pub mod macros;
 mod trace;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translate;
+pub mod tsc;
 
 use std::fmt;
 use std::sync::Arc;

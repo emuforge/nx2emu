@@ -266,6 +266,8 @@ impl Drop for Done<'_> {
 /// Time as the host has it, but for pauses. The counter starts at 0, and stands still at first.
 struct HostClock {
     start: Instant,
+    /// Calibrated invariant-TSC tick base when available, avoiding `clock_gettime` vDSO calls.
+    tsc_start: Option<u64>,
     /// The ticks in all pauses until now.
     lost: AtomicU64,
     /// What it shows during a pause, or [`HostClock::RUNS`].
@@ -276,10 +278,18 @@ impl HostClock {
     const RUNS: u64 = u64::MAX;
 
     fn new() -> Self {
-        Self { start: Instant::now(), lost: AtomicU64::new(0), paused: AtomicU64::new(0) }
+        Self {
+            start: Instant::now(),
+            tsc_start: nx2_jit::tsc::fast_ticks(),
+            lost: AtomicU64::new(0),
+            paused: AtomicU64::new(0),
+        }
     }
     /// Ticks since the start, pauses included.
     fn all(&self) -> u64 {
+        if let (Some(base), Some(now)) = (self.tsc_start, nx2_jit::tsc::fast_ticks()) {
+            return now.saturating_sub(base);
+        }
         // 31_250_000 Hz * 32 == 1_000_000_000 ns/s, so shifting right by 5 is exact without u128 division.
         const _: () = assert!(COUNTER_HZ * 32 == 1_000_000_000);
         let ticks = self.start.elapsed().as_nanos() >> 5;
