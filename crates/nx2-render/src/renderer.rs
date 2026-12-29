@@ -413,14 +413,22 @@ impl ReadBack for Reader {
             }
             let area = rasterizer.get_flush_area(address, PAGE_SIZE);
             if area.preemtive {
+                if prof {
+                    nx2_gpu::perf_counters::WAITS.read_back_preempt.inc();
+                }
                 return;
             }
             let size = area.end_address - area.start_address;
             // In flight: an earlier read's downloads cover the area, only finish_read is left.
             if !area.in_flight {
+                if prof {
+                    nx2_gpu::perf_counters::WAITS.read_back_new.inc();
+                }
                 // Apply collected guest writes before downloading GPU data over guest memory.
                 rasterizer.invalidate_gpu_cache();
                 rasterizer.flush_region_for_read(area.start_address, size);
+            } else if prof {
+                nx2_gpu::perf_counters::WAITS.read_back_inflight.inc();
             }
             last = last.max(rasterizer.submit_read(area.start_address, size));
         });

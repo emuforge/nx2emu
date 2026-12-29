@@ -379,6 +379,14 @@ pub struct WaitsCounters {
     pub follower_render_wait_cnt: Counter,
     /// Guest CPU `Reader::read_back` invocations that entered the slow path.
     pub read_back_calls: Counter,
+    /// `Reader::read_back` areas that returned `preemtive = true` after draining.
+    pub read_back_preempt: Counter,
+    /// `Reader::read_back` areas already in-flight (`area.in_flight = true`).
+    pub read_back_inflight: Counter,
+    /// `Reader::read_back` areas that triggered a new download (`!preemtive && !in_flight`).
+    pub read_back_new: Counter,
+    /// `submit_read` calls that had to flush an unsubmitted scheduler tick.
+    pub read_back_unsub: Counter,
     /// Time guest CPU spent waiting on host GPU in `Reader::read_back` (`card.wait`, us).
     pub read_back_gpu_wait_us: Counter,
     /// Time guest CPU spent holding/acquiring renderer lock in `Reader::read_back` (us).
@@ -411,6 +419,10 @@ impl WaitsCounters {
             follower_render_wait_us: Counter::new(),
             follower_render_wait_cnt: Counter::new(),
             read_back_calls: Counter::new(),
+            read_back_preempt: Counter::new(),
+            read_back_inflight: Counter::new(),
+            read_back_new: Counter::new(),
+            read_back_unsub: Counter::new(),
             read_back_gpu_wait_us: Counter::new(),
             read_back_lock_us: Counter::new(),
             query_flush_calls: Counter::new(),
@@ -629,6 +641,10 @@ fn flush_inner(elapsed_ms: u64) {
     let w_frw = WAITS.follower_render_wait_us.take();
     let w_frwc = WAITS.follower_render_wait_cnt.take();
     let w_rbc = WAITS.read_back_calls.take();
+    let w_rbp = WAITS.read_back_preempt.take();
+    let w_rbi = WAITS.read_back_inflight.take();
+    let w_rbn = WAITS.read_back_new.take();
+    let w_rbu = WAITS.read_back_unsub.take();
     let w_rbg = WAITS.read_back_gpu_wait_us.take();
     let w_rbl = WAITS.read_back_lock_us.take();
     let w_qfc = WAITS.query_flush_calls.take();
@@ -649,7 +665,7 @@ fn flush_inner(elapsed_ms: u64) {
          f_pic_us={w_fp} f_work_us={w_fw} \
          b_both_w_us={w_bbw} b_both_us={w_bb} b_front_w_us={w_bfw} b_front_us={w_bf} \
          fol_eng_us={w_few} fol_eng_cnt={w_fewc} fol_ren_us={w_frw} fol_ren_cnt={w_frwc} \
-         rb_cnt={w_rbc} rb_gpu_us={w_rbg} rb_lock_us={w_rbl} \
+         rb_cnt={w_rbc} rb_pre={w_rbp} rb_inf={w_rbi} rb_new={w_rbn} rb_unsub={w_rbu} rb_gpu_us={w_rbg} rb_lock_us={w_rbl} \
          qf_cnt={w_qfc} qf_wait_us={w_qfw} pw_cnt={w_pwc} pw_us={w_pw}"
     );
 

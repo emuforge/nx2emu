@@ -399,7 +399,9 @@ def print_prof_summary(prof, windows):
         )
         print(
             f"                sync: read_back={w.get('rb_cnt',0)//secs}/s "
-            f"(lock={ms('rb_lock_us'):.1f} gpu={ms('rb_gpu_us'):.1f}) | "
+            f"(pre={w.get('rb_pre',0)//secs} inf={w.get('rb_inf',0)//secs} "
+            f"new={w.get('rb_new',0)//secs} unsub={w.get('rb_unsub',0)//secs} "
+            f"lock={ms('rb_lock_us'):.1f} gpu={ms('rb_gpu_us'):.1f}) | "
             f"qflush={w.get('qf_cnt',0)//secs}/s ({ms('qf_wait_us'):.1f}) | "
             f"pres_wait={w.get('pw_cnt',0)//secs}/s ({ms('pw_us'):.1f})"
         )

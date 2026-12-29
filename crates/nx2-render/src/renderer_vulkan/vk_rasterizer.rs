@@ -9226,6 +9226,9 @@ impl RasterizerVulkan {
     pub fn submit_read(&mut self, addr: DAddr, size: u64) -> Option<u64> {
         let tick = buffers!(self, read_download_tick(addr, size))?;
         if !self.scheduler.is_submitted(tick) {
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::WAITS.read_back_unsub.inc();
+            }
             self.scheduler.flush(&mut self.state_tracker);
         }
         Some(tick)
@@ -9315,14 +9318,28 @@ impl RasterizerVulkan {
 
     /// Lock-free check for `Reader::read_back`: returns `true` when `get_flush_area` is
     /// guaranteed to return `preemtive = true`, avoiding an unnecessary `GPURender` drain.
+    /// When returning `true` for a previously GPU-written buffer page, clears any stale read-trap
+    /// tracking so future GPU writes re-arm the core.
     #[must_use]
-    pub fn read_back_page_is_clean_fast(&self, addr: DAddr, size: u64) -> bool {
+    pub fn read_back_page_is_clean_fast(&mut self, addr: DAddr, size: u64) -> bool {
         let start = align_down(addr, DEVICE_PAGESIZE as usize);
         let end = align_up(addr + size, DEVICE_PAGESIZE as usize);
         let len = end - start;
-        !self.buffer_cache_runtime.nx2_owes(start, len)
-            && !self.texture_cache.page_filter.any(addr, size)
-            && (!self.buffer_cache.flushes_on_cpu_read() || !nx2_may_be_gpu_written(addr, size))
+        if self.buffer_cache_runtime.nx2_owes(start, len)
+            || self.texture_cache.page_filter.any(addr, size)
+        {
+            return false;
+        }
+        if !self.buffer_cache.flushes_on_cpu_read() || !nx2_may_be_gpu_written(addr, size) {
+            return true;
+        }
+        if !self.buffer_cache.is_region_gpu_modified(start, len as usize)
+            && !self.buffer_cache.has_pending_read_downloads_in(start, len)
+        {
+            self.buffer_cache.forget_read_traps(start, len);
+            return true;
+        }
+        false
     }
 
     pub fn get_flush_area(&mut self, addr: DAddr, size: u64) -> RasterizerDownloadArea {

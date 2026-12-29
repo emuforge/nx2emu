@@ -2794,6 +2794,19 @@ impl BufferCache {
         self.gpu_modified_ranges.intersects(addr, size as u64)
     }
 
+    /// Whether any queued `read_downloads` entry overlaps `[addr, addr + size)` in either its
+    /// write ranges or its speculative clean ranges.
+    #[must_use]
+    pub fn has_pending_read_downloads_in(&self, addr: DAddr, size: u64) -> bool {
+        self.read_downloads.iter().any(|download| {
+            download.write_ranges.intersects(addr, size)
+                || download
+                    .speculative_clean_ranges
+                    .as_ref()
+                    .is_some_and(|ranges| ranges.intersects(addr, size))
+        })
+    }
+
     /// Whether every byte the bound compute storage and texture buffers would mark GPU-written for
     /// this dispatch already holds GPU writes. Call before the bindings are made (and mark).
     #[must_use]
