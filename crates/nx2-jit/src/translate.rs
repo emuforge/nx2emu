@@ -108,7 +108,7 @@ pub const WORD_COUNTS: usize = WORD_CORE + 4;
 pub const WORD_TICKS: usize = WORD_CORE + 5;
 /// Behind them are the entries for the lookup, an address and its code each.
 pub const WORD_ENTRIES: usize = WORD_TICKS + 1;
-pub const ENTRIES: usize = 0x4_0000;
+pub const ENTRIES: usize = 0x1_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
 pub const AHEAD: usize = 128;

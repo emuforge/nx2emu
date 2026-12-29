@@ -3016,6 +3016,7 @@ impl TextureCache {
     }
 
     /// Refresh the state for graphics or compute image view and sampler descriptors
+    #[inline]
     pub fn synchronize_descriptors(
         &mut self,
         maxwell3d: &Maxwell3D,

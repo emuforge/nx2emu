@@ -603,20 +603,24 @@ impl Context<'_> {
         let flags = self.shared.front_threed_flags[method];
         let has_back_owned = self.channel.front.has_any_back_owned();
         let method_back_owned = has_back_owned && self.channel.front.is_back_owned(method);
-        // Ultra-fast path for known non-executable 3D state writes in Track / TrackWithFilter /
-        // Passthrough mode (90%+ of all 3D methods, matching upstream `maxwell_3d.cpp:2362-2381`).
+        // Ultra-fast path for non-executable 3D state writes in Track / TrackWithFilter /
+        // Passthrough mode (90%+ of all 3D methods, including unknown non-executable methods such
+        // as `0x3e0`, matching upstream `maxwell_3d.cpp:2362-2381`).
         // Check per-method ownership so a single back-macro register never demotes all 3,584 regs.
-        if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN && !method_back_owned {
-            if crate::perf_counters::enabled() {
-                crate::perf_counters::FRONT.threed_fast.inc();
-            }
+        if (flags & FLAG_EXECUTABLE) == 0 && !method_back_owned {
             let maxwell_3d = &mut self.channel.engines.maxwell_3d;
             let control = maxwell_3d.shadow_state.shadow_ram_control;
             match control {
                 ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                    if crate::perf_counters::enabled() {
+                        crate::perf_counters::FRONT.threed_fast.inc();
+                    }
                     let reg_slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[method];
                     let sh_slot = &mut maxwell_3d.shadow_state.reg_array_fixed_mut()[method];
                     if *reg_slot == argument && *sh_slot == argument {
+                        if (flags & FLAG_KNOWN) == 0 {
+                            self.named(Class::Threed, method);
+                        }
                         return;
                     }
                     *reg_slot = argument;
@@ -631,14 +635,23 @@ impl Context<'_> {
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
+                    if (flags & FLAG_KNOWN) == 0 {
+                        self.named(Class::Threed, method);
+                    }
                     if let Some(split) = self.shared.split() {
                         split.ring.state_write(meta, argument, breaks_fast_draw, groups);
                     }
                     return;
                 }
                 ShadowRamControl::Passthrough => {
+                    if crate::perf_counters::enabled() {
+                        crate::perf_counters::FRONT.threed_fast.inc();
+                    }
                     let slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[method];
                     if *slot == argument {
+                        if (flags & FLAG_KNOWN) == 0 {
+                            self.named(Class::Threed, method);
+                        }
                         return;
                     }
                     *slot = argument;
@@ -652,6 +665,9 @@ impl Context<'_> {
                     let breaks_fast_draw = (flags & FLAG_FAST_DRAW_PARAM) == 0;
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
+                    if (flags & FLAG_KNOWN) == 0 {
+                        self.named(Class::Threed, method);
+                    }
                     if let Some(split) = self.shared.split() {
                         split.ring.state_write(meta, argument, breaks_fast_draw, groups);
                     }
@@ -662,7 +678,9 @@ impl Context<'_> {
         }
         // Fast path for instance-loop methods (`FrontSkipsLoopWrite`, `maxwell_3d.cpp:2409-2416`):
         // skips identical `draw.end`, `vertex_buffer.first`, and `vertex_buffer.count` writes and
-        // coalesces repeated macro `draw.begin(Subsequent)` writes before touching the split ring.
+        // coalesces repeated macro `draw.begin(Subsequent)` writes before touching the split ring,
+        // then handles non-skipped `DRAW_BEGIN`, `DRAW_END`, `VERTEX_BUFFER_FIRST`, and
+        // `VERTEX_BUFFER_COUNT` inline without entering `front_threed_slow`.
         if (flags & FLAG_LOOP_METHOD) != 0 && !method_back_owned {
             let maxwell_3d = &self.channel.engines.maxwell_3d;
             let control = maxwell_3d.shadow_state.shadow_ram_control;
@@ -686,6 +704,164 @@ impl Context<'_> {
                     }
                     return;
                 }
+                match method {
+                    VERTEX_BUFFER_FIRST | VERTEX_BUFFER_COUNT | DRAW_END => {
+                        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                        if tracked {
+                            maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = argument;
+                        }
+                        maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                        if self.channel.front.pending_instances != 0 {
+                            self.front_flush_instances();
+                        }
+                        self.channel.front.draw_pending = true;
+                        if let Some(split) = self.shared.split() {
+                            split.ring.method(Class::Threed, method, argument, is_last_call);
+                            let pos = split.ring.position();
+                            split.writes.note_caches(pos);
+                        }
+                        return;
+                    }
+                    DRAW_BEGIN => {
+                        let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                        if tracked {
+                            maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = argument;
+                        }
+                        maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                        if self.channel.front.pending_instances != 0 {
+                            self.front_flush_instances();
+                        }
+                        let front = &mut self.channel.front;
+                        let draw_reg = self.channel.engines.maxwell_3d.regs.draw;
+                        let is_subsequent = draw_reg.instance_id() == draw::InstanceId::Subsequent;
+                        front.instance_coalesce_ready = is_subsequent;
+                        front.draw_pending = true;
+                        if is_subsequent {
+                            let topology = draw_reg.topology().0;
+                            front.pending_instances_topology = argument & 0xffff;
+                            front.in_instance_loop = true;
+                            if let Some(split) = self.shared.split() {
+                                split.ring.add_instances(topology);
+                                let pos = split.ring.position();
+                                split.writes.note_caches(pos);
+                            }
+                        } else {
+                            front.in_instance_loop = false;
+                            if let Some(split) = self.shared.split() {
+                                split.ring.method(Class::Threed, method, argument, is_last_call);
+                                let pos = split.ring.position();
+                                split.writes.note_caches(pos);
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Fast path for `INDEX_BUFFER_FIRST` (`0x5f7`), `INDEX_BUFFER_COUNT` (`0x5f8`),
+        // `CLEAR_REPORT_VALUE` (`0x54c`), `RENDER_ENABLE_MODE` (`0x556`), and
+        // `REPORT_SEMAPHORE_QUERY` (`0x6c3`) — together >96% of remaining executable 3D calls —
+        // avoiding `front_threed_slow` and its 40-arm match in non-Replay mode.
+        if !method_back_owned
+            && matches!(
+                method,
+                INDEX_BUFFER_FIRST
+                    | INDEX_BUFFER_COUNT
+                    | reg_index::CLEAR_REPORT_VALUE
+                    | maxwell_3d::RENDER_ENABLE_MODE
+                    | REPORT_SEMAPHORE_QUERY
+            )
+        {
+            let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
+            if control != ShadowRamControl::Replay {
+                let tracked =
+                    matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+                let maxwell_3d = &mut self.channel.engines.maxwell_3d;
+                if tracked {
+                    maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = argument;
+                }
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                if self.channel.front.pending_instances != 0 {
+                    self.front_flush_instances();
+                }
+                match method {
+                    INDEX_BUFFER_FIRST | INDEX_BUFFER_COUNT => {
+                        self.channel.front.draw_pending = true;
+                        if let Some(split) = self.shared.split() {
+                            split.ring.method(Class::Threed, method, argument, is_last_call);
+                            let pos = split.ring.position();
+                            split.writes.note_caches(pos);
+                        }
+                    }
+                    reg_index::CLEAR_REPORT_VALUE => {
+                        self.channel.front.in_instance_loop = false;
+                        self.channel.front.instance_coalesce_ready = false;
+                        if let Some(split) = self.shared.split() {
+                            split.ring.method(Class::Threed, method, argument, is_last_call);
+                        }
+                    }
+                    maxwell_3d::RENDER_ENABLE_MODE => {
+                        self.channel.front.in_instance_loop = false;
+                        self.channel.front.instance_coalesce_ready = false;
+                        let ov_back = has_back_owned
+                            && self.channel.front.is_back_owned(reg_index::RENDER_ENABLE_OVERRIDE);
+                        let regs = &self.channel.engines.maxwell_3d.regs;
+                        let use_re = regs.render_enable_override
+                            == maxwell_3d::render_enable::Override::UseRenderEnable;
+                        let reads_mem = matches!(
+                            regs.render_enable.mode,
+                            maxwell_3d::render_enable::Mode::Conditional
+                                | maxwell_3d::render_enable::Mode::IfEqual
+                                | maxwell_3d::render_enable::Mode::IfNotEqual
+                        );
+                        if let Some(split) = self.shared.split() {
+                            split.ring.method(Class::Threed, method, argument, is_last_call);
+                            if (ov_back || use_re) && reads_mem {
+                                let pos = split.ring.position();
+                                split.writes.note_caches(pos);
+                            }
+                        }
+                    }
+                    _ => {
+                        // REPORT_SEMAPHORE_QUERY
+                        self.channel.front.in_instance_loop = false;
+                        self.channel.front.instance_coalesce_ready = false;
+                        let regs = &self.channel.engines.maxwell_3d.regs;
+                        let query = regs.report_semaphore.query;
+                        let operation = query.operation();
+                        if matches!(
+                            operation,
+                            report_semaphore::Operation::Release
+                                | report_semaphore::Operation::ReportOnly
+                        ) {
+                            let is_payload = QueryType(query.report().0) == QueryType::Payload;
+                            let fence_flagged = operation == report_semaphore::Operation::Release
+                                && query.short_query() != 0;
+                            let landing = if is_payload && !fence_flagged {
+                                Landing::Back
+                            } else {
+                                Landing::Fenced
+                            };
+                            let size = if query.short_query() != 0 { 4 } else { 16 };
+                            let payload = is_payload.then_some(regs.report_semaphore.payload);
+                            let wrote = Wrote::Semaphore {
+                                at: regs.report_semaphore.address(),
+                                size,
+                                payload,
+                                landing,
+                                at_least: false,
+                                mirror: false,
+                            };
+                            halves!(self, split, memory);
+                            split.ring.method(Class::Threed, method, argument, is_last_call);
+                            split.note(memory, wrote);
+                        } else if let Some(split) = self.shared.split() {
+                            split.ring.method(Class::Threed, method, argument, is_last_call);
+                        }
+                    }
+                }
+                return;
             }
         }
         // Ultra-fast path for `CONST_BUFFER_DATA..=CONST_BUFFER_DATA_END` writes emitted by macros

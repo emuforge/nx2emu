@@ -1133,7 +1133,7 @@ pub struct BufferCache {
     /// 128-slot direct-mapped L1 memo of verified single-page zero-copy UBO pages (clean in
     /// `G_NX2_GPU_WRITTEN`, clean in `engine_written_pages`, and already marked in
     /// `deferred_direct_pages` + `shader_read_pages`), indexed by `(page_idx as usize) & 127`.
-    pub(super) zcopy_page_memo: Box<[u64; 128]>,
+    pub(super) zcopy_page_memo: Box<[u64; 512]>,
     pub(super) zcopy_page_memo_epoch: (u64, u64, u64),
 }
 
@@ -2396,7 +2396,7 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
             .ok()
             .expect("exact length"),
         cbuf_watch_pages: FastHashSet::default(),
-        zcopy_page_memo: Box::new([u64::MAX; 128]),
+        zcopy_page_memo: Box::new([u64::MAX; 512]),
         zcopy_page_memo_epoch: (u64::MAX, u64::MAX, u64::MAX),
     }
 }

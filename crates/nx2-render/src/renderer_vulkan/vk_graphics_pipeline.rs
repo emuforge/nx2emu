@@ -2989,6 +2989,8 @@ struct DeferredHandleCacheEntry {
     cbufs: [DeferredCbufCheck; 8],
     read_count: u8,
     reads: [DeferredInlineRead; 16],
+    handles_hash_unlinked: u64,
+    handles_hash_linked: u64,
     handles: Vec<u32>,
 }
 
@@ -5953,6 +5955,7 @@ impl GraphicsPipeline {
             false,
         );
 
+        let mut deferred_cache_hit = false;
         if half.handles_deferred {
             let inline_slices = &half.inline_cbuf_slices[..half.inline_cbuf_count as usize];
             let has_inline = !inline_slices.is_empty();
@@ -5962,7 +5965,6 @@ impl GraphicsPipeline {
                     nx2_gpu::perf_counters::RENDER_MISC.def_handles_inline.inc();
                 }
             }
-            let mut deferred_cache_hit = false;
             if has_inline
                 && self.deferred_handle_cache.slots[0].valid
                 && let Some(resolver) = render_uniforms.as_deref()
@@ -6058,8 +6060,6 @@ impl GraphicsPipeline {
                             }
                         });
                         if reads_ok {
-                            half.handles.clear();
-                            half.handles.extend_from_slice(&dc.handles);
                             hit_slot_idx = Some(slot_idx);
                             break;
                         }
@@ -6343,6 +6343,15 @@ impl GraphicsPipeline {
                                     c.addr_or_slice_off = ci.address;
                                 }
                             }
+                            let mut h_unlinked: u64 = 0x517C_C1B7_2722_0A95;
+                            let mut h_linked: u64 = 0x9E37_79B9_7F4A_7C15;
+                            for &word in &half.handles {
+                                let w = u64::from(word).wrapping_add(0x9E37_79B9_7F4A_7C15);
+                                h_unlinked ^=
+                                    w.wrapping_add(h_unlinked << 6).wrapping_add(h_unlinked >> 2);
+                                h_linked ^=
+                                    w.wrapping_add(h_linked << 6).wrapping_add(h_linked >> 2);
+                            }
                             self.deferred_handle_cache.slots.rotate_right(1);
                             let dc = &mut self.deferred_handle_cache.slots[0];
                             dc.relative_slices = can_relative;
@@ -6358,6 +6367,8 @@ impl GraphicsPipeline {
                                 // SAFETY: indices `0..rc` were initialized above when recording reads.
                                 dc.reads[i] = unsafe { recorded_reads[i].get().assume_init() };
                             }
+                            dc.handles_hash_unlinked = h_unlinked;
+                            dc.handles_hash_linked = h_linked;
                             dc.handles.clear();
                             dc.handles.extend_from_slice(&half.handles);
                             dc.valid = true;
@@ -6367,19 +6378,25 @@ impl GraphicsPipeline {
             }
         }
 
+        let handles_ref: &[u32] = if deferred_cache_hit {
+            &self.deferred_handle_cache.slots[0].handles
+        } else {
+            &half.handles
+        };
+
         let prof = nx2_gpu::perf_counters::enabled();
         if prof {
             nx2_gpu::perf_counters::RENDER_IMG.draws.inc();
             nx2_gpu::perf_counters::maybe_flush();
             if half.handles_deferred {
-                let mut dh: u64 = 0x517C_C1B7_2722_0A95 ^ (half.handles.len() as u64);
-                for &word in &half.handles {
+                let mut dh: u64 = 0x517C_C1B7_2722_0A95 ^ (handles_ref.len() as u64);
+                for &word in handles_ref {
                     dh ^= u64::from(word)
                         .wrapping_add(0x9E37_79B9_7F4A_7C15)
                         .wrapping_add(dh << 6)
                         .wrapping_add(dh >> 2);
                 }
-                if dh == self.last_deferred_handles_hash && !half.handles.is_empty() {
+                if dh == self.last_deferred_handles_hash && !handles_ref.is_empty() {
                     nx2_gpu::perf_counters::RENDER_MISC.def_handles_same_prev.inc();
                 }
                 self.last_deferred_handles_hash = dh;
@@ -6393,7 +6410,7 @@ impl GraphicsPipeline {
             && num_image_elements > 0
             && num_image_elements == self.num_textures
             && num_image_elements <= 32
-            && half.handles.len() <= 32
+            && handles_ref.len() <= 32
             && !draw_reuse_probe_enabled()
             && !recording_sampled_textures();
 
@@ -6411,21 +6428,27 @@ impl GraphicsPipeline {
                 nx2_gpu::perf_counters::RENDER_IMG.inelig_tex_mismatch.inc();
             } else if num_image_elements > 32 {
                 nx2_gpu::perf_counters::RENDER_IMG.inelig_over32_elems.inc();
-            } else if half.handles.len() > 32 {
+            } else if handles_ref.len() > 32 {
                 nx2_gpu::perf_counters::RENDER_IMG.inelig_over32_handles.inc();
             } else {
                 nx2_gpu::perf_counters::RENDER_IMG.inelig_other.inc();
             }
         }
         if can_cache_images {
-            let mut h: u64 =
-                if via_header_index { 0x9E37_79B9_7F4A_7C15 } else { 0x517C_C1B7_2722_0A95 };
-            for &word in &half.handles {
-                h ^= u64::from(word)
-                    .wrapping_add(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add(h << 6)
-                    .wrapping_add(h >> 2);
-            }
+            let h = if deferred_cache_hit {
+                let dc = &self.deferred_handle_cache.slots[0];
+                if via_header_index { dc.handles_hash_linked } else { dc.handles_hash_unlinked }
+            } else {
+                let mut h: u64 =
+                    if via_header_index { 0x9E37_79B9_7F4A_7C15 } else { 0x517C_C1B7_2722_0A95 };
+                for &word in handles_ref {
+                    h ^= u64::from(word)
+                        .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(h << 6)
+                        .wrapping_add(h >> 2);
+                }
+                h
+            };
             handle_hash = h;
             cache_bucket = ((h ^ (h >> 16)) as usize) & (RENDER_IMAGE_CACHE_BUCKETS - 1);
             if let Some(cache) = self.render_image_cache.as_deref_mut() {
@@ -6444,7 +6467,7 @@ impl GraphicsPipeline {
                     }
                     if slot.hash != handle_hash
                         || slot.via_header_index != via_header_index
-                        || slot.handles.len() != half.handles.len()
+                        || slot.handles.len() != handles_ref.len()
                     {
                         best_miss = best_miss.max(1);
                         continue;
@@ -6477,7 +6500,7 @@ impl GraphicsPipeline {
                         best_miss = best_miss.max(8);
                         continue;
                     }
-                    if slot.handles != half.handles {
+                    if slot.handles.as_slice() != handles_ref {
                         best_miss = best_miss.max(9);
                         continue;
                     }
@@ -6625,6 +6648,11 @@ impl GraphicsPipeline {
                 resolver.extend_tick(uniform_resolve_tick);
             }
             return self.configure_draw(context, &rescaling, &render_area, mesh_reads_target);
+        }
+
+        if deferred_cache_hit {
+            half.handles.clear();
+            half.handles.extend_from_slice(&self.deferred_handle_cache.slots[0].handles);
         }
 
         let should_capture = can_cache_images

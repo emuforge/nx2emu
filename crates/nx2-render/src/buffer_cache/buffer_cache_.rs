@@ -2113,6 +2113,12 @@ impl BufferCache {
             return;
         }
         let writes = delta.num_device_writes as usize;
+        if writes == 0
+            && (delta.binds[0] | delta.binds[1] | delta.binds[2] | delta.binds[3] | delta.binds[4])
+                == 0
+        {
+            return;
+        }
         for stage in 0..STAGES {
             let bind_mask = !delta.binds[stage];
             let mut clean = keep.clean[stage] & bind_mask;
@@ -3426,7 +3432,7 @@ impl BufferCache {
                 {
                     let single_page = (device_addr & DEVICE_PAGEMASK) + bytes <= DEVICE_PAGESIZE;
                     let page_idx = device_addr >> crate::cache_types::DEVICE_PAGEBITS;
-                    let memo_slot = (page_idx as usize) & 127;
+                    let memo_slot = (page_idx as usize) & 511;
                     if single_page && !zcopy_synced {
                         let zcopy_epoch = (
                             nx2::nx2_gpu_written_generation(),

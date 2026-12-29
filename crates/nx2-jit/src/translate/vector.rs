@@ -1830,27 +1830,38 @@ impl Block {
             self.pairs(wide);
         }
         let subtract = op == Op::Fmls || op == Op::FmlaFmlsElement && bit(word, 14);
-        if self.around.fast_fp && size == 16 && !pairs {
+        if self.around.fast_fp && (size == 16 || size == 8) && !pairs {
             match op {
                 Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => {
                     let to = self.hold_vector(d, true);
                     self.fused(wide, if subtract { 0xbc } else { 0xb8 }, to, a, b);
-                    self.is_now(to, d, 16);
+                    if size == 8 {
+                        self.only(8, to);
+                    }
+                    self.is_now(to, d, size);
                     return true;
                 }
-                Op::Fadd | Op::Fsub | Op::Fmul | Op::FmulElement | Op::Fdiv => {
+                Op::Fadd | Op::Fsub | Op::Fmul | Op::FmulElement => {
                     let opcode = match op {
                         Op::Fadd => 0x58,
                         Op::Fsub => 0x5c,
-                        Op::Fdiv => 0x5e,
                         _ => 0x59,
                     };
                     let to = self.hold_vector(d, false);
                     self.three(vector, opcode, to, a, b);
+                    if size == 8 {
+                        self.only(8, to);
+                    }
+                    self.is_now(to, d, size);
+                    return true;
+                }
+                Op::Fdiv if size == 16 => {
+                    let to = self.hold_vector(d, false);
+                    self.three(vector, 0x5e, to, a, b);
                     self.is_now(to, d, 16);
                     return true;
                 }
-                Op::Fsqrt => {
+                Op::Fsqrt if size == 16 => {
                     let to = self.hold_vector(d, false);
                     self.sse(vector, false, 0x0f51, to, a);
                     self.is_now(to, d, 16);

@@ -229,6 +229,7 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         true
     }
 
+    #[inline]
     pub fn synchronize(&mut self, gpu_addr: GPUVAddr, limit: u32) -> bool {
         let ret = !(self.current_gpu_addr == gpu_addr && self.current_limit == limit);
         if ret {

@@ -1375,6 +1375,9 @@ pub struct RasterizerVulkan {
     /// The render targets' formats the integer mask above was taken from
     last_target_formats: u64,
     dynamic_state_mask: Flags,
+    /// Subset of `dynamic_state_mask` excluding `Dirty::VertexInput`, `VertexAttribute0..31`, and
+    /// `VertexBinding0..31` so vertex-input-only draws skip all other dynamic state updates.
+    non_vertex_dynamic_state_mask: Flags,
     /// Exact bitmask of Maxwell3D registers read by `ShaderCache::refresh_stages` and
     /// `FixedPipelineState::refresh` for this device's dynamic features (the upstream reference
     /// `vk_rasterizer.cpp:700-831`), so per-draw dynamic state never breaks `key_unchanged`.
@@ -2289,6 +2292,7 @@ impl RasterizerVulkan {
         } else if device.is_ext_color_write_enable_supported() {
             dynamic_state_mask.set(Dirty::ColorMask as usize);
         }
+        let non_vertex_dynamic_state_mask = dynamic_state_mask;
         if device.is_ext_vertex_input_dynamic_state_supported() {
             dynamic_state_mask.set(Dirty::VertexInput as usize);
             for i in 0..NUM_VERTEX_ATTRIBUTES {
@@ -2502,6 +2506,7 @@ impl RasterizerVulkan {
             last_integer_targets: 0,
             last_target_formats: 0,
             dynamic_state_mask,
+            non_vertex_dynamic_state_mask,
             vulkan_key_mask,
             last_repack_dynamic_input: false,
             last_repack_engine: std::ptr::null(),
@@ -9467,7 +9472,9 @@ impl RasterizerVulkan {
             }
             return None;
         }
-        if self.texture_cache.page_filter.any(addr, size) {
+        if self.texture_cache.gpu_modified_page_filter.any(addr, size)
+            || self.texture_cache.async_overlap_download_count.load(Ordering::Acquire) != 0
+        {
             if nx2_gpu::perf_counters::enabled() {
                 nx2_gpu::perf_counters::WAITS.rb_miss_tex.inc();
             }
@@ -11113,6 +11120,8 @@ impl RasterizerVulkan {
         }
 
         let dyn_dirty = channel.maxwell3d.dirty.flags.any_and(self.dynamic_state_mask);
+        let non_vertex_dyn_dirty =
+            dyn_dirty && channel.maxwell3d.dirty.flags.any_and(self.non_vertex_dynamic_state_mask);
         let rt_dirty = self.texture_cache.render_targets_dirty(channel.maxwell3d);
         let stencil_reset = self.state_tracker.stencil_reset();
         let prof = nx2_gpu::perf_counters::enabled();
@@ -11123,17 +11132,18 @@ impl RasterizerVulkan {
             self.device.get_driver_id(),
             vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY
         );
-        // Check cheapest invalidation flags first so the ~27% slow path skips RT format packing,
-        // vertex stride scanning, and viewport fallback checks completely.
-        let can_fast_skip_cheap = !no_input_assembly
+        // Check cheapest invalidation flags first so draws with non-vertex state dirty skip RT
+        // format packing and viewport fallback checks, while vertex-input-only dirty draws (~90%
+        // of the slow path) skip all 24 other dynamic state updaters.
+        let can_fast_non_vertex = !no_input_assembly
             && !topology_changed
             && !far_plane
             && !stencil_reset
-            && !dyn_dirty
+            && !non_vertex_dyn_dirty
             && !rt_dirty
             && self.device.is_ext_extended_dynamic_state_supported()
             && !amd_logic_op;
-        if can_fast_skip_cheap {
+        if can_fast_non_vertex {
             let blending_clean = if self.device.is_ext_extended_dynamic_state3_blending_supported()
             {
                 let color_ok = pipeline.map_or(!0, GraphicsPipeline::color_output_mask)
@@ -11159,18 +11169,34 @@ impl RasterizerVulkan {
                 !uses_rt_fallback
                     || [regs.rt[0].width, regs.rt[0].height] == self.unclipped_rt_extent
             };
-            let vertex_input_clean = viewport_fallback_clean
-                && self.depth_bias_slope_scale == self.up_factor()
-                && (!self.device.is_ext_vertex_input_dynamic_state_supported()
-                    || (!self.verify_vertex_input
-                        && self.vertex_input_synced
-                        && self.vertex_input_tick == self.scheduler.current_tick()
-                        && !vertex_input_stride_changed(
-                            self.input_stride_streams,
-                            &self.input_strides,
-                            |stream| channel.maxwell3d.regs.vertex_streams[stream].stride(),
-                        )));
-            if vertex_input_clean {
+            if viewport_fallback_clean && self.depth_bias_slope_scale == self.up_factor() {
+                if !dyn_dirty
+                    && (!self.device.is_ext_vertex_input_dynamic_state_supported()
+                        || (!self.verify_vertex_input
+                            && self.vertex_input_synced
+                            && self.vertex_input_tick == self.scheduler.current_tick()
+                            && !vertex_input_stride_changed(
+                                self.input_stride_streams,
+                                &self.input_strides,
+                                |stream| channel.maxwell3d.regs.vertex_streams[stream].stride(),
+                            )))
+                {
+                    if prof {
+                        nx2_gpu::perf_counters::RENDER_MISC.dyn_state_fast_skip.inc();
+                    }
+                    return;
+                }
+                if self.device.is_ext_vertex_input_dynamic_state_supported() {
+                    let has_dynamic_vertex_input = match pipeline {
+                        Some(pipeline) => pipeline.has_dynamic_vertex_input(),
+                        None => self.with_current_pipeline(channel, |pipeline| {
+                            pipeline.has_dynamic_vertex_input()
+                        }),
+                    };
+                    if has_dynamic_vertex_input {
+                        self.update_vertex_input_impl(channel.maxwell3d, playing_unlent);
+                    }
+                }
                 if prof {
                     nx2_gpu::perf_counters::RENDER_MISC.dyn_state_fast_skip.inc();
                 }
