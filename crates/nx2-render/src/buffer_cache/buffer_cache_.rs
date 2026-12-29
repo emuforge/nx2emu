@@ -1917,6 +1917,9 @@ impl BufferCache {
         maxwell3d: &mut Maxwell3D,
         is_indexed: bool,
     ) {
+        if nx2_gpu::perf_counters::enabled() {
+            nx2_gpu::perf_counters::DRAWS.geom_bind_calls.inc();
+        }
         if is_indexed {
             self.bind_host_index_buffer(runtime, maxwell3d);
         } else {
@@ -2045,6 +2048,10 @@ impl BufferCache {
         let memory_id = Some(gpu_memory.get_id());
         let frame_tick = self.frame_tick;
         let keep = &mut self.uniform_keep;
+        let prof = nx2_gpu::perf_counters::enabled();
+        if prof {
+            nx2_gpu::perf_counters::DRAWS.ubo_begin_calls.inc();
+        }
         let known = delta.filter(|d| {
             !d.no_uniform_keeps
                 && keep.sync_serial == sync_serial
@@ -2055,6 +2062,8 @@ impl BufferCache {
         });
         let same_deferred_frame = keep.deferred_frame == frame_tick;
         let same_ext_cpu = keep.ext_cpu_serial == ext_cpu_serial;
+        let prev_sync = keep.sync_serial;
+        let prev_host = keep.host_serial;
         keep.draw_deletions = self.buffer_deletions;
         keep.ext_cpu_serial = ext_cpu_serial;
         keep.deferred_frame = frame_tick;
@@ -2063,11 +2072,30 @@ impl BufferCache {
         keep.sync_serial = sync_serial;
         keep.host_serial = host_serial;
         let Some(delta) = known else {
+            if prof {
+                if delta.is_some_and(|d| d.no_uniform_keeps) {
+                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_no_keeps.inc();
+                } else if prev_sync != sync_serial {
+                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_sync.inc();
+                } else if prev_host != host_serial {
+                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_host.inc();
+                } else {
+                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_other.inc();
+                }
+            }
             keep.clean = [0; STAGES];
             keep.deferred_clean = [0; STAGES];
             return;
         };
         if !same_deferred_frame || !same_ext_cpu {
+            if prof {
+                if !same_ext_cpu {
+                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_ext_cpu.inc();
+                }
+                if !same_deferred_frame {
+                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_frame.inc();
+                }
+            }
             keep.deferred_clean = [0; STAGES];
         }
         if (keep.clean[0]
@@ -3247,6 +3275,9 @@ impl BufferCache {
                         stage: stage as u8,
                         slot: index as u8,
                     });
+                    if nx2_gpu::perf_counters::enabled() {
+                        nx2_gpu::perf_counters::DRAWS.ubo_bind_keep.inc();
+                    }
                     continue;
                 }
                 // Direct cached-buffer memo fast path for all UBOs larger than `skip_limit`
@@ -3287,6 +3318,9 @@ impl BufferCache {
                             self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
                             let buffer = &self.slot_buffers[binding.buffer_id];
                             runtime.bind_uniform_buffer(buffer, offset, size);
+                            if nx2_gpu::perf_counters::enabled() {
+                                nx2_gpu::perf_counters::DRAWS.ubo_bind_direct_memo.inc();
+                            }
                             continue;
                         }
                     }
@@ -3340,6 +3374,9 @@ impl BufferCache {
                                 stage: stage as u8,
                                 slot: index as u8,
                             });
+                            if nx2_gpu::perf_counters::enabled() {
+                                nx2_gpu::perf_counters::DRAWS.ubo_bind_direct_zero_copy.inc();
+                            }
                             continue;
                         }
                         if let Some((dst, ring_off)) = runtime.alloc_render_inline(size) {
@@ -3382,10 +3419,16 @@ impl BufferCache {
                                 stage: stage as u8,
                                 slot: index as u8,
                             });
+                            if nx2_gpu::perf_counters::enabled() {
+                                nx2_gpu::perf_counters::DRAWS.ubo_bind_inline_ring.inc();
+                            }
                             continue;
                         }
                     }
                 }
+            }
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::DRAWS.ubo_bind_full.inc();
             }
             self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
             self.bind_host_graphics_uniform_buffer(runtime, maxwell3d, stage, index, 0, true);
@@ -5407,6 +5450,9 @@ impl BufferCache {
         reader: OwedReader,
         track_shader_read: bool,
     ) -> bool {
+        if nx2_gpu::perf_counters::enabled() {
+            nx2_gpu::perf_counters::DRAWS.sync_buf_calls.inc();
+        }
         let uploaded_nothing =
             self.upload_modified_memory(runtime, buffer_id, device_addr, size, track_shader_read);
         if self.nx2_has_owed(runtime) {

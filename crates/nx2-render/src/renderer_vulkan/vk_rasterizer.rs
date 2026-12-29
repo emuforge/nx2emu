@@ -10835,18 +10835,59 @@ impl RasterizerVulkan {
         let driver_id = self.device.get_driver_id();
         let amd_logic_op = driver_id == vk::DriverId::AMD_OPEN_SOURCE
             || driver_id == vk::DriverId::AMD_PROPRIETARY;
+        let dyn_dirty = channel.maxwell3d.dirty.flags.any_and(self.dynamic_state_mask);
+        let rt_dirty = self.texture_cache.render_targets_dirty(channel.maxwell3d);
+        let stencil_reset = self.state_tracker.stencil_reset();
+        let prof = nx2_gpu::perf_counters::enabled();
+        if prof {
+            nx2_gpu::perf_counters::RENDER_MISC.dyn_state_calls.inc();
+        }
         if !no_input_assembly
             && !topology_changed
             && !far_plane
-            && !self.state_tracker.stencil_reset()
+            && !stencil_reset
             && self.device.is_ext_extended_dynamic_state_supported()
             && blending_clean
             && !amd_logic_op
-            && !channel.maxwell3d.dirty.flags.any_and(self.dynamic_state_mask)
+            && !dyn_dirty
             // The render target flags that deleting or scaling an image left in the texture cache.
-            && !self.texture_cache.render_targets_dirty(channel.maxwell3d)
+            && !rt_dirty
         {
+            if prof {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_fast_skip.inc();
+            }
             return;
+        }
+        if prof {
+            if no_input_assembly {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_mesh_block.inc();
+            }
+            if topology_changed {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_topo_block.inc();
+            }
+            if far_plane {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_far_block.inc();
+            }
+            if stencil_reset {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_stencil_block.inc();
+            }
+            if !blending_clean {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_blend_block.inc();
+            }
+            if dyn_dirty {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_dirty_block.inc();
+                let f = channel.maxwell3d.dirty.flags.0;
+                let m = self.dynamic_state_mask.0;
+                nx2_gpu::perf_counters::note_dyn_dirty_words([
+                    f[0] & m[0],
+                    f[1] & m[1],
+                    f[2] & m[2],
+                    f[3] & m[3],
+                ]);
+            }
+            if rt_dirty {
+                nx2_gpu::perf_counters::RENDER_MISC.dyn_state_rt_dirty_block.inc();
+            }
         }
 
         self.update_viewports_state(channel.maxwell3d);

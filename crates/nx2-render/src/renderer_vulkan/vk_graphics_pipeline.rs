@@ -2926,6 +2926,8 @@ pub struct GraphicsPipeline {
     built_cached: AtomicBool,
     /// Per-pipeline 8x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
     render_image_cache: Option<Box<RenderImageCache>>,
+    /// Profile-only hash of the previous draw's deferred texture handles on this pipeline.
+    last_deferred_handles_hash: u64,
     /// Reusable scratch storage for `configure_render_impl` (zero heap allocs per draw).
     render_scratch_images: ResolvedImages,
     render_scratch_separate_refs: SeparateArrayRefs,
@@ -3571,6 +3573,7 @@ impl GraphicsPipeline {
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
             render_image_cache: None,
+            last_deferred_handles_hash: 0,
             render_scratch_images: ResolvedImages::default(),
             render_scratch_separate_refs: SeparateArrayRefs::default(),
             render_scratch_sampler_indices: Vec::new(),
@@ -5613,6 +5616,12 @@ impl GraphicsPipeline {
         bound_view_serial: u64,
         fragment_arrays: &[Option<Arc<Vec<ImageViewInOut>>>],
     ) -> Option<bool> {
+        if nx2_gpu::perf_counters::enabled() {
+            nx2_gpu::perf_counters::RENDER_MISC.rt_cfg_calls.inc();
+            if context.texture_cache.render_targets_dirty(context.channel.maxwell3d) {
+                nx2_gpu::perf_counters::RENDER_MISC.rt_cfg_dirty.inc();
+            }
+        }
         textures!(
             context,
             update_render_targets(
@@ -5690,6 +5699,12 @@ impl GraphicsPipeline {
         if half.handles_deferred {
             let inline_slices = &half.inline_cbuf_slices[..half.inline_cbuf_count as usize];
             let has_inline = !inline_slices.is_empty();
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::RENDER_MISC.def_handles_calls.inc();
+                if has_inline {
+                    nx2_gpu::perf_counters::RENDER_MISC.def_handles_inline.inc();
+                }
+            }
             let gpu_mem = context.channel.gpu_memory;
             let resolver_ptr: *mut RenderUniformResolver =
                 if let Some(resolver) = render_uniforms.as_deref_mut() {
@@ -5802,6 +5817,25 @@ impl GraphicsPipeline {
             }
         }
 
+        let prof = nx2_gpu::perf_counters::enabled();
+        if prof {
+            nx2_gpu::perf_counters::RENDER_IMG.draws.inc();
+            nx2_gpu::perf_counters::maybe_flush();
+            if half.handles_deferred {
+                let mut dh: u64 = 0x517C_C1B7_2722_0A95 ^ (half.handles.len() as u64);
+                for &word in &half.handles {
+                    dh ^= u64::from(word)
+                        .wrapping_add(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(dh << 6)
+                        .wrapping_add(dh >> 2);
+                }
+                if dh == self.last_deferred_handles_hash && !half.handles.is_empty() {
+                    nx2_gpu::perf_counters::RENDER_MISC.def_handles_same_prev.inc();
+                }
+                self.last_deferred_handles_hash = dh;
+            }
+        }
+
         let via_header_index =
             context.channel.maxwell3d.regs.sampler_binding == SamplerBinding::ViaHeaderBinding;
         let can_cache_images = !spec.has_images
@@ -5816,6 +5850,23 @@ impl GraphicsPipeline {
         let mut handle_hash = 0u64;
         let mut cache_bucket = 0usize;
         let mut hit_slot: Option<usize> = None;
+        if prof && !can_cache_images {
+            if spec.has_images {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_has_images.inc();
+            } else if self.separate_set_layout != vk::DescriptorSetLayout::null() {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_sep_set.inc();
+            } else if num_image_elements == 0 {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_zero_tex.inc();
+            } else if num_image_elements != self.num_textures {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_tex_mismatch.inc();
+            } else if num_image_elements > 32 {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_over32_elems.inc();
+            } else if half.handles.len() > 32 {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_over32_handles.inc();
+            } else {
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_other.inc();
+            }
+        }
         if can_cache_images {
             let mut h: u64 =
                 if via_header_index { 0x9E37_79B9_7F4A_7C15 } else { 0x517C_C1B7_2722_0A95 };
@@ -5836,30 +5887,62 @@ impl GraphicsPipeline {
                 let sampler_table = context.texture_cache.graphics_sampler_table_key();
                 let sampler_changes = context.texture_cache.graphics_sampler_table_changes();
                 let gpu_mem = context.texture_cache.gpu_memory_key();
+                let mut best_miss: u8 = 0; // 0=empty, 1=hashlen, 2=rem, 3=scale, 4=imgtbl, 5=imgchg, 6=smptbl, 7=smpchg, 8=gpumem, 9=hne, 10=imgmatch, 11=smpmatch, 12=sampser
                 for (way, slot) in cache.buckets[cache_bucket].iter_mut().enumerate() {
-                    if !slot.valid
-                        || slot.hash != handle_hash
-                        || slot.via_header_index != via_header_index
-                        || slot.handles.len() != half.handles.len()
-                        || slot.removal_serial != removal_serial
-                        || slot.scale_epoch != scale_epoch
-                        || slot.image_table != image_table
-                        || slot.image_changes != image_changes
-                        || slot.sampler_table != sampler_table
-                        || slot.sampler_changes != sampler_changes
-                        || slot.gpu_memory != gpu_mem
-                        || slot.handles != half.handles
-                    {
+                    if !slot.valid {
                         continue;
                     }
-                    if !context.texture_cache.graphics_images_match(&slot.image_snapshot)
-                        || !context.texture_cache.graphics_samplers_match(&slot.sampler_snapshot)
+                    if slot.hash != handle_hash
+                        || slot.via_header_index != via_header_index
+                        || slot.handles.len() != half.handles.len()
                     {
+                        best_miss = best_miss.max(1);
+                        continue;
+                    }
+                    if slot.removal_serial != removal_serial {
+                        best_miss = best_miss.max(2);
+                        continue;
+                    }
+                    if slot.scale_epoch != scale_epoch {
+                        best_miss = best_miss.max(3);
+                        continue;
+                    }
+                    if slot.image_table != image_table {
+                        best_miss = best_miss.max(4);
+                        continue;
+                    }
+                    if slot.image_changes != image_changes {
+                        best_miss = best_miss.max(5);
+                        continue;
+                    }
+                    if slot.sampler_table != sampler_table {
+                        best_miss = best_miss.max(6);
+                        continue;
+                    }
+                    if slot.sampler_changes != sampler_changes {
+                        best_miss = best_miss.max(7);
+                        continue;
+                    }
+                    if slot.gpu_memory != gpu_mem {
+                        best_miss = best_miss.max(8);
+                        continue;
+                    }
+                    if slot.handles != half.handles {
+                        best_miss = best_miss.max(9);
+                        continue;
+                    }
+                    if !context.texture_cache.graphics_images_match(&slot.image_snapshot) {
+                        best_miss = best_miss.max(10);
+                        continue;
+                    }
+                    if !context.texture_cache.graphics_samplers_match(&slot.sampler_snapshot) {
+                        best_miss = best_miss.max(11);
                         continue;
                     }
                     let sampling_serial = context.texture_cache.sampling_change_serial();
                     if slot.sampling_serial != sampling_serial {
                         if context.texture_cache.sampled_views_change(&slot.views) {
+                            best_miss = best_miss.max(12);
                             continue;
                         }
                         slot.sampling_serial = sampling_serial;
@@ -5874,6 +5957,31 @@ impl GraphicsPipeline {
                     hit_slot = Some(way);
                     break;
                 }
+                if prof {
+                    if hit_slot.is_some() {
+                        nx2_gpu::perf_counters::RENDER_IMG.hit.inc();
+                    } else {
+                        nx2_gpu::perf_counters::RENDER_IMG.miss.inc();
+                        match best_miss {
+                            0 => nx2_gpu::perf_counters::RENDER_IMG.miss_empty_bucket.inc(),
+                            1 => nx2_gpu::perf_counters::RENDER_IMG.miss_hash_or_len.inc(),
+                            2 => nx2_gpu::perf_counters::RENDER_IMG.miss_removal_serial.inc(),
+                            3 => nx2_gpu::perf_counters::RENDER_IMG.miss_scale_epoch.inc(),
+                            4 => nx2_gpu::perf_counters::RENDER_IMG.miss_image_table.inc(),
+                            5 => nx2_gpu::perf_counters::RENDER_IMG.miss_image_changes.inc(),
+                            6 => nx2_gpu::perf_counters::RENDER_IMG.miss_sampler_table.inc(),
+                            7 => nx2_gpu::perf_counters::RENDER_IMG.miss_sampler_changes.inc(),
+                            8 => nx2_gpu::perf_counters::RENDER_IMG.miss_gpu_mem.inc(),
+                            9 => nx2_gpu::perf_counters::RENDER_IMG.miss_handles_ne.inc(),
+                            10 => nx2_gpu::perf_counters::RENDER_IMG.miss_images_match.inc(),
+                            11 => nx2_gpu::perf_counters::RENDER_IMG.miss_samplers_match.inc(),
+                            _ => nx2_gpu::perf_counters::RENDER_IMG.miss_sampling_serial.inc(),
+                        }
+                    }
+                }
+            } else if prof {
+                nx2_gpu::perf_counters::RENDER_IMG.miss.inc();
+                nx2_gpu::perf_counters::RENDER_IMG.miss_no_cache.inc();
             }
         }
 

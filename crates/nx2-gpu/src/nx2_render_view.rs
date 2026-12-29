@@ -656,6 +656,16 @@ impl Writes {
             self.key_words_written = true;
         }
         if events {
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::DRAWS.pack_calls.inc();
+                match packet.words.len() {
+                    0 => crate::perf_counters::DRAWS.pack_w0.inc(),
+                    1 => crate::perf_counters::DRAWS.pack_w1.inc(),
+                    2 => crate::perf_counters::DRAWS.pack_w2.inc(),
+                    3..=4 => crate::perf_counters::DRAWS.pack_w3_4.inc(),
+                    _ => crate::perf_counters::DRAWS.pack_w5p.inc(),
+                }
+            }
             // Unlend fast path: mask `src_flags` directly into `packet.raised` (4 bitwise ANDs),
             // without touching `consumed` or `cleared`.
             if packet.diff.is_some() {

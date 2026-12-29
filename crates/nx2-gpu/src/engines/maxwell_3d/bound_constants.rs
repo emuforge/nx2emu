@@ -252,6 +252,12 @@ impl Context<'_> {
         // notify the caches directly, so an identical write is also a no-op for the host caches.
         let renderer = &mut self.shared.renderer;
         let may_be_gpu = renderer.may_be_gpu_written(device, size as u64);
+        if crate::perf_counters::enabled() {
+            crate::perf_counters::DRAWS.gpu_wr_chk.inc();
+            if may_be_gpu {
+                crate::perf_counters::DRAWS.gpu_wr_hit.inc();
+            }
+        }
         let cached_unchanged = !may_be_gpu
             && match place {
                 Some(place) => memory.physical.matches(place, data),

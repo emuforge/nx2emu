@@ -999,8 +999,15 @@ impl RenderUniformResolver {
     /// per-handle lookups only compare `entry.gpu_page == gpu_page`.
     #[inline]
     pub fn prepare_gpu_page_cache(&mut self, memory_id: usize, map_serial: u64, trans_gen: u64) {
+        let prof = nx2_gpu::perf_counters::enabled();
+        if prof {
+            nx2_gpu::perf_counters::RENDER_MISC.prep_page_calls.inc();
+        }
         let epoch = (memory_id, map_serial, trans_gen);
         if !self.gpu_page_cache_valid || self.gpu_page_cache_epoch != epoch {
+            if prof {
+                nx2_gpu::perf_counters::RENDER_MISC.prep_page_rebuilds.inc();
+            }
             self.gpu_page_cache.fill(RenderGpuPageEntry::default());
             self.gpu_page_cache_epoch = epoch;
             self.gpu_page_cache_valid = true;
@@ -1258,6 +1265,10 @@ impl RenderUniformResolver {
     ) {
         if uniforms.is_empty() {
             return;
+        }
+        if nx2_gpu::perf_counters::enabled() {
+            nx2_gpu::perf_counters::RENDER_MISC.ubo_res_draws.inc();
+            nx2_gpu::perf_counters::RENDER_MISC.ubo_res_entries.add(uniforms.len() as u64);
         }
         if !uniform_stream_reuse_enabled() {
             let pool = &mut self.pool;

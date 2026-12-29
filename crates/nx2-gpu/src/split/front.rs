@@ -607,6 +607,9 @@ impl Context<'_> {
         // Passthrough mode (90%+ of all 3D methods, matching upstream `maxwell_3d.cpp:2362-2381`).
         // Check per-method ownership so a single back-macro register never demotes all 3,584 regs.
         if (flags & (FLAG_EXECUTABLE | FLAG_KNOWN)) == FLAG_KNOWN && !method_back_owned {
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::FRONT.threed_fast.inc();
+            }
             let maxwell_3d = &mut self.channel.engines.maxwell_3d;
             let control = maxwell_3d.shadow_state.shadow_ram_control;
             match control {
@@ -678,6 +681,9 @@ impl Context<'_> {
                     shadow_kept,
                     from_macro,
                 ) {
+                    if crate::perf_counters::enabled() {
+                        crate::perf_counters::FRONT.threed_loop_skip.inc();
+                    }
                     return;
                 }
             }
@@ -690,6 +696,9 @@ impl Context<'_> {
                     .any(|r| self.channel.front.is_back_owned(r));
             let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
             if !cb_regs_back && control != ShadowRamControl::Replay {
+                if crate::perf_counters::enabled() {
+                    crate::perf_counters::FRONT.threed_cb_fast.inc();
+                }
                 self.front_flush_instances();
                 let tracked =
                     matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
@@ -802,6 +811,10 @@ impl Context<'_> {
         has_back_owned: bool,
         from_macro: bool,
     ) {
+        if crate::perf_counters::enabled() {
+            crate::perf_counters::FRONT.threed_slow.inc();
+            crate::perf_counters::note_front_slow_method(method);
+        }
         let class = Class::Threed;
         // Plain non-executable unknown 3D state write in Track / TrackWithFilter / Passthrough.
         if (flags & FLAG_EXECUTABLE) == 0

@@ -31,6 +31,7 @@ pub mod nx2;
 pub mod nx2_fast_draw;
 pub mod nx2_render_follower;
 pub mod nx2_render_view;
+pub mod perf_counters;
 mod port;
 pub mod present_pacer;
 pub mod pushbuffer;

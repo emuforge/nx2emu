@@ -411,6 +411,10 @@ impl Context<'_> {
         groups: Dirty,
         mut dirty_bits: [u64; 4],
     ) {
+        if crate::perf_counters::enabled() {
+            crate::perf_counters::DRAWS.state_calls.inc();
+            crate::perf_counters::DRAWS.state_regs.add(writes.len() as u64);
+        }
         if self.channel.engines.maxwell_3d.draw_manager.has_deferred_draw() {
             self.draw_deferred(true);
         }
@@ -781,6 +785,9 @@ impl Context<'_> {
         is_last_call: bool,
         data_ram: &mut [u32],
     ) {
+        if crate::perf_counters::enabled() {
+            crate::perf_counters::FRONT.macro_calls.inc();
+        }
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         // Fast path for complete single-packet macro invocations (99%+ of calls): read directly
         // from `words` without copying into `macro_params` (`FrontCallMacroDirect`).
@@ -1093,8 +1100,20 @@ impl Context<'_> {
         let room = size.saturating_sub(offset) as usize / 4;
         const { assert!(cfg!(target_endian = "little"), "the console's order of bytes") };
         let bytes: &[u8] = bytemuck::cast_slice(&words[..words.len().min(room)]);
-        if !bytes.is_empty() && !self.write_bound_constant_buffer(address, size, offset, bytes) {
-            self.process_cb_multi_data_fallback(address + u64::from(offset), bytes);
+        if !bytes.is_empty() {
+            let fast = self.write_bound_constant_buffer(address, size, offset, bytes);
+            if crate::perf_counters::enabled() {
+                crate::perf_counters::DRAWS.cb_multi_calls.inc();
+                crate::perf_counters::DRAWS.cb_multi_bytes.add(bytes.len() as u64);
+                if fast {
+                    crate::perf_counters::DRAWS.cb_multi_fast.inc();
+                } else {
+                    crate::perf_counters::DRAWS.cb_multi_fallback.inc();
+                }
+            }
+            if !fast {
+                self.process_cb_multi_data_fallback(address + u64::from(offset), bytes);
+            }
         }
         if bytes.len() != words.len() * 4 {
             self.note_unknown_cb("constants past the end of their buffer");

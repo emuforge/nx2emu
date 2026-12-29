@@ -650,6 +650,7 @@ impl Worker {
             .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
         {
             self.gpu.shared.catch_up();
+            crate::perf_counters::flush_now();
             eprintln!("GPU split report:\n{}", self.report());
         }
         // Whoever waits for an image gets it back.
@@ -666,6 +667,11 @@ impl Worker {
         jobs: &Receiver<Job>,
         after: Duration,
     ) -> Result<Job, RecvTimeoutError> {
+        let prof = crate::perf_counters::enabled();
+        if prof {
+            crate::perf_counters::FRONT.poll_enter.inc();
+            crate::perf_counters::maybe_flush();
+        }
         if self.gpu.shared.semaphores.any_latched() {
             return Err(RecvTimeoutError::Timeout);
         }
@@ -678,6 +684,9 @@ impl Worker {
         if !can_fast_poll {
             return jobs.recv_timeout(after);
         }
+        if prof {
+            crate::perf_counters::FRONT.fast_poll_enter.inc();
+        }
         let mut now = Instant::now();
         let poll_end =
             (now + PENDING_POLL_PERIOD).min(self.moved + POLLS_FAST_FOR).min(now + after);
@@ -685,13 +694,21 @@ impl Worker {
         let split = self.gpu.shared.split.as_deref();
         loop {
             match jobs.try_recv() {
-                Ok(job) => return Ok(job),
+                Ok(job) => {
+                    if prof {
+                        crate::perf_counters::FRONT.woke_job.inc();
+                    }
+                    return Ok(job);
+                }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     return Err(RecvTimeoutError::Disconnected);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
             if self.gpu.shared.semaphores.word_stored(&device_memory) {
+                if prof {
+                    crate::perf_counters::FRONT.woke_word.inc();
+                }
                 return Err(RecvTimeoutError::Timeout);
             }
             if has_pending_ticks && let Some(split) = split {
@@ -701,7 +718,12 @@ impl Worker {
                     {
                         self.gpu.shared.semaphores.wait_for_gpu_tick(tick);
                         match split.view.gpu_tick_status(tick) {
-                            Some((true, _)) | None => return Err(RecvTimeoutError::Timeout),
+                            Some((true, _)) | None => {
+                                if prof {
+                                    crate::perf_counters::FRONT.woke_tick.inc();
+                                }
+                                return Err(RecvTimeoutError::Timeout);
+                            }
                             Some((false, false)) => {
                                 if !split.view.request_render_flush() {
                                     split.ring.request_flush();
@@ -714,9 +736,17 @@ impl Worker {
             }
             let step_end = (now + WORD_CHECK_PERIOD).min(poll_end);
             loop {
+                if prof {
+                    crate::perf_counters::FRONT.spin_iters.add(16);
+                }
                 for _ in 0..16 {
                     match jobs.try_recv() {
-                        Ok(job) => return Ok(job),
+                        Ok(job) => {
+                            if prof {
+                                crate::perf_counters::FRONT.woke_job.inc();
+                            }
+                            return Ok(job);
+                        }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             return Err(RecvTimeoutError::Disconnected);
                         }
@@ -729,6 +759,9 @@ impl Worker {
                 }
             }
             if now >= poll_end {
+                if prof {
+                    crate::perf_counters::FRONT.poll_timeout.inc();
+                }
                 return Err(RecvTimeoutError::Timeout);
             }
         }
