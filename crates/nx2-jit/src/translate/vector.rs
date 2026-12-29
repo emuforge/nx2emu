@@ -306,6 +306,9 @@ impl Block {
     /// The same, where all is zero above `size` bytes.
     fn set_number(&mut self, d: u32, from: Reg, size: u32) {
         self.in_arithmetic = false;
+        if from < 4 {
+            self.pinned_vectors = 0;
+        }
         let reg = self.hold_vector(d, false);
         self.sse(0, false, 0x0f28, reg, from);
         self.is_now(reg, d, size);
@@ -476,15 +479,20 @@ impl Block {
 
     /// An AVX instruction for 128 bits, with two words of the core's table.
     fn with_table(&mut self, map: u8, opcode: u8, to: Reg, from: Reg, word: usize) {
+        let offset = Self::table(word).offset;
+        let short = i8::try_from(offset).ok();
         self.code.extend([
             0xc4,
             ((!to >> 3 & 1) << 7) | 0x40 | map,
             (!from & 15) << 3 | 1,
             opcode,
-            0x47 | (to & 7) << 3,
+            (if short.is_some() { 0x47 } else { 0x87 }) | (to & 7) << 3,
         ]);
-        let offset = Self::table(word).offset;
-        self.byte(i8::try_from(offset).expect("the numbers are near") as u8);
+        if let Some(disp) = short {
+            self.byte(disp as u8);
+        } else {
+            self.code.extend(offset.to_le_bytes());
+        }
     }
 
     /// FMA of three registers: `a` changes. `opcode` is for the form 231.
@@ -682,25 +690,20 @@ impl Block {
                 self.with_table(1, 0xdb, to, a, WORD_NUMBERS + if f == Double { 6 } else { 0 }); // VPAND
                 self.is_now(to, d, f.size());
             }
+            Op::FnegScalar if bits(word, 22, 2) != 3 => {
+                let a = self.read(0, n, f.size(), true);
+                let to = self.hold_vector(d, false);
+                self.with_table(1, 0xef, to, a, WORD_NUMBERS + if f == Double { 20 } else { 18 }); // VPXOR
+                self.is_now(to, d, f.size());
+            }
             Op::FabsScalar | Op::FnegScalar => {
                 self.clobber();
-                if bits(word, 22, 2) == 3 {
-                    self.take_lane(RAX, n, 0, 1);
-                    self.opcode(0, false, 0x0fba, 0, 0, RAX, false);
-                    self.byte(if op == Op::FabsScalar { 0xf0 } else { 0xf8 } | RAX);
-                    self.byte(15);
-                    self.sse(0x66, false, 0x0f6e, 0, RAX);
-                    self.set_number(d, 0, 4);
-                    return;
-                }
-                let double = f == Double;
-                self.take_lane(RAX, n, 0, if double { 3 } else { 2 });
-                // BTR or BTC of the sign.
-                self.opcode(0, double, 0x0fba, 0, 0, RAX, false);
+                self.take_lane(RAX, n, 0, 1);
+                self.opcode(0, false, 0x0fba, 0, 0, RAX, false);
                 self.byte(if op == Op::FabsScalar { 0xf0 } else { 0xf8 } | RAX);
-                self.byte(if double { 63 } else { 31 });
-                self.sse(0x66, double, 0x0f6e, 0, RAX);
-                self.set_number(d, 0, f.size());
+                self.byte(15);
+                self.sse(0x66, false, 0x0f6e, 0, RAX);
+                self.set_number(d, 0, 4);
             }
             Op::FmovImm => {
                 if bits(word, 22, 2) == 3 {
@@ -713,8 +716,9 @@ impl Block {
                     self.set_number(d, 0, 4);
                 } else {
                     self.number(RAX, constant(f == Double, bits(word, 13, 8)));
-                    self.sse(0x66, true, 0x0f6e, 0, RAX);
-                    self.set_number(d, 0, f.size());
+                    let to = self.hold_vector(d, false);
+                    self.sse(0x66, true, 0x0f6e, to, RAX);
+                    self.is_now(to, d, f.size());
                 }
             }
             Op::FmovGen => {
@@ -742,31 +746,45 @@ impl Block {
                 if upper {
                     self.put_lane(d, 8, 3, from);
                 } else {
-                    self.sse(0x66, wide, 0x0f6e, 0, from);
-                    self.set_number(d, 0, if wide { 8 } else { 4 });
+                    let to = self.hold_vector(d, false);
+                    self.sse(0x66, wide, 0x0f6e, to, from);
+                    self.is_now(to, d, if wide { 8 } else { 4 });
                 }
             }
             Op::ModifiedImm => {
                 let mode = bits(word, 12, 4);
-                self.number(RAX, modified_immediate(word));
-                self.sse(0x66, true, 0x0f6e, 0, RAX);
-                if q {
-                    self.sse(0x66, false, 0x0f6c, 0, 0); // PUNPCKLQDQ
-                }
+                let imm = modified_immediate(word);
                 if mode < 12 && mode & 1 == 1 {
                     // ORR and BIC
+                    self.number(RAX, imm);
+                    self.sse(0x66, true, 0x0f6e, 0, RAX);
+                    if q {
+                        self.sse(0x66, false, 0x0f6c, 0, 0); // PUNPCKLQDQ
+                    }
                     self.get(1, d, 0, if q { 16 } else { 8 });
                     self.sse(0x66, false, if bit(word, 29) { 0x0fdb } else { 0x0feb }, 0, 1);
+                    self.set_v(d, 0);
+                } else {
+                    let to = self.hold_vector(d, false);
+                    if imm == 0 {
+                        self.sse(0x66, false, 0x0fef, to, to); // PXOR to, to
+                    } else {
+                        self.number(RAX, imm);
+                        self.sse(0x66, true, 0x0f6e, to, RAX);
+                        if q {
+                            self.sse(0x66, false, 0x0f6c, to, to); // PUNPCKLQDQ
+                        }
+                    }
+                    self.is_now(to, d, if q { 16 } else { 8 });
                 }
-                self.set_v(d, 0);
             }
             Op::InsGeneral | Op::InsElement | Op::Umov | Op::DupScalar => self.element(op, word),
             Op::Fcsel => {
                 // Both before the jump, as what is held has to be the same on both ways.
-                self.hold_vector(n, true);
-                self.hold_vector(m, true);
-                let holds = self.condition(bits(word, 12, 4));
+                let vn = self.hold_vector(n, true);
+                let vm = self.hold_vector(m, true);
                 if bits(word, 22, 2) == 3 {
+                    let holds = self.condition(bits(word, 12, 4));
                     self.take_lane(RAX, m, 0, 1);
                     let start = self.code.len() + 2;
                     if holds != CC_ALWAYS {
@@ -780,16 +798,39 @@ impl Block {
                     self.set_number(d, 0, 4);
                     return;
                 }
-                self.number_of(0, m, f);
-                let start = self.code.len() + 2;
-                if holds != CC_ALWAYS {
+                let known_n = self.held.vectors[vn as usize].map_or(16, |h| h.size);
+                let known_m = self.held.vectors[vm as usize].map_or(16, |h| h.size);
+                let to = self.hold_vector(d, false);
+                let holds = self.condition(bits(word, 12, 4));
+                let size = f.size();
+                if holds == CC_ALWAYS {
+                    if to != vn || known_n > size {
+                        self.get(to, n, 0, size);
+                    }
+                } else if to == vn {
+                    if known_n > size {
+                        self.get(to, n, 0, size);
+                    }
+                    let start = self.code.len() + 2;
+                    self.code.extend([0x70 | holds, 0]);
+                    self.get(to, m, 0, size);
+                    self.code[start - 1] = (self.code.len() - start) as u8;
+                } else if to == vm {
+                    if known_m > size {
+                        self.get(to, m, 0, size);
+                    }
+                    let start = self.code.len() + 2;
                     self.code.extend([0x70 | holds ^ 1, 0]);
-                }
-                self.number_of(0, n, f);
-                if holds != CC_ALWAYS {
+                    self.get(to, n, 0, size);
+                    self.code[start - 1] = (self.code.len() - start) as u8;
+                } else {
+                    self.get(to, m, 0, size);
+                    let start = self.code.len() + 2;
+                    self.code.extend([0x70 | holds ^ 1, 0]);
+                    self.get(to, n, 0, size);
                     self.code[start - 1] = (self.code.len() - start) as u8;
                 }
-                self.set_number(d, 0, f.size());
+                self.is_now(to, d, size);
             }
             Op::Fcmp => {
                 self.arithmetic(op, word);
@@ -832,13 +873,33 @@ impl Block {
             }
             Op::Fabs | Op::Fneg => {
                 let size = if q { 16 } else { 8 };
-                let one = if bit(word, 20) {
-                    0x8000_8000_8000_8000
-                } else if f == Double {
-                    1 << 63
-                } else {
-                    0x8000_0000_8000_0000
-                };
+                if !bit(word, 20) {
+                    let a = self.read(0, n, size, true);
+                    let to = self.hold_vector(d, false);
+                    if op == Op::Fabs {
+                        self.with_table(
+                            1,
+                            0xdb,
+                            to,
+                            a,
+                            WORD_NUMBERS + if f == Double { 6 } else { 0 },
+                        );
+                    } else {
+                        self.with_table(
+                            1,
+                            0xef,
+                            to,
+                            a,
+                            WORD_NUMBERS + if f == Double { 24 } else { 22 },
+                        );
+                        if !q {
+                            self.sse(0xf3, false, 0x0f7e, to, to);
+                        }
+                    }
+                    self.is_now(to, d, size);
+                    return;
+                }
+                let one = 0x8000_8000_8000_8000;
                 self.number(RAX, if op == Op::Fabs { !one } else { one });
                 self.xmm_from(1, RAX);
                 self.sse(0x66, false, 0x0f6c, 1, 1); // PUNPCKLQDQ

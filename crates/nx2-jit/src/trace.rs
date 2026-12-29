@@ -60,9 +60,135 @@ pub fn jump(step: &Step) -> Option<(u64, bool)> {
     }
 }
 
-/// Whether an instruction can write X30, by all fields that name a register.
-fn may_write_link(word: u32) -> bool {
-    [0, 5, 10, 16].into_iter().any(|field| bits(word, field, 5) >= 29)
+/// Whether an instruction can write `X30` (the link register).
+fn may_write_link(op: Op, word: u32) -> bool {
+    let rd = bits(word, 0, 5);
+    let rn = bits(word, 5, 5);
+    let rt2 = bits(word, 10, 5);
+    let rs = bits(word, 16, 5);
+    match op {
+        // Pure control/hint/compare/store-without-writeback/SIMD-without-GPR-write ops.
+        Op::Hint
+        | Op::Clrex
+        | Op::Barrier
+        | Op::Cfinv
+        | Op::Xaflag
+        | Op::Axflag
+        | Op::DcZva
+        | Op::DcClean
+        | Op::IcIvau
+        | Op::Msr
+        | Op::Prfm
+        | Op::Rmif
+        | Op::Setf
+        | Op::CondCmp
+        | Op::Fcmp
+        | Op::Fccmp
+        | Op::Stlr
+        | Op::LdrLitSimd
+        | Op::LdStSimdUnscaled
+        | Op::LdStSimdReg
+        | Op::LdStSimdUnsigned => false,
+        Op::Pair => {
+            let load = bit(word, 22);
+            let writeback = bits(word, 23, 2) != 2;
+            (load && (rd == 30 || rt2 == 30)) || (writeback && rn == 30)
+        }
+        Op::PairSimd => bits(word, 23, 2) != 2 && rn == 30,
+        Op::LdStIndexed | Op::Ldra => rd == 30 || rn == 30,
+        Op::LdStSimdIndexed | Op::Structures | Op::StructureElement | Op::Stg | Op::Stgp => {
+            rn == 30
+        }
+        Op::Ldxp => rd == 30 || rt2 == 30,
+        Op::Stxr | Op::Stxp | Op::Cas => rs == 30,
+        Op::Casp => rs == 29 || rs == 30,
+        // Scalar/vector FP & ASIMD ops that never write a GPR (unlike FmovGen/FcvtInt/FcvtFixed/Umov).
+        Op::FmovReg
+        | Op::FabsScalar
+        | Op::FnegScalar
+        | Op::FsqrtScalar
+        | Op::Fcvt
+        | Op::FrintScalar
+        | Op::FmulScalar
+        | Op::FdivScalar
+        | Op::FaddScalar
+        | Op::FsubScalar
+        | Op::FmaxScalar
+        | Op::FminScalar
+        | Op::FmaxnmScalar
+        | Op::FminnmScalar
+        | Op::FnmulScalar
+        | Op::FmaddScalar
+        | Op::Fcsel
+        | Op::FmovImm
+        | Op::CvtfInt
+        | Op::CvtfFixed
+        | Op::ModifiedImm
+        | Op::InsGeneral
+        | Op::InsElement
+        | Op::DupScalar
+        | Op::Cvtf
+        | Op::CvtfFixedVector
+        | Op::FcvtFixedVector
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Fmax
+        | Op::Fmin
+        | Op::Fmaxnm
+        | Op::Fminnm
+        | Op::FmulElement
+        | Op::Fmla
+        | Op::Fmls
+        | Op::FmlaFmlsElement
+        | Op::Fmulx
+        | Op::FmulxElement
+        | Op::Fcmeq
+        | Op::Fcmge
+        | Op::Fcmgt
+        | Op::Facge
+        | Op::Facgt
+        | Op::Fabs
+        | Op::Fneg
+        | Op::Fsqrt
+        | Op::FcmgtZero
+        | Op::FcmgeZero
+        | Op::FcmeqZero
+        | Op::FcmleZero
+        | Op::FcmltZero
+        | Op::Fcvtl
+        | Op::Fcvtn
+        | Op::FaddpScalar
+        | Op::FmaxpScalar
+        | Op::FmaxnmpScalar
+        | Op::FmaxAcross
+        | Op::FmaxnmAcross
+        | Op::FaddPair
+        | Op::FmaxPair
+        | Op::FminPair
+        | Op::FmaxnmPair
+        | Op::FminnmPair
+        | Op::Fabd
+        | Op::Frintn
+        | Op::Frintp
+        | Op::Frintm
+        | Op::Frintz
+        | Op::Frinta
+        | Op::Frintx
+        | Op::Frinti
+        | Op::Fcvtzs
+        | Op::Fcvtns
+        | Op::Fcvtps
+        | Op::Fcvtms
+        | Op::Fcvtas
+        | Op::Frsqrte
+        | Op::Frecpe
+        | Op::Frsqrts
+        | Op::Frecps => false,
+        // All remaining ALU, load, conversion-to-GPR, and vector-to-GPR ops only write Rd (bits 0..5).
+        _ => rd == 30,
+    }
 }
 
 pub fn reads_flags(op: Op) -> bool {
@@ -153,7 +279,7 @@ impl Trace {
                 }
                 _ => {
                     trace.steps.push(step);
-                    if may_write_link(word_here) {
+                    if may_write_link(op, word_here) {
                         link = None;
                     }
                     next

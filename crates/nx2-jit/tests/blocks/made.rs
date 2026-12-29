@@ -377,7 +377,7 @@ pub fn compare_programs(jit: &Jit, programs: &[Block], sums: &mut Sums) {
             let exit = one.interpreter.run(&mut expected, if early { done } else { part });
             let ended = exit != Exit::Preempted;
             let same = [
-                ("the count", !early || (1..=part).contains(&done) && done + 63 >= part),
+                ("the count", !early || (1..=part).contains(&done) && done + 95 >= part),
                 ("the exit", exit == other_exit),
                 ("PC", t.pc == expected.pc),
                 ("X", t.x == expected.x),

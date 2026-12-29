@@ -2083,6 +2083,9 @@ impl Block {
                 } else {
                     self.zeros(0);
                     for k in 0..count {
+                        // Each table register is copied immediately into scratch XMM2, so release
+                        // earlier input pins to keep 4-register TBL/TBX within the dynamic pool.
+                        self.pinned_vectors = 0;
                         self.get(2, (n + k) % 32, 0, 16);
                         self.constant(3, (0x7070_7070_7070_7070, 0x7070_7070_7070_7070));
                         self.packed(0xdc, 3, 1);

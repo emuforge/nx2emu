@@ -58,10 +58,12 @@ pub const WORD_TLB_BASE: usize = 9;
 /// for flushing denormal winners of FMAX/FMIN under DAZ/FTZ.
 /// Words `21..=31` (`+0..=+10`, used by `with_table`) all fit in an `i8` `disp8` offset from `R15`.
 pub const WORD_NUMBERS: usize = WORD_TLB_BASE + TLB_STRIDE * TLB_SLOTS;
-pub const NUMBERS: [u64; 18] = {
+pub const NUMBERS: [u64; 26] = {
     let (all, inf, least, one) = (0x7fff_ffff, 0x7f80_0000, 0x0080_0000, 0x3f80_0000);
     let (all_64, inf_64, least_64, one_64) =
         (u64::MAX >> 1, 0x7ff0_0000_0000_0000, 1 << 52, 0x3ff0_0000_0000_0000);
+    let sign_32 = 0x8000_0000u64;
+    let sign_64 = 1u64 << 63;
     [
         all | all << 32,
         all | all << 32,
@@ -81,6 +83,17 @@ pub const NUMBERS: [u64; 18] = {
         one | one << 32,
         one_64,
         one_64,
+        // Scalar sign masks (upper lanes strictly zero so VPXOR preserves upper zeros):
+        // +18: scalar f32, +20: scalar f64.
+        sign_32,
+        0,
+        sign_64,
+        0,
+        // Vector sign masks: +22: 4x f32, +24: 2x f64.
+        sign_32 | sign_32 << 32,
+        sign_32 | sign_32 << 32,
+        sign_64,
+        sign_64,
     ]
 };
 /// What an atomic access is done with: the core, and a function, which is an [`Atomic`].
@@ -1143,8 +1156,7 @@ impl Block {
                 let s = &trace.steps[j];
                 if matches!(
                     s.op,
-                    Op::BranchReg
-                        | Op::Svc
+                    Op::Svc
                         | Op::Brk
                         | Op::Barrier
                         | Op::Ldar
@@ -1152,13 +1164,14 @@ impl Block {
                         | Op::DcClean
                         | Op::Structures
                         | Op::StructureElement
-                ) || (s.op == Op::B && bit(s.word, 31))
+                ) || (s.op == Op::BranchReg && j + 1 == trace.steps.len())
+                    || (s.op == Op::B && bit(s.word, 31))
                     || ATOMIC.contains(&s.op)
                 {
                     break;
                 }
-                if s.op == Op::B {
-                    // Unconditional non-call branch inlined into the trace emits no host code.
+                if s.op == Op::B || s.op == Op::BranchReg {
+                    // Unconditional non-call branch or inlined RET emits no host code.
                     continue;
                 }
                 if matches!(s.op, Op::BCond | Op::Cbz | Op::Tbz) {
