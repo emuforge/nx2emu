@@ -9461,15 +9461,25 @@ impl RasterizerVulkan {
         let start = align_down(addr, DEVICE_PAGESIZE as usize);
         let end = align_up(addr + size, DEVICE_PAGESIZE as usize);
         let len = end - start;
-        if self.buffer_cache_runtime.nx2_owes(start, len)
-            || self.texture_cache.page_filter.any(addr, size)
-        {
+        if self.buffer_cache_runtime.nx2_owes(start, len) {
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::WAITS.rb_miss_owes.inc();
+            }
+            return None;
+        }
+        if self.texture_cache.page_filter.any(addr, size) {
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::WAITS.rb_miss_tex.inc();
+            }
             return None;
         }
         if !self.buffer_cache.flushes_on_cpu_read() || !nx2_may_be_gpu_written(addr, size) {
             return Some(None);
         }
         if !self.note_cpu_writes_unlent() {
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::WAITS.rb_miss_cpuw.inc();
+            }
             return None;
         }
         if !self.buffer_cache.is_region_gpu_modified(start, len as usize)
@@ -9478,7 +9488,12 @@ impl RasterizerVulkan {
             self.buffer_cache.forget_read_traps(start, len);
             return Some(None);
         }
-        let tick = self.buffer_cache.try_unlent_in_flight_read_tick(start, len)?;
+        let Some(tick) = self.buffer_cache.try_unlent_in_flight_read_tick(start, len) else {
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::WAITS.rb_miss_infl.inc();
+            }
+            return None;
+        };
         let master = Arc::clone(self.scheduler.get_master_semaphore());
         if master.is_free(tick) || {
             master.refresh();
@@ -9494,12 +9509,18 @@ impl RasterizerVulkan {
                     return Some(None);
                 }
             }
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::WAITS.rb_miss_unsub.inc();
+            }
             return None;
         }
         if self.scheduler.is_submitted(tick) {
             self.buffer_cache.forget_read_traps(start, len);
             self.buffer_cache.note_read_back_range(start, end, true);
             return Some(Some(tick));
+        }
+        if nx2_gpu::perf_counters::enabled() {
+            nx2_gpu::perf_counters::WAITS.rb_miss_unsub.inc();
         }
         None
     }

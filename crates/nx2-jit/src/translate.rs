@@ -505,6 +505,8 @@ struct Block {
     given_up: Vec<i64>,
     /// The instruction had small operands before. See [`crate::trace::Usual`].
     small: bool,
+    /// Constant 64-bit value for a folded read-only load (`Step::const_u64`).
+    const_u64: Option<u64>,
     /// The end of the jump for when it has one now. There is no result then.
     found_small: Option<i64>,
     /// Where the last check of a result ends.
@@ -907,6 +909,7 @@ impl Block {
             before: Registers::default(),
             given_up: Vec::new(),
             small: false,
+            const_u64: None,
             found_small: None,
             checked_result: 0,
             cold: Vec::new(),
@@ -989,6 +992,9 @@ impl Block {
             loads_into_base: bool,
         }
         let coalesce_op = |step: &Step| -> Option<CoalesceOp> {
+            if step.const_u64.is_some() {
+                return None;
+            }
             let w = step.word;
             let n = bits(w, 5, 5);
             let base = if n == 31 { REG_SP as u32 } else { n };
@@ -1152,6 +1158,19 @@ impl Block {
             let mut group_write = op0.is_write;
             let mut clobbered = false;
             let mut past_branch = false;
+            let is_inlined_call = |idx: usize| -> bool {
+                let calls = |s: &Step| match s.op {
+                    Op::B => bit(s.word, 31),
+                    Op::BranchReg => bits(s.word, 21, 2) != 0 || s.const_u64.is_none(),
+                    _ => false,
+                };
+                let other = (idx + 1..trace.steps.len()).find(|&m| calls(&trace.steps[m]));
+                other.is_some_and(|m| {
+                    trace.steps[m].op == Op::BranchReg
+                        && bits(trace.steps[m].word, 21, 2) == 2
+                        && m + 1 < trace.steps.len()
+                })
+            };
             for j in i + 1..trace.steps.len() {
                 let s = &trace.steps[j];
                 if matches!(
@@ -1164,14 +1183,27 @@ impl Block {
                         | Op::DcClean
                         | Op::Structures
                         | Op::StructureElement
-                ) || (s.op == Op::BranchReg && j + 1 == trace.steps.len())
-                    || (s.op == Op::B && bit(s.word, 31))
+                ) || (s.op == Op::BranchReg && s.const_u64.is_none() && j + 1 == trace.steps.len())
+                    || (((s.op == Op::B && bit(s.word, 31))
+                        || (s.op == Op::BranchReg
+                            && s.const_u64.is_some()
+                            && bits(s.word, 21, 2) == 1))
+                        && (op0.base == 30 || !is_inlined_call(j)))
                     || ATOMIC.contains(&s.op)
                 {
                     break;
                 }
-                if s.op == Op::B || s.op == Op::BranchReg {
-                    // Unconditional non-call branch or inlined RET emits no host code.
+                if (s.op == Op::B && !bit(s.word, 31))
+                    || (s.op == Op::BranchReg && bits(s.word, 21, 2) != 1)
+                {
+                    // Unconditional non-call branch, folded BR, or inlined RET emits no host code.
+                    continue;
+                }
+                if (s.op == Op::B && bit(s.word, 31))
+                    || (s.op == Op::BranchReg && bits(s.word, 21, 2) == 1)
+                {
+                    // Inlined leaf BL/BLR (op0.base != 30): writes X30 and may clobber RCX.
+                    clobbered = true;
                     continue;
                 }
                 if matches!(s.op, Op::BCond | Op::Cbz | Op::Tbz) {
@@ -1406,22 +1438,32 @@ impl Block {
             // that are never overwritten by non-base-update ops inside a barrier/call-free loop.
             // Inlined leaf `BL ... RET` pairs never leave the loop on the hot path.
             let has_barrier_or_call = trace.steps.iter().enumerate().any(|(idx, step)| {
+                let calls = |s: &Step| match s.op {
+                    Op::B => bit(s.word, 31),
+                    Op::BranchReg => bits(s.word, 21, 2) != 0 || s.const_u64.is_none(),
+                    _ => false,
+                };
+                let is_call = (step.op == Op::B && bit(step.word, 31))
+                    || (step.op == Op::BranchReg
+                        && step.const_u64.is_some()
+                        && bits(step.word, 21, 2) == 1);
                 matches!(step.op, Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk)
                     || ATOMIC.contains(&step.op)
-                    || (step.op == Op::BranchReg && idx + 1 == trace.steps.len())
-                    || (step.op == Op::B && bit(step.word, 31) && {
-                        let calls = |s: &Step| match s.op {
-                            Op::B => bit(s.word, 31),
-                            op => op == Op::BranchReg,
-                        };
+                    || (step.op == Op::BranchReg
+                        && step.const_u64.is_none()
+                        && idx + 1 == trace.steps.len())
+                    || (is_call && {
                         let other = (idx + 1..trace.steps.len()).find(|&m| calls(&trace.steps[m]));
                         !other.is_some_and(|m| {
-                            trace.steps[m].op == Op::BranchReg && m + 1 < trace.steps.len()
+                            trace.steps[m].op == Op::BranchReg
+                                && bits(trace.steps[m].word, 21, 2) == 2
+                                && m + 1 < trace.steps.len()
                         })
                     })
             });
             if !has_barrier_or_call {
-                // Entries: (guest, is_write, hits, max_span)
+                // Entries: (guest, is_write, hits, max_span) — share one writable slot across
+                // reads and writes of the same base register (`TABLE_FAST_WRITE` implies read).
                 let mut candidates: Vec<(u32, bool, u32, u32)> = Vec::new();
                 for (idx, step) in trace.steps.iter().enumerate() {
                     let Some((guest, is_write, span)) = mem_info(&self.coalesce, idx, step) else {
@@ -1430,9 +1472,8 @@ impl Block {
                     if (unsafe_base_writes >> guest) & 1 != 0 || span > 4096 {
                         continue;
                     }
-                    if let Some(entry) =
-                        candidates.iter_mut().find(|e| e.0 == guest && e.1 == is_write)
-                    {
+                    if let Some(entry) = candidates.iter_mut().find(|e| e.0 == guest) {
+                        entry.1 |= is_write;
                         entry.2 += 1;
                         entry.3 = entry.3.max(span);
                     } else {
@@ -1469,10 +1510,35 @@ impl Block {
         for (n, step) in trace.steps.iter().enumerate() {
             (self.pinned, self.pinned_vectors) = (0, 0);
             (self.now, self.wanted) = (n, (wanted[n], wanted[n + 1]));
-            (self.pc, self.small) = (step.pc, step.small);
+            (self.pc, self.small, self.const_u64) = (step.pc, step.small, step.const_u64);
             let next = trace.steps.get(n + 1).map(|step| step.pc);
             self.next = trace.steps.get(n + 1).map(|step| step.word);
             end = Some(step.pc.wrapping_add(4));
+            if step.op == Op::BranchReg
+                && let Some(target) = step.const_u64
+            {
+                if bits(step.word, 21, 2) == 1 {
+                    let (link, next_pc) = (self.result(30), step.pc.wrapping_add(4));
+                    self.number(link, next_pc);
+                    let calls = |s: &Step| match s.op {
+                        Op::B => bit(s.word, 31),
+                        Op::BranchReg => bits(s.word, 21, 2) != 0 || s.const_u64.is_none(),
+                        _ => false,
+                    };
+                    let other = (n + 1..trace.steps.len()).find(|&m| calls(&trace.steps[m]));
+                    if other.is_some_and(|m| {
+                        trace.steps[m].op == Op::BranchReg
+                            && bits(trace.steps[m].word, 21, 2) == 2
+                            && m + 1 < trace.steps.len()
+                    }) {
+                        self.returns = Some(next_pc);
+                    } else {
+                        self.call(link, next_pc);
+                    }
+                }
+                end = Some(target);
+                continue;
+            }
             let Some((target, conditional)) = jump(step) else {
                 if step.op == Op::BranchReg && next.is_some() {
                     // It returns to a call in this block.
@@ -1489,11 +1555,14 @@ impl Block {
                     // Whether the next one of these is its return, with the program going on behind it in this block.
                     let calls = |step: &Step| match step.op {
                         Op::B => bit(step.word, 31),
-                        op => op == Op::BranchReg,
+                        Op::BranchReg => bits(step.word, 21, 2) != 0 || step.const_u64.is_none(),
+                        _ => false,
                     };
                     let other = (n + 1..trace.steps.len()).find(|&m| calls(&trace.steps[m]));
                     if other.is_some_and(|m| {
-                        trace.steps[m].op == Op::BranchReg && m + 1 < trace.steps.len()
+                        trace.steps[m].op == Op::BranchReg
+                            && bits(trace.steps[m].word, 21, 2) == 2
+                            && m + 1 < trace.steps.len()
                     }) {
                         self.returns = Some(next);
                     } else {
@@ -1957,10 +2026,7 @@ impl Block {
                 })
                 .or_else(|| {
                     self.cached_tlb.iter().enumerate().find_map(|(i, c)| {
-                        c.filter(|c| {
-                            c.guest == guest && c.writable && !is_write && c.loop_limit.is_none()
-                        })
-                        .map(|c| (i, c))
+                        c.filter(|c| c.guest == guest && c.writable && !is_write).map(|c| (i, c))
                     })
                 })
         } else {
@@ -2006,7 +2072,7 @@ impl Block {
                 span,
                 is_write,
                 slot_idx,
-                update_slot: cached.loop_limit.is_some() || is_write || !cached.writable,
+                update_slot: is_write || !cached.writable,
                 loop_limit: cached.loop_limit,
                 held,
                 flags,
@@ -2734,6 +2800,12 @@ impl Block {
                 self.mov(true, to, RDX);
             }
             Op::LdStUnsigned => {
+                if let Some(val) = self.const_u64 {
+                    let to = self.result(d);
+                    self.number(to, val);
+                    self.known[d as usize] = (d != 31).then_some(val);
+                    return false;
+                }
                 let scale = bits(word, 30, 2);
                 let offset = (bits(word, 10, 12) << scale) as i32;
                 let mem = match self.coalesced_follower() {

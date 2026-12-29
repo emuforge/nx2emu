@@ -31,6 +31,9 @@ pub struct Step {
     pub follows: bool,
     /// See [`Usual::small`].
     pub small: bool,
+    /// Compile-time constant value for an immutable read-only 64-bit load (`LDR Xt, [Xn, #off]`),
+    /// or resolved constant branch target for a `BR`/`BLR` through a read-only GOT/PLT slot.
+    pub const_u64: Option<u64>,
 }
 
 /// The instructions of a block.
@@ -60,12 +63,13 @@ pub fn jump(step: &Step) -> Option<(u64, bool)> {
     }
 }
 
-/// Whether an instruction can write `X30` (the link register).
-fn may_write_link(op: Op, word: u32) -> bool {
+/// Bitmask of guest GPRs (`X0..X30`) that `op` / `word` may write.
+fn written_gpr_mask(op: Op, word: u32) -> u32 {
     let rd = bits(word, 0, 5);
     let rn = bits(word, 5, 5);
     let rt2 = bits(word, 10, 5);
     let rs = bits(word, 16, 5);
+    let reg_bit = |r: u32| if r < 31 { 1u32 << r } else { 0 };
     match op {
         // Pure control/hint/compare/store-without-writeback/SIMD-without-GPR-write ops.
         Op::Hint
@@ -85,24 +89,34 @@ fn may_write_link(op: Op, word: u32) -> bool {
         | Op::Fcmp
         | Op::Fccmp
         | Op::Stlr
+        | Op::BCond
+        | Op::Cbz
+        | Op::Tbz
         | Op::LdrLitSimd
         | Op::LdStSimdUnscaled
         | Op::LdStSimdReg
-        | Op::LdStSimdUnsigned => false,
+        | Op::LdStSimdUnsigned => 0,
+        Op::B => if bit(word, 31) { 1u32 << 30 } else { 0 },
+        Op::BranchReg => if bits(word, 21, 2) == 1 { 1u32 << 30 } else { 0 },
+        Op::Svc | Op::Brk => u32::MAX,
+        Op::LdStUnsigned | Op::LdStUnscaled | Op::LdStReg => {
+            if bits(word, 22, 2) != 0 { reg_bit(rd) } else { 0 }
+        }
         Op::Pair => {
             let load = bit(word, 22);
             let writeback = bits(word, 23, 2) != 2;
-            (load && (rd == 30 || rt2 == 30)) || (writeback && rn == 30)
+            (if load { reg_bit(rd) | reg_bit(rt2) } else { 0 })
+                | (if writeback { reg_bit(rn) } else { 0 })
         }
-        Op::PairSimd => bits(word, 23, 2) != 2 && rn == 30,
-        Op::LdStIndexed | Op::Ldra => rd == 30 || rn == 30,
+        Op::PairSimd => if bits(word, 23, 2) != 2 { reg_bit(rn) } else { 0 },
+        Op::LdStIndexed | Op::Ldra => reg_bit(rd) | reg_bit(rn),
         Op::LdStSimdIndexed | Op::Structures | Op::StructureElement | Op::Stg | Op::Stgp => {
-            rn == 30
+            reg_bit(rn)
         }
-        Op::Ldxp => rd == 30 || rt2 == 30,
-        Op::Stxr | Op::Stxp | Op::Cas => rs == 30,
-        Op::Casp => rs == 29 || rs == 30,
-        // Scalar/vector FP & ASIMD ops that never write a GPR (unlike FmovGen/FcvtInt/FcvtFixed/Umov).
+        Op::Ldxp => reg_bit(rd) | reg_bit(rt2),
+        Op::Stxr | Op::Stxp | Op::Cas => reg_bit(rs),
+        Op::Casp => reg_bit(rs) | reg_bit(rs + 1),
+        // Scalar/vector FP & ASIMD ops that never write a GPR (unlike FmovGen/FcvtInt/FcvtFixed/Umov/Smov).
         Op::FmovReg
         | Op::FabsScalar
         | Op::FnegScalar
@@ -185,10 +199,15 @@ fn may_write_link(op: Op, word: u32) -> bool {
         | Op::Frsqrte
         | Op::Frecpe
         | Op::Frsqrts
-        | Op::Frecps => false,
+        | Op::Frecps => 0,
         // All remaining ALU, load, conversion-to-GPR, and vector-to-GPR ops only write Rd (bits 0..5).
-        _ => rd == 30,
+        _ => reg_bit(rd),
     }
+}
+
+/// Whether an instruction can write `X30` (the link register).
+fn may_write_link(op: Op, word: u32) -> bool {
+    (written_gpr_mask(op, word) >> 30) & 1 != 0
 }
 
 pub fn reads_flags(op: Op) -> bool {
@@ -204,17 +223,20 @@ pub fn writes_flags(op: Op, word: u32) -> bool {
 }
 
 impl Trace {
-    /// The block at `pc`, along the `usual` way. `word` reads the program, and `allowed` can leave an instruction out. With
-    /// `exact`, the flags are always needed.
+    /// The block at `pc`, along the `usual` way. `word` reads the program, `read_ro_u64` reads an
+    /// immutable 8-byte value from a read-only page (for GOT/PLT folding), and `allowed` can leave
+    /// an instruction out. With `exact`, the flags are always needed.
     pub fn new(
         pc: u64,
         word: impl Fn(u64) -> Option<u32>,
+        read_ro_u64: impl Fn(u64) -> Option<u64>,
         allowed: impl Fn(Op, u32) -> bool,
         exact: bool,
         usual: &Usual,
     ) -> Self {
         let mut trace = Self { exact, ..Self::default() };
         let (mut at, mut jumps, mut link) = (pc, 0, None);
+        let mut known_gpr: [Option<u64>; 31] = [None; 31];
         while trace.steps.len() < LONGEST {
             let Some(word_here) = word(at) else { break };
             let Some(op) = supported(word_here).filter(|&op| allowed(op, word_here)) else {
@@ -227,6 +249,7 @@ impl Trace {
                 flags: true,
                 follows: false,
                 small: usual.small.contains(&at),
+                const_u64: None,
             };
             trace.depends(at, 4);
             let next = at.wrapping_add(4);
@@ -235,8 +258,9 @@ impl Trace {
                 (_, Some((target, false))) => {
                     if op == Op::B && bit(word_here, 31) {
                         link = Some(next);
+                        known_gpr[30] = Some(next);
                     }
-                    let end = known(target);
+                    let end = known(target) || i32::try_from(target.wrapping_sub(pc) as i64).is_err();
                     trace.steps.push(step);
                     if end {
                         at = target;
@@ -262,6 +286,26 @@ impl Trace {
                     }
                     way
                 }
+                // Direct BR / BLR through a known read-only GOT/PLT target (e.g. RELRO PLT stub).
+                (Op::BranchReg, _)
+                    if bits(word_here, 21, 2) <= 1
+                        && (bits(word_here, 5, 5) as usize) < 31
+                        && let Some(target) = known_gpr[bits(word_here, 5, 5) as usize]
+                        && word(target).is_some() =>
+                {
+                    step.const_u64 = Some(target);
+                    if bits(word_here, 21, 2) == 1 {
+                        link = Some(next);
+                        known_gpr[30] = Some(next);
+                    }
+                    let end = known(target) || i32::try_from(target.wrapping_sub(pc) as i64).is_err();
+                    trace.steps.push(step);
+                    if end {
+                        at = target;
+                        break;
+                    }
+                    target
+                }
                 // RET to a call in this block.
                 (Op::BranchReg, _) if bits(word_here, 21, 2) == 2 && link.is_some() => {
                     let returns = !bit(word_here, 11) && bits(word_here, 5, 5) == 30;
@@ -278,6 +322,85 @@ impl Trace {
                     return trace;
                 }
                 _ => {
+                    // Propagate compile-time constant addresses & immutable RO 64-bit loads (e.g.
+                    // `ADRP X16; LDR X17, [X16, #off]; ADD X16, ...; BR X17` PLT stubs).
+                    match op {
+                        Op::Adr => {
+                            let d = bits(word_here, 0, 5) as usize;
+                            if d < 31 {
+                                let offset = sign_extend(
+                                    bits(word_here, 5, 19) << 2 | bits(word_here, 29, 2),
+                                    21,
+                                );
+                                let addr = if bit(word_here, 31) {
+                                    (at & !0xfff).wrapping_add_signed(offset << 12)
+                                } else {
+                                    at.wrapping_add_signed(offset)
+                                };
+                                known_gpr[d] = Some(addr);
+                            }
+                        }
+                        Op::AddSubImm => {
+                            let (wide, sub) = (bit(word_here, 31), bit(word_here, 30));
+                            let (d, n) =
+                                (bits(word_here, 0, 5) as usize, bits(word_here, 5, 5) as usize);
+                            if d < 31 {
+                                if wide
+                                    && n < 31
+                                    && let Some(base) = known_gpr[n]
+                                {
+                                    let imm = u64::from(bits(word_here, 10, 12))
+                                        << (12 * bits(word_here, 22, 1));
+                                    known_gpr[d] = Some(if sub {
+                                        base.wrapping_sub(imm)
+                                    } else {
+                                        base.wrapping_add(imm)
+                                    });
+                                } else {
+                                    known_gpr[d] = None;
+                                }
+                            }
+                        }
+                        Op::LogicShift
+                            if bit(word_here, 31)
+                                && bits(word_here, 29, 2) == 1
+                                && !bit(word_here, 21)
+                                && bits(word_here, 5, 5) == 31
+                                && bits(word_here, 10, 6) == 0 =>
+                        {
+                            let (d, m) =
+                                (bits(word_here, 0, 5) as usize, bits(word_here, 16, 5) as usize);
+                            if d < 31 {
+                                known_gpr[d] = if m < 31 { known_gpr[m] } else { Some(0) };
+                            }
+                        }
+                        Op::LdStUnsigned
+                            if bits(word_here, 30, 2) == 3 && bits(word_here, 22, 2) == 1 =>
+                        {
+                            let (d, n) =
+                                (bits(word_here, 0, 5) as usize, bits(word_here, 5, 5) as usize);
+                            let off = u64::from(bits(word_here, 10, 12)) << 3;
+                            if d < 31
+                                && n < 31
+                                && let Some(base) = known_gpr[n]
+                                && let Some(val) = read_ro_u64(base.wrapping_add(off))
+                            {
+                                trace.depends(base.wrapping_add(off), 8);
+                                step.const_u64 = Some(val);
+                                known_gpr[d] = Some(val);
+                            } else if d < 31 {
+                                known_gpr[d] = None;
+                            }
+                        }
+                        _ => {
+                            let mut mask = written_gpr_mask(op, word_here) & 0x7fff_ffff;
+                            while mask != 0 {
+                                let r = mask.trailing_zeros() as usize;
+                                known_gpr[r] = None;
+                                mask &= mask - 1;
+                            }
+                        }
+                    }
                     trace.steps.push(step);
                     if may_write_link(op, word_here) {
                         link = None;

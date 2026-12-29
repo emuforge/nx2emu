@@ -429,6 +429,25 @@ impl AddressSpace {
         })
     }
 
+    /// Reads an 8-byte value if every byte lies within one mapped, readable, non-writable page
+    /// with no pending GPU read-back (e.g. `.rodata` or RELRO `.got.plt`). Any `unmap` or
+    /// `protect` of that page notifies [`Self::on_change`] listeners.
+    #[inline]
+    #[must_use]
+    pub fn fetch_ro_u64(&self, at: VAddr) -> Option<u64> {
+        let at = untag(at);
+        if !in_one_page(at, 8) {
+            return None;
+        }
+        let entry = self.0.table.get(at.page_index() as usize)?.load(Ordering::Acquire);
+        const RO_FAST: u64 = MAPPED | READ | TABLE_FAST_READ;
+        if (entry & (MAPPED | READ | WRITE | TABLE_FAST_READ)) != RO_FAST {
+            return None;
+        }
+        let physical = (entry & TABLE_PADDR_MASK) | at.page_offset();
+        Some(self.0.memory.shared().load::<u64>(physical))
+    }
+
     /// Writes `new` when the value is `expected`, as one operation, and returns what was there.
     /// It worked when that is `expected`, and then all marks there have ended.
     ///

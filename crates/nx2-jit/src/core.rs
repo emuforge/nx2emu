@@ -146,6 +146,7 @@ impl Core {
         Trace::new(
             pc,
             |at| self.word(at),
+            |at| self.space.fetch_ro_u64(VAddr(at)),
             |op, word| !(self.check && once(op, word)),
             self.check,
             usual,

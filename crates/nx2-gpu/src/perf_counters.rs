@@ -401,6 +401,16 @@ pub struct WaitsCounters {
     pub read_back_gpu_unlent_us: Counter,
     /// Time guest CPU spent holding/acquiring renderer lock in `Reader::read_back` (us).
     pub read_back_lock_us: Counter,
+    /// `try_read_back_unlent` misses caused by owed GPU list words.
+    pub rb_miss_owes: Counter,
+    /// `try_read_back_unlent` misses caused by texture page-filter overlap.
+    pub rb_miss_tex: Counter,
+    /// `try_read_back_unlent` misses caused by pending CPU writes requiring drain.
+    pub rb_miss_cpuw: Counter,
+    /// `try_read_back_unlent` misses caused by no in-flight read download for the page.
+    pub rb_miss_infl: Counter,
+    /// `try_read_back_unlent` misses caused by an unsubmitted or overlapping read tick.
+    pub rb_miss_unsub: Counter,
     /// `flush_query_results` invocations that waited on GPU fences.
     pub query_flush_calls: Counter,
     /// Time `draws` spent in `flush_query_results` waiting for host GPU fences (us).
@@ -440,6 +450,11 @@ impl WaitsCounters {
             read_back_gpu_oth_cnt: Counter::new(),
             read_back_gpu_unlent_us: Counter::new(),
             read_back_lock_us: Counter::new(),
+            rb_miss_owes: Counter::new(),
+            rb_miss_tex: Counter::new(),
+            rb_miss_cpuw: Counter::new(),
+            rb_miss_infl: Counter::new(),
+            rb_miss_unsub: Counter::new(),
             query_flush_calls: Counter::new(),
             query_flush_wait_us: Counter::new(),
             present_wait_cnt: Counter::new(),
@@ -667,6 +682,11 @@ fn flush_inner(elapsed_ms: u64) {
     let w_rbgoc = WAITS.read_back_gpu_oth_cnt.take();
     let w_rbgu = WAITS.read_back_gpu_unlent_us.take();
     let w_rbl = WAITS.read_back_lock_us.take();
+    let w_rmo = WAITS.rb_miss_owes.take();
+    let w_rmt = WAITS.rb_miss_tex.take();
+    let w_rmc = WAITS.rb_miss_cpuw.take();
+    let w_rmi = WAITS.rb_miss_infl.take();
+    let w_rmu = WAITS.rb_miss_unsub.take();
     let w_qfc = WAITS.query_flush_calls.take();
     let w_qfw = WAITS.query_flush_wait_us.take();
     let w_pwc = WAITS.present_wait_cnt.take();
@@ -686,6 +706,7 @@ fn flush_inner(elapsed_ms: u64) {
          b_both_w_us={w_bbw} b_both_us={w_bb} b_front_w_us={w_bfw} b_front_us={w_bf} \
          fol_eng_us={w_few} fol_eng_cnt={w_fewc} fol_ren_us={w_frw} fol_ren_cnt={w_frwc} \
          rb_cnt={w_rbc} rb_pre={w_rbp} rb_inf={w_rbi} rb_new={w_rbn} rb_unsub={w_rbu} rb_gpu_us={w_rbg} rb_g0_us={w_rbg0} rb_g0_cnt={w_rbg0c} rb_go_us={w_rbgo} rb_go_cnt={w_rbgoc} rb_gu_us={w_rbgu} rb_lock_us={w_rbl} \
+         rbm_owes={w_rmo} rbm_tex={w_rmt} rbm_cpuw={w_rmc} rbm_infl={w_rmi} rbm_unsub={w_rmu} \
          qf_cnt={w_qfc} qf_wait_us={w_qfw} pw_cnt={w_pwc} pw_us={w_pw}"
     );
 

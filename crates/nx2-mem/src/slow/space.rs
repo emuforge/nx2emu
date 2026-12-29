@@ -160,6 +160,22 @@ impl AddressSpace {
         })
     }
 
+    /// Reads an 8-byte value if every byte lies within one mapped, readable, non-writable page.
+    #[must_use]
+    pub fn fetch_ro_u64(&self, at: VAddr) -> Option<u64> {
+        let at = untag(at);
+        if at.page_offset() + 8 > PAGE_SIZE {
+            return None;
+        }
+        let region = self.region(at)?;
+        if !region.permission.read || region.permission.write {
+            return None;
+        }
+        let mut bytes = [0u8; 8];
+        self.0.memory.copy_out(region.physical.add(at.page_offset()), &mut bytes);
+        Some(u64::from_le_bytes(bytes))
+    }
+
     /// Writes `new` when the value is `expected`, as one operation, and returns what was there.
     /// It worked when that is `expected`, and then all marks there have ended.
     ///

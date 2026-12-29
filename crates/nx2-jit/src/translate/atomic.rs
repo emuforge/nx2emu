@@ -182,7 +182,7 @@ impl Block {
     /// Lets nobody else exchange anything there, with a brief spin before falling back to the slow path.
     fn take_version(&mut self, base: Reg, from: &mut Vec<i64>) {
         self.version(base);
-        self.number(RDX, 8);
+        self.number(RDX, 64);
         let retry = self.code.len();
         self.byte(LOCK);
         self.rm(0, true, 0x0fba, 5, VERSION, false); // BTS

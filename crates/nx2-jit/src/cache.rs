@@ -6,11 +6,13 @@
 //! more.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use nx2_mem::AddressSpace;
 use nx2_types::PAGE_SIZE;
@@ -190,6 +192,8 @@ struct State {
     counted: HashMap<u64, u8>,
     /// The memory is full, and somebody waits until all cores have left it.
     full: bool,
+    /// Optional `/tmp/perf-<pid>.map` writer when `NX2EMU_JIT_PERFMAP=1` is set.
+    perfmap: Option<BufWriter<File>>,
 }
 
 /// Memory for generated code, and what is in it.
@@ -264,6 +268,30 @@ impl Cache {
         state.used = [0, cache.half()];
         cache.put(&mut state, 0, &shared.code);
         state.start = state.used;
+        if std::env::var("NX2EMU_JIT_PERFMAP")
+            .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
+            && let Ok(file) = File::create(format!("/tmp/perf-{}.map", std::process::id()))
+        {
+            let mut w = BufWriter::new(file);
+            let stubs = [
+                (start, shared.miss, "jit_shared_enter"),
+                (start + shared.miss, shared.back - shared.miss, "jit_shared_miss"),
+                (start + shared.back, shared.outside - shared.back, "jit_shared_back"),
+                (start + shared.outside, shared.atomic - shared.outside, "jit_shared_outside"),
+                (start + shared.atomic, shared.ticks - shared.atomic, "jit_shared_atomic"),
+                (start + shared.ticks, shared.look_up - shared.ticks, "jit_shared_ticks"),
+                (
+                    start + shared.look_up,
+                    shared.rsqrte_lut - shared.look_up,
+                    "jit_shared_look_up",
+                ),
+            ];
+            for (addr, len, name) in stubs {
+                let _ = writeln!(w, "{addr:x} {len:x} {name}");
+            }
+            let _ = w.flush();
+            state.perfmap = Some(w);
+        }
         drop(state);
         cache
     }
@@ -455,7 +483,42 @@ impl Cache {
         };
         let made = translate::translate(&trace, first as u32, around);
         let code = self.put(state, 0, &made.code);
-        self.put(state, 1, &made.far);
+        let far_code = self.put(state, 1, &made.far);
+        static DUMP_PCS: OnceLock<Vec<u64>> = OnceLock::new();
+        let dump_pcs = DUMP_PCS.get_or_init(|| {
+            std::env::var("NX2EMU_JIT_DUMP_PC").ok().map_or_else(Vec::new, |val| {
+                val.split(',')
+                    .filter_map(|s| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                    .collect()
+            })
+        });
+        if dump_pcs.contains(&pc) {
+            let ops: Vec<String> = trace
+                .steps
+                .iter()
+                .map(|s| format!("{:x}:{:?}({:08x})", s.pc.wrapping_sub(pc), s.op, s.word))
+                .collect();
+            eprintln!(
+                "[JIT_DUMP] pc=0x{pc:x} steps={} loop={} near={}B far={}B ops=[{}]",
+                trace.steps.len(),
+                made.again.is_some(),
+                made.code.len(),
+                made.far.len(),
+                ops.join(", ")
+            );
+        }
+        if let Some(w) = state.perfmap.as_mut() {
+            let kind = if made.again.is_some() { "loop" } else { "blk" };
+            let nsteps = trace.steps.len();
+            let _ = writeln!(w, "{code:x} {:x} jit_{kind}_0x{pc:x}_n{nsteps}", made.code.len());
+            if !made.far.is_empty() {
+                let _ =
+                    writeln!(w, "{far_code:x} {:x} jit_far_0x{pc:x}_n{nsteps}", made.far.len());
+            }
+            if state.made.len() & 255 == 0 {
+                let _ = w.flush();
+            }
+        }
         let at = |position: i64| (start + position) as usize;
         for link in made.links {
             let link = Link { at: at(link.at), stub: at(link.stub) };

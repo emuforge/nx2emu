@@ -207,7 +207,8 @@ def run_perf_reports(perf_data):
         ("draws", ["-c", "draws", "--sort=symbol", "--percent-limit=0.15"], 22),
         ("GPURender", ["-c", "GPURender", "--sort=symbol", "--percent-limit=0.15"], 22),
         ("graphics", ["-c", "graphics", "--sort=symbol", "--percent-limit=0.15"], 22),
-        ("core0", ["-c", "core 0", "--sort=symbol", "--percent-limit=0.2"], 15),
+        ("core0", ["-c", "core 0", "--sort=symbol", "--percent-limit=0.05"], 28),
+        ("core1", ["-c", "core 1", "--sort=symbol", "--percent-limit=0.05"], 20),
     ]
     for name, extra, limit in queries:
         r = subprocess.run(
@@ -411,6 +412,9 @@ def print_prof_summary(prof, windows):
             f"                sync: read_back={w.get('rb_cnt',0)//secs}/s "
             f"(pre={w.get('rb_pre',0)//secs} inf={w.get('rb_inf',0)//secs} "
             f"new={w.get('rb_new',0)//secs} unsub={w.get('rb_unsub',0)//secs} "
+            f"miss[owes={w.get('rbm_owes',0)//secs} tex={w.get('rbm_tex',0)//secs} "
+            f"cpuw={w.get('rbm_cpuw',0)//secs} infl={w.get('rbm_infl',0)//secs} "
+            f"unsub={w.get('rbm_unsub',0)//secs}] "
             f"lock={ms('rb_lock_us'):.1f} gpu={ms('rb_gpu_us'):.1f} "
             f"[c0={ms('rb_g0_us'):.1f}({w.get('rb_g0_cnt',0)//secs}/s) "
             f"oth={ms('rb_go_us'):.1f}({w.get('rb_go_cnt',0)//secs}/s) "
@@ -473,6 +477,8 @@ def run_single(args, bin_path, tag):
     env["NX2EMU_TIMES"] = times_path
     if not args.no_gpu_profile:
         env["NX2EMU_GPU_PROFILE"] = "1"
+    if args.jit_perfmap:
+        env["NX2EMU_JIT_PERFMAP"] = "1"
 
     win_start = args.boot_wait + args.press_count * args.press_interval + args.settle
     win_end = win_start + args.measure
@@ -697,8 +703,12 @@ def run_single(args, bin_path, tag):
         perf_reports = run_perf_reports(perf_path)
     for k, lines in perf_reports.items():
         print(f"[perf:{tag}:{k}]")
-        for l in lines[:12]:
+        lim = 25 if k in ("core0", "core1") else 12
+        for l in lines[:lim]:
             print(f"  {l}")
+    perf_map_path = f"/tmp/perf-{proc.pid}.map"
+    if os.path.exists(perf_map_path):
+        os.unlink(perf_map_path)
 
     result = {
         "tag": tag,
@@ -742,6 +752,7 @@ def main():
     ap.add_argument("--settle", type=float, default=12.0)
     ap.add_argument("--measure", type=float, default=15.0)
     ap.add_argument("--perf", action="store_true")
+    ap.add_argument("--jit-perfmap", action="store_true", help="Write /tmp/perf-<pid>.map for JIT symbolization")
     ap.add_argument("--callgraph", action="store_true")
     ap.add_argument("--perf-seconds", type=int, default=10)
     ap.add_argument("--no-gpu-profile", action="store_true", help="Disable NX2EMU_GPU_PROFILE=1 for pure timing")
