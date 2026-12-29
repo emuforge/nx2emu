@@ -2590,11 +2590,18 @@ impl GraphicsBackSpec {
                             }
                             if all_direct {
                                 for &(dev_addr, _, _, chunk) in &chunks[..chunk_count] {
-                                    buffer_cache.deferred_direct_pages.mark(dev_addr, chunk as u64);
-                                    nx2_gpu::nx2_fast_draw::note_deferred_direct(
-                                        dev_addr,
-                                        chunk as u64,
-                                    );
+                                    let len = chunk as u64;
+                                    if buffer_cache.deferred_direct_pages.mark_added(dev_addr, len)
+                                    {
+                                        let page_start = dev_addr & !DEVICE_PAGEMASK;
+                                        let page_end =
+                                            dev_addr.saturating_add(len).saturating_add(DEVICE_PAGEMASK)
+                                                & !DEVICE_PAGEMASK;
+                                        nx2_gpu::nx2_fast_draw::note_deferred_direct(
+                                            page_start,
+                                            page_end - page_start,
+                                        );
+                                    }
                                 }
                                 continue;
                             }

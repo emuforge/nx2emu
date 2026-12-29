@@ -381,44 +381,63 @@ impl ClearablePageBitmap {
 
     #[inline]
     pub fn mark(&mut self, address: u64, size: u64) {
+        let _ = self.mark_added(address, size);
+    }
+
+    /// Marks `[address, address + size)` and returns `true` iff at least one page bit transitioned
+    /// from `0` to `1` since the last `clear()`.
+    #[inline]
+    pub fn mark_added(&mut self, address: u64, size: u64) -> bool {
         if size == 0 {
-            return;
+            return false;
         }
         let first = address >> PAGE_BITS;
         let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
         if first == last {
             if first == self.last_marked_page {
-                return;
+                return false;
             }
             if first < NUM_PAGES {
                 let word_idx = (first >> 6) as usize;
                 let prev = self.words[word_idx];
-                let next = prev | (1u64 << (first & 63));
+                let bit = 1u64 << (first & 63);
+                self.last_marked_page = first;
+                if (prev & bit) != 0 {
+                    return false;
+                }
                 if prev == 0 {
                     self.touched.push(word_idx as u32);
                 }
-                self.words[word_idx] = next;
+                self.words[word_idx] = prev | bit;
                 self.active = true;
-                self.last_marked_page = first;
+                return true;
             }
-            return;
+            return false;
         }
         if last >= NUM_PAGES {
-            return;
+            return false;
         }
-        self.active = true;
+        let mut added = false;
         let mut page = first;
         while page <= last {
             let bit = page & 63;
             let count = (64 - bit).min(last - page + 1);
             let word_idx = (page >> 6) as usize;
             let prev = self.words[word_idx];
-            if prev == 0 {
-                self.touched.push(word_idx as u32);
+            let mask = mask_of(bit, count);
+            if (prev & mask) != mask {
+                if prev == 0 {
+                    self.touched.push(word_idx as u32);
+                }
+                self.words[word_idx] = prev | mask;
+                added = true;
             }
-            self.words[word_idx] = prev | mask_of(bit, count);
             page += count;
         }
+        if added {
+            self.active = true;
+        }
+        added
     }
 
     #[inline]

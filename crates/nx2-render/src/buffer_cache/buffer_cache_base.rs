@@ -1651,8 +1651,13 @@ impl BufferCache {
                 let b = self.channel_storage[channel_id].storage_buffers[stage][idx as usize];
                 if b.size != 0 {
                     let size = u64::from(b.size);
-                    self.deferred_direct_pages.mark(b.device_addr, size);
-                    nx2_fast_draw::note_deferred_direct(b.device_addr, size);
+                    if self.deferred_direct_pages.mark_added(b.device_addr, size) {
+                        let page_start = b.device_addr & !DEVICE_PAGEMASK;
+                        let page_end =
+                            b.device_addr.saturating_add(size).saturating_add(DEVICE_PAGEMASK)
+                                & !DEVICE_PAGEMASK;
+                        nx2_fast_draw::note_deferred_direct(page_start, page_end - page_start);
+                    }
                 }
             }
         }

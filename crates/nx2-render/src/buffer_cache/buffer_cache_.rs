@@ -3399,8 +3399,16 @@ impl BufferCache {
                             // inline GPU commands (`process_cb_multi_data` / `I2M`) are read
                             // straight from guest RAM by `GPURender`, avoiding both the
                             // `RenderInlineRing` copy on `draws` and the intermediate buffer hop.
-                            self.deferred_direct_pages.mark(device_addr, bytes);
-                            nx2_fast_draw::note_deferred_direct(device_addr, bytes);
+                            if self.deferred_direct_pages.mark_added(device_addr, bytes) {
+                                let page_start = device_addr & !DEVICE_PAGEMASK;
+                                let page_end =
+                                    device_addr.saturating_add(bytes).saturating_add(DEVICE_PAGEMASK)
+                                        & !DEVICE_PAGEMASK;
+                                nx2_fast_draw::note_deferred_direct(
+                                    page_start,
+                                    page_end - page_start,
+                                );
+                            }
                             self.shader_read_pages.mark(device_addr, bytes);
                             shots += 1;
                             let mut touch = self.uniform_touches[stage][slot];

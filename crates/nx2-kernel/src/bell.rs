@@ -36,17 +36,11 @@ impl Bell {
 
     /// Waits for a ring, and takes it.
     pub fn wait(&self, time: Duration) {
-        if self.rung.swap(false, Ordering::AcqRel) {
+        if self.rung.load(Ordering::Relaxed) && self.rung.swap(false, Ordering::AcqRel) {
             return;
         }
         if time.is_zero() {
             return;
-        }
-        for _ in 0..64 {
-            std::hint::spin_loop();
-            if self.rung.swap(false, Ordering::AcqRel) {
-                return;
-            }
         }
         let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         self.sleeping.store(true, Ordering::SeqCst);
