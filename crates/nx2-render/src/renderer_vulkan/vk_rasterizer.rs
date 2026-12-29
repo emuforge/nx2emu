@@ -1711,6 +1711,9 @@ const WFI_REJECT_NAMES: [&str; 2] = ["disabled", "query_sync_owed"];
 const FENCE_REJECT_NAMES: [&str; 6] =
     ["disabled", "delay_setting", "query_sync_owed", "uncommitted_buf", "cpu_writes", "gather"];
 
+const CLEAR_LEND_REASON_NAMES: [&str; 5] =
+    ["disabled", "cpu_writes", "volume", "zero_clear", "flush_caching"];
+
 #[derive(Default)]
 struct UnlentStats {
     unlent_draws: u64,
@@ -1720,6 +1723,7 @@ struct UnlentStats {
     unlent_dispatches: u64,
     lent_dispatches: u64,
     draw_lend_reasons: [u64; LendReason::Count as usize],
+    clear_lend_reasons: [u64; 5],
     dispatch_lend_reasons: [u64; 7],
     query_reject_reasons: [u64; 6],
     wfi_reject_reasons: [u64; 2],
@@ -5110,9 +5114,14 @@ impl RasterizerVulkan {
             || render_trace::enabled()
             || draw_reuse_probe_enabled()
             || crate::query_cache::frame_trace::enabled()
-            || !self.note_cpu_writes_unlent()
         {
             self.unlent_stats.lent_clears += 1;
+            self.unlent_stats.clear_lend_reasons[0] += 1;
+            return false;
+        }
+        if !self.note_cpu_writes_unlent() {
+            self.unlent_stats.lent_clears += 1;
+            self.unlent_stats.clear_lend_reasons[1] += 1;
             return false;
         }
         let regs = &*channel.maxwell3d.regs;
@@ -5122,6 +5131,7 @@ impl RasterizerVulkan {
         if surface.z() == 0 && surface.s() == 0 && slot < regs.rt.len() && regs.rt[slot].depth() > 1
         {
             self.unlent_stats.lent_clears += 1;
+            self.unlent_stats.clear_lend_reasons[2] += 1;
             return false;
         }
         // Whole-surface zero color clears mirror zeros into overlapping storage buffers and guest
@@ -5165,6 +5175,7 @@ impl RasterizerVulkan {
                             == size
                     {
                         self.unlent_stats.lent_clears += 1;
+                        self.unlent_stats.clear_lend_reasons[3] += 1;
                         return false;
                     }
                 }
@@ -5172,6 +5183,7 @@ impl RasterizerVulkan {
         }
         if !self.try_unlend_flush_caching(channel) {
             self.unlent_stats.lent_clears += 1;
+            self.unlent_stats.clear_lend_reasons[4] += 1;
             return false;
         }
         if surface.r() == 0
@@ -6172,6 +6184,7 @@ impl Drop for RasterizerVulkan {
                 }
                 out
             };
+            let clear_reasons = format_reasons(&stats.clear_lend_reasons, &CLEAR_LEND_REASON_NAMES);
             let query_reasons = format_reasons(&stats.query_reject_reasons, &QUERY_REJECT_NAMES);
             let wfi_reasons = format_reasons(&stats.wfi_reject_reasons, &WFI_REJECT_NAMES);
             let fence_reasons = format_reasons(&stats.fence_reject_reasons, &FENCE_REJECT_NAMES);
@@ -6182,7 +6195,7 @@ impl Drop for RasterizerVulkan {
             };
             log_info!(
                 "GPURender unlend stats: draws {}/{} ({draw_pct:.1}%), clears {}/{}, dispatches \
-                 {}/{}{}{}{}{}{}",
+                 {}/{}{}{}{}{}{}{}",
                 stats.unlent_draws,
                 total_draws,
                 stats.unlent_clears,
@@ -6193,6 +6206,11 @@ impl Drop for RasterizerVulkan {
                     String::new()
                 } else {
                     format!(" | draw lends: {reasons}")
+                },
+                if clear_reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!(" | clear lends: {clear_reasons}")
                 },
                 if dispatch_reasons.is_empty() {
                     String::new()
@@ -11960,10 +11978,7 @@ impl RasterizerVulkan {
 
         let already_bound = self.vertex_input_synced
             && self.vertex_input_tick == current_tick
-            && self
-                .last_vertex_input_state
-                .as_ref()
-                .is_some_and(|prev| Arc::ptr_eq(prev, &state));
+            && self.last_vertex_input_state.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, &state));
         self.vertex_input_synced = true;
         self.vertex_input_tick = current_tick;
         if already_bound {

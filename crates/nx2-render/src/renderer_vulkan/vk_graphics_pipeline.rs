@@ -5933,7 +5933,10 @@ impl GraphicsPipeline {
                 }
             }
             let mut deferred_cache_hit = false;
-            if has_inline && let Some(resolver) = render_uniforms.as_deref() {
+            if has_inline
+                && self.deferred_handle_cache.slots[0].valid
+                && let Some(resolver) = render_uniforms.as_deref()
+            {
                 let mut hit_slot_idx = None;
                 let mut disjoint_checked: Option<bool> = None;
                 for slot_idx in 0..self.deferred_handle_cache.slots.len() {
@@ -6323,7 +6326,13 @@ impl GraphicsPipeline {
                             dc.handles.clear();
                             dc.handles.extend_from_slice(&half.handles);
                             dc.valid = true;
+                        } else {
+                            self.deferred_handle_cache.slots[0].valid = false;
+                            self.deferred_handle_cache.slots[1].valid = false;
                         }
+                    } else {
+                        self.deferred_handle_cache.slots[0].valid = false;
+                        self.deferred_handle_cache.slots[1].valid = false;
                     }
                 }
             }

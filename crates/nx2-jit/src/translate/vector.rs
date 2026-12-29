@@ -950,11 +950,44 @@ impl Block {
     fn numbers(&mut self, op: Op, word: u32, f: Format) {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let (scalar, vector, wide) = (f.scalar(), f.vector(), f == Double);
+        // Pure AVX/FMA3 f32/f64 ops under `fast_fp` never trap or touch host EFLAGS, so we can
+        // skip `arithmetic()` (`save_flags` + `place`) and write directly to `Vd` without `XMM0`.
+        let fast_fp_direct = self.around.fast_fp
+            && match op {
+                Op::FaddScalar
+                | Op::FsubScalar
+                | Op::FmulScalar
+                | Op::FdivScalar
+                | Op::FmaddScalar => bits(word, 22, 2) != 3,
+                Op::Fadd | Op::Fsub | Op::Fmul | Op::Fmla | Op::Fmls => {
+                    bit(word, 21) && bit(word, 30)
+                }
+                Op::FmulElement | Op::FmlaFmlsElement => {
+                    bit(word, 23) && !bit(word, 28) && bit(word, 30)
+                }
+                _ => false,
+            };
         // First, so that `arithmetic` notes what is held.
         let general =
             (matches!(op, Op::CvtfInt | Op::CvtfFixed) && n != 31).then(|| self.x(n, RAX));
-        self.arithmetic(op, word);
+        if !fast_fp_direct {
+            self.arithmetic(op, word);
+        }
         match op {
+            Op::FaddScalar | Op::FsubScalar | Op::FmulScalar | Op::FdivScalar if fast_fp_direct => {
+                let a = self.read(0, n, f.size(), true);
+                let b = self.read(1, m, f.size(), false);
+                let opcode = match op {
+                    Op::FaddScalar => 0x58,
+                    Op::FsubScalar => 0x5c,
+                    Op::FdivScalar => 0x5e,
+                    _ => 0x59,
+                };
+                let to = self.hold_vector(d, false);
+                self.three(scalar, opcode, to, a, b);
+                self.is_now(to, d, f.size());
+                return;
+            }
             Op::FaddScalar | Op::FsubScalar | Op::FmulScalar | Op::FnmulScalar | Op::FdivScalar => {
                 if bits(word, 22, 2) == 3 {
                     self.half_binary_scalar(op, n, m);
@@ -1233,15 +1266,41 @@ impl Block {
                     self.set_number(d, 0, 4);
                     return;
                 }
-                self.number_of(0, bits(word, 10, 5), f);
-                let a = self.read(1, n, f.size(), false);
-                let b = self.read(2, m, f.size(), false);
+                let ra = bits(word, 10, 5);
                 let opcode = match (bit(word, 21), bit(word, 15)) {
                     (false, false) => 0xb9,
                     (false, true) => 0xbd,
                     (true, false) => 0xbf,
                     (true, true) => 0xbb,
                 };
+                if fast_fp_direct {
+                    let a = self.read(1, n, f.size(), false);
+                    let b = self.read(2, m, f.size(), false);
+                    if d == ra {
+                        let to = self.hold_vector(d, true);
+                        let known = self.held.vectors[to as usize].map_or(16, |h| h.size);
+                        if known > f.size() {
+                            self.get(to, ra, 0, f.size());
+                        }
+                        self.fused(wide, opcode, to, a, b);
+                        self.is_now(to, d, f.size());
+                        return;
+                    }
+                    if d != n && d != m {
+                        let to = self.hold_vector(d, false);
+                        self.get(to, ra, 0, f.size());
+                        self.fused(wide, opcode, to, a, b);
+                        self.is_now(to, d, f.size());
+                        return;
+                    }
+                    self.number_of(0, ra, f);
+                    self.fused(wide, opcode, 0, a, b);
+                    self.set_number(d, 0, f.size());
+                    return;
+                }
+                self.number_of(0, ra, f);
+                let a = self.read(1, n, f.size(), false);
+                let b = self.read(2, m, f.size(), false);
                 self.fused(wide, opcode, 0, a, b);
                 self.check_number(f);
             }
@@ -1460,7 +1519,11 @@ impl Block {
                 self.half_mul_element(op, word);
                 return;
             }
-            _ => self.vectors(op, word, f, vector),
+            _ => {
+                if self.vectors(op, word, f, vector) {
+                    return;
+                }
+            }
         }
         // A number alone has zeros above it. FCVT can make a longer one.
         let size = if op == Op::Fcvt { 8 } else { f.size() };
@@ -1571,7 +1634,8 @@ impl Block {
     }
 
     /// FADD, FSUB, FMUL, FMULX, FMLA and FMLS, also with one element for all lanes.
-    fn vectors(&mut self, op: Op, word: u32, f: Format, vector: u8) {
+    /// Returns `true` when the result was written directly to `Vd` without using `XMM0`.
+    fn vectors(&mut self, op: Op, word: u32, f: Format, vector: u8) -> bool {
         let (d, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let wide = f == Double;
         let element = matches!(op, Op::FmulElement | Op::FmlaFmlsElement | Op::FmulxElement);
@@ -1644,6 +1708,28 @@ impl Block {
             self.pairs(wide);
         }
         let subtract = op == Op::Fmls || op == Op::FmlaFmlsElement && bit(word, 14);
+        if self.around.fast_fp && size == 16 && !pairs {
+            match op {
+                Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => {
+                    let to = self.hold_vector(d, true);
+                    self.fused(wide, if subtract { 0xbc } else { 0xb8 }, to, a, b);
+                    self.is_now(to, d, 16);
+                    return true;
+                }
+                Op::Fadd | Op::Fsub | Op::Fmul | Op::FmulElement => {
+                    let opcode = match op {
+                        Op::Fadd => 0x58,
+                        Op::Fsub => 0x5c,
+                        _ => 0x59,
+                    };
+                    let to = self.hold_vector(d, false);
+                    self.three(vector, opcode, to, a, b);
+                    self.is_now(to, d, 16);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match op {
             Op::Fmla | Op::Fmls | Op::FmlaFmlsElement => {
                 self.get(0, d, 0, size);
@@ -1664,7 +1750,7 @@ impl Block {
                 if pairs {
                     self.only(size, 0);
                 }
-                return;
+                return false;
             }
             Op::Fadd => self.three(vector, 0x58, 0, a, b),
             Op::Fsub | Op::Fabd => self.three(vector, 0x5c, 0, a, b),
@@ -1682,6 +1768,7 @@ impl Block {
         }
         // Zero less zero is negative when numbers are rounded down.
         self.only(size, 0);
+        false
     }
 
     /// XMM0 gets the first ones of all pairs in XMM0 and then XMM1, and XMM1 the second ones. Changes XMM2.
