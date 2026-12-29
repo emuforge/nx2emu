@@ -2840,6 +2840,40 @@ impl BufferCache {
         max_tick
     }
 
+    /// Resolves the newest GPU tick for any queued `read_downloads` whose `write_ranges` overlap
+    /// `[device_addr, device_addr + size)` without touching `GPURender`.
+    /// Returns `Some(None)` if no download overlaps the range, `Some(Some(tick))` if all
+    /// overlapping downloads have resolved ticks, or `None` if an overlapping download still has
+    /// an unresolved pending `GPURender` tick.
+    #[must_use]
+    pub fn try_unlent_finish_read_tick(
+        &mut self,
+        device_addr: DAddr,
+        size: u64,
+    ) -> Option<Option<u64>> {
+        if self.read_downloads.is_empty() || size == 0 {
+            return Some(None);
+        }
+        let finished_only = T_FINISHED_READS_ONLY.get();
+        let mut tick: Option<u64> = None;
+        for download in &mut self.read_downloads {
+            if !download.write_ranges.intersects(device_addr, size) {
+                continue;
+            }
+            if !Self::resolve_pending_read_download(download) {
+                if finished_only {
+                    continue;
+                }
+                return None;
+            }
+            if download.tick == u64::MAX {
+                continue;
+            }
+            tick = Some(tick.map_or(download.tick, |t| t.max(download.tick)));
+        }
+        Some(tick)
+    }
+
     /// Records a guest CPU read-back of `[begin, end)` for read-back page tracking.
     pub fn note_read_back_range(&mut self, begin: DAddr, end: DAddr, gpu_modified: bool) {
         self.note_read_back(begin, end, gpu_modified);

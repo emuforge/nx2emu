@@ -295,9 +295,12 @@ impl Threads {
             (core == 0 && crate::machine::profile_enabled()).then(Instant::now);
         self.enlist(id, on);
         if let Some(deadline) = deadline {
+            let earliest =
+                self.deadlines.first_key_value().is_none_or(|(first, _)| deadline < *first);
             self.deadlines.insert(deadline, id);
-            // A core that has nothing to do has to wait for this time now.
-            if let Some(idle) = self.waits.iter().position(|&waits| waits) {
+            // Only wake the idle timer-watching core if this deadline is earlier than the one it is
+            // already waiting for; later deadlines will be observed once the earlier one fires.
+            if earliest && let Some(idle) = self.waits.iter().position(|&waits| waits) {
                 self.wake[idle].ring();
             }
         }

@@ -1488,7 +1488,24 @@ impl Renderer for VulkanRenderer {
     }
 
     fn finish_read(&mut self, addr: DAddr, size: u64) {
-        self.inner().renderer.rasterizer.finish_read(addr, size);
+        if size == 0 || !read_downloads_may_cover(addr, size) {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let rasterizer = &mut inner.renderer.rasterizer;
+        if let Some(maybe_tick) = rasterizer.try_finish_read_unlent(addr, size) {
+            if let Some(tick) = maybe_tick {
+                let card = Arc::clone(rasterizer.scheduler.get_master_semaphore());
+                drop(inner);
+                card.wait(tick);
+                let mut inner = lock(&self.inner);
+                inner.renderer.rasterizer.land_reads_unlent(tick);
+            }
+            return;
+        }
+        rasterizer.drain_render_follower();
+        rasterizer.note_cpu_writes();
+        rasterizer.finish_read(addr, size);
     }
 
     fn has_read_downloads(&self) -> bool {

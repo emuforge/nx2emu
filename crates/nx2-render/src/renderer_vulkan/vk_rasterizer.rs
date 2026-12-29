@@ -539,7 +539,7 @@ macro_rules! pipelines {
 
 /// `submission_policy.h`
 pub mod submission_policy {
-    pub const DEFAULT_NATIVE_BUDGET: u32 = 2048;
+    pub const DEFAULT_NATIVE_BUDGET: u32 = 128;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Action {
@@ -1805,6 +1805,7 @@ struct PostedQueryReport {
     subreport: u32,
     skip_buffer_sync: bool,
     pre_resolved: Option<(DAddr, vk::Buffer, u64)>,
+    cpu_written_timestamp: Option<u64>,
 }
 
 impl Default for PostedQueryReport {
@@ -1819,6 +1820,7 @@ impl Default for PostedQueryReport {
             subreport: 0,
             skip_buffer_sync: false,
             pre_resolved: None,
+            cpu_written_timestamp: None,
         }
     }
 }
@@ -3435,6 +3437,7 @@ impl RasterizerVulkan {
                 report.payload,
                 report.subreport,
                 report.skip_buffer_sync,
+                report.cpu_written_timestamp,
             );
         });
     }
@@ -4043,12 +4046,40 @@ impl RasterizerVulkan {
             self.buffer_cache.accumulate_flushes();
         }
         self.query_cache.page_filter.mark(cpu_addr, 16);
-        self.query_cache.note_pending_report(cpu_addr);
-        if is_fence {
-            nx2_fast_draw::note_sync();
-        } else if effective_type == QueryType::Payload {
+        let immediate_payload = !is_fence
+            && !crate::common::settings::is_gpu_level_high()
+            && effective_type == QueryType::Payload
+            && !self.query_cache.has_pending_reports(cpu_addr, report_size)
+            && !self.buffer_cache.deferred_direct_pages.any(cpu_addr, report_size);
+        let cpu_written_timestamp = if immediate_payload {
+            let timestamp = if has_timestamp { self.gpu.get_ticks() } else { 0 };
+            QueryCache::write_immediate_guest_only(
+                &self.gpu,
+                &self.device_memory,
+                gpu_addr,
+                cpu_addr,
+                payload,
+                has_timestamp,
+                mirrored,
+                timestamp,
+            );
             nx2_fast_draw::note_device_data(cpu_addr, cpu_addr + report_size);
-        }
+            if skip_buffer_sync
+                && !QueryCache::defers_timestamp(has_timestamp, mirrored)
+                && !self.query_cache.has_pending_timestamps_atomic()
+            {
+                return true;
+            }
+            Some(timestamp)
+        } else {
+            self.query_cache.note_pending_report(cpu_addr);
+            if is_fence {
+                nx2_fast_draw::note_sync();
+            } else if effective_type == QueryType::Payload {
+                nx2_fast_draw::note_device_data(cpu_addr, cpu_addr + report_size);
+            }
+            None
+        };
         let report = PostedQueryReport {
             gpu_addr,
             cpu_addr,
@@ -4059,6 +4090,7 @@ impl RasterizerVulkan {
             subreport,
             skip_buffer_sync,
             pre_resolved,
+            cpu_written_timestamp,
         };
         if !self.render_flush_active.load(Ordering::Relaxed) {
             self.render_flush_active.store(true, Ordering::Release);
@@ -9269,6 +9301,37 @@ impl RasterizerVulkan {
 
     pub fn finish_read(&mut self, addr: DAddr, size: u64) {
         buffers!(self, finish_read_downloads(addr, size));
+    }
+
+    /// Fast unlent `finish_read`: skips draining `"GPURender"` when no read download overlaps
+    /// `[addr, addr + size)` or when every overlapping download already has a submitted/completed
+    /// GPU tick that does not overlap in-flight zero-copy deferred direct reads.
+    /// Returns `Some(None)` if handled completely, `Some(Some(tick))` if the caller should wait
+    /// on `tick` outside the lock and call `land_reads_unlent(tick)`, or `None` if a drained
+    /// `finish_read` is required.
+    #[must_use]
+    pub fn try_finish_read_unlent(&mut self, addr: DAddr, size: u64) -> Option<Option<u64>> {
+        let maybe_tick = self.buffer_cache.try_unlent_finish_read_tick(addr, size)?;
+        let Some(tick) = maybe_tick else {
+            return Some(None);
+        };
+        let master = Arc::clone(self.scheduler.get_master_semaphore());
+        if master.is_free(tick) || {
+            master.refresh();
+            master.is_free(tick)
+        } {
+            if !self.buffer_cache.read_downloads_overlap_deferred_direct(tick) {
+                self.land_reads_unlent(tick);
+                return Some(None);
+            }
+            return None;
+        }
+        if self.scheduler.is_submitted(tick)
+            && !self.buffer_cache.read_downloads_overlap_deferred_direct(tick)
+        {
+            return Some(Some(tick));
+        }
+        None
     }
 
     /// Notes in the buffer cache a query report the host GPU still has to finish, unless its page

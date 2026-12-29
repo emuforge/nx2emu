@@ -249,6 +249,7 @@ impl QueryCacheBase {
             pending_reports: Default::default(),
             cached_queries: Default::default(),
             pending_timestamps: Default::default(),
+            pending_timestamps_active: std::sync::atomic::AtomicBool::new(false),
             has_unaligned_timestamps: false,
             streamer_mask,
             flushes_pending: Default::default(),
@@ -449,6 +450,7 @@ impl QueryCacheBase {
             && !cache.has_unaligned_timestamps
         {
             cache.pending_timestamps.insert(cpu_addr, report_timestamp);
+            cache.sync_pending_timestamps_active();
         } else {
             if cache.has_pending_timestamps() {
                 cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
@@ -480,6 +482,7 @@ impl QueryCacheBase {
         payload: u32,
         subreport: u32,
         skip_buffer_sync: bool,
+        cpu_written_timestamp: Option<u64>,
     ) {
         let has_timestamp = flags.has(QueryPropertiesFlags::HasTimeout);
         let is_fence = flags.has(QueryPropertiesFlags::IsAFence);
@@ -489,6 +492,24 @@ impl QueryCacheBase {
             && counter_type == QueryType::Payload
         {
             let (cache, runtime, mut context) = rasterizer.query_parts_render(None);
+            if let Some(timestamp) = cpu_written_timestamp {
+                let size = if has_timestamp { 16 } else { 4 };
+                let defer_timestamp = Self::defers_timestamp(has_timestamp, mirrored);
+                if defer_timestamp
+                    || (cache.has_pending_timestamps() && cache.page_filter.any(cpu_addr, size))
+                {
+                    cache.cancel_pending_timestamps(cpu_addr, size, 8);
+                    if defer_timestamp {
+                        cache.page_filter.mark(cpu_addr, 16);
+                        cache.insert_pending_timestamp(cpu_addr, timestamp);
+                    }
+                }
+                if !skip_buffer_sync {
+                    let sync_size = if has_timestamp { 8 } else { 4 };
+                    cache.add_payload_sync(runtime, cpu_addr, u64::from(payload), sync_size);
+                }
+                return;
+            }
             let timestamp = if has_timestamp { context.gpu.get_ticks() } else { 0 };
             cache.write_immediate(
                 &mut context,
@@ -568,6 +589,7 @@ impl QueryCacheBase {
             && !cache.has_unaligned_timestamps
         {
             cache.pending_timestamps.insert(cpu_addr, report_timestamp);
+            cache.sync_pending_timestamps_active();
         } else {
             if cache.has_pending_timestamps() {
                 cache.cancel_pending_timestamps(cpu_addr, report_size, 0);
@@ -589,6 +611,51 @@ impl QueryCacheBase {
     #[must_use]
     pub fn defers_timestamp(has_timestamp: bool, mirrored: bool) -> bool {
         has_timestamp && !mirrored
+    }
+
+    /// Guest-memory and semaphore half of [`Self::write_immediate`], safe to execute directly on
+    /// `GPUBack` when no prior pending report, read download, or zero-copy direct read overlaps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_immediate_guest_only(
+        gpu: &crate::rasterizer_interface::Gpu,
+        device_memory: &crate::buffer_cache::device_memory_manager::MaxwellDeviceMemoryManager,
+        addr: GPUVAddr,
+        cpu_addr: DAddr,
+        payload: u32,
+        has_timestamp: bool,
+        mirrored: bool,
+        timestamp: u64,
+    ) {
+        let semaphores = gpu.semaphores();
+        if mirrored && semaphores.is_direct_release_word(addr) {
+            // The word got a direct release since the puller sent this one (upstream `query_cache.h:521`).
+            return;
+        }
+        if device_memory.get_pointer(cpu_addr).is_none() {
+            // Unmapped: nothing to write.
+        } else if mirrored && semaphores.diverts(cpu_addr) {
+            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
+            let guest = device_memory.read_u32(cpu_addr);
+            semaphores.set(cpu_addr, payload, guest);
+        } else if has_timestamp {
+            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
+            device_memory.write_block_unsafe(cpu_addr + 8, &timestamp.to_le_bytes());
+            device_memory.write_block_unsafe(cpu_addr, &u64::from(payload).to_le_bytes());
+        } else {
+            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
+            device_memory.write_block_unsafe(cpu_addr, &payload.to_le_bytes());
+        }
+        if !mirrored {
+            semaphores.note_direct_release(cpu_addr, addr);
+        }
+        semaphores.on_write(cpu_addr, payload);
+        let trace = frame_trace::sample(Event::Write);
+        if trace != 0 {
+            log_info!(
+                "DKB_QUERY write n={trace} path=immediate gpu={addr:#x} device={cpu_addr:#x} type=0 bytes={} value={payload:#x}",
+                if has_timestamp { 8 } else { 4 }
+            );
+        }
     }
 
     /// Any thread: a payload release with no fence flag below High accuracy, written now (on the
@@ -616,36 +683,16 @@ impl QueryCacheBase {
                 self.insert_pending_timestamp(cpu_addr, timestamp);
             }
         }
-        let semaphores = context.gpu.semaphores();
-        if mirrored && semaphores.is_direct_release_word(addr) {
-            // The word got a direct release since the puller sent this one (upstream `query_cache.h:521`).
-            return;
-        }
-        if context.device_memory.get_pointer(cpu_addr).is_none() {
-            // Unmapped: nothing to write.
-        } else if mirrored && semaphores.diverts(cpu_addr) {
-            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
-            let guest = context.device_memory.read_u32(cpu_addr);
-            semaphores.set(cpu_addr, payload, guest);
-        } else if has_timestamp {
-            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
-            context.device_memory.write_block_unsafe(cpu_addr + 8, &timestamp.to_le_bytes());
-            context.device_memory.write_block_unsafe(cpu_addr, &u64::from(payload).to_le_bytes());
-        } else {
-            nx2_gpu::nx2_fast_draw::note_sync_from_completion();
-            context.device_memory.write_block_unsafe(cpu_addr, &payload.to_le_bytes());
-        }
-        if !mirrored {
-            semaphores.note_direct_release(cpu_addr, addr);
-        }
-        semaphores.on_write(cpu_addr, payload);
-        let trace = frame_trace::sample(Event::Write);
-        if trace != 0 {
-            log_info!(
-                "DKB_QUERY write n={trace} path=immediate gpu={addr:#x} device={cpu_addr:#x} type=0 bytes={} value={payload:#x}",
-                if has_timestamp { 8 } else { 4 }
-            );
-        }
+        Self::write_immediate_guest_only(
+            context.gpu,
+            context.device_memory,
+            addr,
+            cpu_addr,
+            payload,
+            has_timestamp,
+            mirrored,
+            timestamp,
+        );
     }
 
     /// GPURender: the host sync of a value WriteImmediate wrote, at the next NotifyWFI.
@@ -700,6 +747,7 @@ impl QueryCacheBase {
     ) -> bool {
         if !self.pending_timestamps.is_empty() {
             let mut pending = std::mem::take(&mut self.pending_timestamps);
+            self.pending_timestamps_active.store(false, std::sync::atomic::Ordering::Release);
             self.has_unaligned_timestamps = false;
             for (base, timestamp) in pending.drain() {
                 self.add_payload_sync(runtime, base + 8, timestamp, 8);

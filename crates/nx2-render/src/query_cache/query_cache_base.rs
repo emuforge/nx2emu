@@ -290,6 +290,8 @@ pub struct QueryCacheBase {
     pub(super) cached_queries: ContentCache,
     /// Report base -> timestamp. Query slots can be reused before WFI, so keep values independent of streamer-local query IDs.
     pub(super) pending_timestamps: FastHashMap<DAddr, u64>,
+    /// Lock-free mirror of `!pending_timestamps.is_empty()` for `GPUBack` fast-path checks.
+    pub(super) pending_timestamps_active: std::sync::atomic::AtomicBool,
     /// True once any non-16-byte-aligned report base has been inserted into `pending_timestamps`.
     pub(super) has_unaligned_timestamps: bool,
 
@@ -501,6 +503,19 @@ impl QueryCacheBase {
         !self.pending_timestamps.is_empty()
     }
 
+    /// Lock-free check for `GPUBack`: whether `GPURender` currently holds any deferred timestamps.
+    #[inline]
+    #[must_use]
+    pub fn has_pending_timestamps_atomic(&self) -> bool {
+        self.pending_timestamps_active.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn sync_pending_timestamps_active(&self) {
+        self.pending_timestamps_active
+            .store(!self.pending_timestamps.is_empty(), Ordering::Release);
+    }
+
     /// Inserts or replaces a deferred report timestamp. When `cpu_addr` is 16-byte aligned and
     /// all tracked timestamps are 16-byte aligned (the common case), performs a single O(1) map
     /// update without scanning for partial overlaps.
@@ -508,12 +523,14 @@ impl QueryCacheBase {
     pub(super) fn insert_pending_timestamp(&mut self, cpu_addr: DAddr, timestamp: u64) {
         if (cpu_addr & 15) == 0 && !self.has_unaligned_timestamps {
             self.pending_timestamps.insert(cpu_addr, timestamp);
+            self.pending_timestamps_active.store(true, Ordering::Release);
             return;
         }
         if (cpu_addr & 15) != 0 {
             self.has_unaligned_timestamps = true;
         }
         self.pending_timestamps.entry(cpu_addr).or_insert(timestamp);
+        self.pending_timestamps_active.store(true, Ordering::Release);
     }
 
     /// A wide report occupies [base, base + 16).
@@ -531,6 +548,7 @@ impl QueryCacheBase {
         if !self.has_unaligned_timestamps && (addr & 15) == 0 && size <= 16 {
             if field_offset < size {
                 self.pending_timestamps.remove(&addr);
+                self.sync_pending_timestamps_active();
             }
             return;
         }
@@ -540,6 +558,7 @@ impl QueryCacheBase {
             return;
         }
         self.pending_timestamps.retain(|&base, _| !(base >= first && base < limit));
+        self.sync_pending_timestamps_active();
     }
 }
 
