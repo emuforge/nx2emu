@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -195,29 +196,31 @@ const INVALID_SLOT: usize = NUM_STREAMS;
 /// The part of `SamplesStreamer` that the end of a render pass changes.
 #[derive(Default)]
 struct SamplesSegment {
-    has_started: bool,
     current_query_pool: vk::QueryPool,
     current_bank_slot: usize,
     /// The slots of the running query, 0 without one.
     running_slots: usize,
-    /// `CloseCounter` has to drop the count: done when the streamer is next used.
-    bound_reset: bool,
 }
 
 impl SamplesSegment {
-    fn pause_counter(&mut self, scheduler: &mut Scheduler) {
-        if !self.has_started {
+    fn pause_counter(&mut self, started: &AtomicBool, scheduler: &mut Scheduler) {
+        if !started.load(Ordering::Relaxed) {
             return;
         }
         let (query_pool, query_index) = (self.current_query_pool, self.current_bank_slot);
         scheduler.record(move |cmdbuf| cmdbuf.end_query(query_pool, query_index as u32));
-        self.has_started = false;
+        started.store(false, Ordering::Release);
     }
 
     /// Called at each submission. The running query carries the count across it: a guest's
     /// reset-to-report window can span one.
-    fn close_counter(&mut self, scheduler: &mut Scheduler) {
-        self.pause_counter(scheduler);
+    fn close_counter(
+        &mut self,
+        started: &AtomicBool,
+        bound_reset: &AtomicBool,
+        scheduler: &mut Scheduler,
+    ) {
+        self.pause_counter(started, scheduler);
         // A title that counts without resetting or reporting grows the query by a slot at every
         // submission and render pass, and the query keeps every bank it touches alive. Ocarina of
         // Time's title screen and file select reached 16,384 slots over 64 banks, while gameplay
@@ -225,7 +228,7 @@ impl SamplesSegment {
         // slots across two banks. Past 4 banks (1,024 slots), drop the count as a reset would.
         const MAX_RUNNING_QUERY_SLOTS: usize = 4 * SamplesQueryBank::BANK_SIZE;
         if self.running_slots > MAX_RUNNING_QUERY_SLOTS {
-            self.bound_reset = true;
+            bound_reset.store(true, Ordering::Release);
         }
     }
 }
@@ -272,48 +275,81 @@ impl TfbSegment {
     }
 }
 
-/// The part of the host conditional rendering data that the end of a render pass changes.
-#[derive(Default)]
-struct HcrSegment {
-    hcr_is_set: bool,
-    is_hcr_running: bool,
-}
-
 struct Segments {
     samples: SamplesSegment,
     tfb: TfbSegment,
-    hcr: HcrSegment,
+}
+
+struct QuerySegmentsInner {
+    samples_started: AtomicBool,
+    samples_bound_reset: AtomicBool,
+    hcr_is_set: AtomicBool,
+    hcr_is_running: AtomicBool,
+    segments: Mutex<Segments>,
 }
 
 /// The query cache as the scheduler sees it (`Scheduler::SetQueryCache`).
 #[derive(Clone)]
-pub struct QuerySegments(Arc<Mutex<Segments>>);
+pub struct QuerySegments(Arc<QuerySegmentsInner>);
 
 impl QuerySegments {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(Segments {
-            samples: SamplesSegment::default(),
-            tfb: TfbSegment {
-                has_started: false,
-                has_flushed_end_pending: false,
-                buffers_count: 0,
-                counter_buffers: [vk::Buffer::null(); NUM_STREAMS],
-                offsets: [0; NUM_STREAMS],
-                streams_mask: 0,
-                transform_feedback_enabled: false,
-            },
-            hcr: HcrSegment::default(),
-        })))
+        Self(Arc::new(QuerySegmentsInner {
+            samples_started: AtomicBool::new(false),
+            samples_bound_reset: AtomicBool::new(false),
+            hcr_is_set: AtomicBool::new(false),
+            hcr_is_running: AtomicBool::new(false),
+            segments: Mutex::new(Segments {
+                samples: SamplesSegment::default(),
+                tfb: TfbSegment {
+                    has_started: false,
+                    has_flushed_end_pending: false,
+                    buffers_count: 0,
+                    counter_buffers: [vk::Buffer::null(); NUM_STREAMS],
+                    offsets: [0; NUM_STREAMS],
+                    streams_mask: 0,
+                    transform_feedback_enabled: false,
+                },
+            }),
+        }))
     }
 
     fn lock(&self) -> MutexGuard<'_, Segments> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.segments.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn samples_started(&self) -> bool {
+        self.0.samples_started.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn samples_bound_reset(&self) -> bool {
+        self.0.samples_bound_reset.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn hcr_is_set(&self) -> bool {
+        self.0.hcr_is_set.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn hcr_is_running(&self) -> bool {
+        self.0.hcr_is_running.load(Ordering::Acquire)
     }
 
     pub fn counter_close(&self, scheduler: &mut Scheduler, counter_type: QueryType) {
         let mut segments = self.lock();
         match counter_type {
-            QueryType::ZPassPixelCount64 => segments.samples.close_counter(scheduler),
+            QueryType::ZPassPixelCount64 => segments.samples.close_counter(
+                &self.0.samples_started,
+                &self.0.samples_bound_reset,
+                scheduler,
+            ),
             QueryType::StreamingByteCount => segments.tfb.close_counter(scheduler),
             _ => unreachable!("the scheduler closes no other counter"),
         }
@@ -322,12 +358,19 @@ impl QuerySegments {
     /// `CounterEnable(ZPassPixelCount64, false)`, which is all that the scheduler asks for.
     pub fn counter_disable(&self, scheduler: &mut Scheduler, counter_type: QueryType) {
         assert_eq!(counter_type, QueryType::ZPassPixelCount64);
-        self.lock().samples.pause_counter(scheduler);
+        if !self.samples_started() {
+            return;
+        }
+        self.lock().samples.pause_counter(&self.0.samples_started, scheduler);
     }
 
     /// `NotifySegment(false)`
     pub fn notify_segment_end(&self, scheduler: &mut Scheduler) {
-        pause_host_conditional_rendering(&mut self.lock().hcr, scheduler);
+        if !self.hcr_is_set() {
+            return;
+        }
+        let _guard = self.lock();
+        pause_host_conditional_rendering(&self.0, scheduler);
     }
 
     /// The register that a closed transform feedback counter looks at. Set when a channel's registers are handed over.
@@ -336,14 +379,13 @@ impl QuerySegments {
     }
 }
 
-fn pause_host_conditional_rendering(hcr: &mut HcrSegment, scheduler: &mut Scheduler) {
-    if !hcr.hcr_is_set {
+fn pause_host_conditional_rendering(inner: &QuerySegmentsInner, scheduler: &mut Scheduler) {
+    if !inner.hcr_is_set.load(Ordering::Relaxed) {
         return;
     }
-    if hcr.is_hcr_running {
+    if inner.hcr_is_running.swap(false, Ordering::Release) {
         scheduler.record(|cmdbuf| cmdbuf.end_conditional_rendering_ext());
     }
-    hcr.is_hcr_running = false;
 }
 
 fn buffer_ci(size: vk::DeviceSize, usage: vk::BufferUsageFlags) -> vk::BufferCreateInfo<'static> {
@@ -647,10 +689,16 @@ impl SamplesStreamer {
     }
 
     /// The reset that a `CloseCounter` of the scheduler asked for.
+    #[inline]
     fn settle(&mut self, context: &mut QueryContext<'_>) {
-        if !std::mem::take(&mut self.segments.lock().samples.bound_reset) {
+        if !self.segments.samples_bound_reset() {
             return;
         }
+        let _guard = self.segments.lock();
+        if !self.segments.0.samples_bound_reset.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        drop(_guard);
         // It drops a real count. Logged on the 1st, 2nd, 4th, 8th... drop, so a window this
         // long during gameplay doesn't go unnoticed and a title screen doesn't flood the log.
         self.bank_bound_resets += 1;
@@ -665,7 +713,10 @@ impl SamplesStreamer {
     }
 
     fn reset_counter_now(&mut self, context: &mut QueryContext<'_>) {
-        self.segments.lock().samples.pause_counter(context.scheduler);
+        self.segments
+            .lock()
+            .samples
+            .pause_counter(&self.segments.0.samples_started, context.scheduler);
         self.abandon_current_query();
         context.uncommitted_operations.push(Operation::ResetSamplesState);
         if self.reset_boundaries.last() != Some(&self.pending_sync.len()) {
@@ -901,30 +952,37 @@ impl StreamerInterface for SamplesStreamer {
     }
 
     /// `counter_started` is `has_started`, which the scheduler changes too.
+    #[inline]
     fn counter_matches(&self, enabled: bool) -> bool {
-        self.segments.lock().samples.has_started == enabled
+        self.segments.samples_started() == enabled
     }
 
     fn start_counter(&mut self, context: &mut QueryContext<'_>) {
         self.settle(context);
-        if self.segments.lock().samples.has_started {
+        if self.segments.samples_started() {
             return;
         }
 
         self.reserve_host_query(context);
 
-        let mut segments = self.segments.lock();
-        let samples = &mut segments.samples;
+        let segments = self.segments.lock();
+        let samples = &segments.samples;
         let (query_pool, query_index) = (samples.current_query_pool, samples.current_bank_slot);
         // `Settings::IsGPULevelHigh`: precise.
         context.scheduler.record(move |cmdbuf| {
             cmdbuf.begin_query(query_pool, query_index as u32, vk::QueryControlFlags::PRECISE);
         });
-        samples.has_started = true;
+        self.segments.0.samples_started.store(true, Ordering::Release);
     }
 
     fn pause_counter(&mut self, context: &mut QueryContext<'_>) {
-        self.segments.lock().samples.pause_counter(context.scheduler);
+        if !self.segments.samples_started() {
+            return;
+        }
+        self.segments
+            .lock()
+            .samples
+            .pause_counter(&self.segments.0.samples_started, context.scheduler);
     }
 
     fn reset_counter(&mut self, context: &mut QueryContext<'_>) {
@@ -933,7 +991,11 @@ impl StreamerInterface for SamplesStreamer {
     }
 
     fn close_counter(&mut self, context: &mut QueryContext<'_>) {
-        self.segments.lock().samples.close_counter(context.scheduler);
+        self.segments.lock().samples.close_counter(
+            &self.segments.0.samples_started,
+            &self.segments.0.samples_bound_reset,
+            context.scheduler,
+        );
         self.settle(context);
     }
 
@@ -1963,24 +2025,36 @@ impl QueryCacheRuntime {
     }
 
     pub fn end_host_conditional_rendering(&mut self, context: &mut QueryContext<'_>) {
-        let mut segments = self.segments.lock();
-        pause_host_conditional_rendering(&mut segments.hcr, context.scheduler);
-        segments.hcr.hcr_is_set = false;
-        segments.hcr.is_hcr_running = false;
+        if !self.segments.hcr_is_set() {
+            self.hcr_buffer = vk::Buffer::null();
+            self.hcr_offset = 0;
+            return;
+        }
+        let _guard = self.segments.lock();
+        pause_host_conditional_rendering(&self.segments.0, context.scheduler);
+        self.segments.0.hcr_is_set.store(false, Ordering::Release);
+        self.segments.0.hcr_is_running.store(false, Ordering::Release);
         self.hcr_buffer = vk::Buffer::null();
         self.hcr_offset = 0;
     }
 
     pub fn pause_host_conditional_rendering(&mut self, context: &mut QueryContext<'_>) {
-        pause_host_conditional_rendering(&mut self.segments.lock().hcr, context.scheduler);
+        if !self.segments.hcr_is_set() {
+            return;
+        }
+        let _guard = self.segments.lock();
+        pause_host_conditional_rendering(&self.segments.0, context.scheduler);
     }
 
     pub fn resume_host_conditional_rendering(&mut self, context: &mut QueryContext<'_>) {
-        let mut segments = self.segments.lock();
-        if !segments.hcr.hcr_is_set {
+        if !self.segments.hcr_is_set() || self.segments.hcr_is_running() {
             return;
         }
-        if !segments.hcr.is_hcr_running {
+        let _guard = self.segments.lock();
+        if !self.segments.0.hcr_is_set.load(Ordering::Relaxed) {
+            return;
+        }
+        if !self.segments.0.hcr_is_running.load(Ordering::Relaxed) {
             let setup = self.hcr_setup;
             context.scheduler.record(move |cmdbuf| {
                 cmdbuf.begin_conditional_rendering_ext(
@@ -1990,22 +2064,23 @@ impl QueryCacheRuntime {
                         .flags(setup.flags),
                 );
             });
+            self.segments.0.hcr_is_running.store(true, Ordering::Release);
         }
-        segments.hcr.is_hcr_running = true;
     }
 
+    #[inline]
     #[must_use]
     pub fn is_host_conditional_rendering_set(&self) -> bool {
-        self.segments.lock().hcr.hcr_is_set
+        self.segments.hcr_is_set()
     }
 
     /// Sets the condition up, and goes on with it when one was running.
     fn set_hcr(&mut self, context: &mut QueryContext<'_>, was_running: bool, setup: HcrSetup) {
         self.hcr_setup = setup;
         {
-            let mut segments = self.segments.lock();
-            segments.hcr.hcr_is_set = true;
-            segments.hcr.is_hcr_running = false;
+            let _guard = self.segments.lock();
+            self.segments.0.hcr_is_set.store(true, Ordering::Release);
+            self.segments.0.hcr_is_running.store(false, Ordering::Release);
         }
         if was_running {
             self.resume_host_conditional_rendering(context);
@@ -2025,7 +2100,7 @@ impl QueryCacheRuntime {
         {
             return;
         }
-        let was_running = self.segments.lock().hcr.is_hcr_running;
+        let was_running = self.segments.hcr_is_running();
         if was_running {
             self.pause_host_conditional_rendering(context);
         }
@@ -2050,7 +2125,7 @@ impl QueryCacheRuntime {
     ) {
         let resolve_size = if compare_to_zero { 8 } else { 24 };
         let (to_resolve, to_resolve_offset) = context.obtain_cpu_buffer(address, resolve_size);
-        let was_running = self.segments.lock().hcr.is_hcr_running;
+        let was_running = self.segments.hcr_is_running();
         if was_running {
             self.pause_host_conditional_rendering(context);
         }

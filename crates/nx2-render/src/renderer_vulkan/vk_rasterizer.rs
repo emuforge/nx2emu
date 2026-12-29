@@ -4977,13 +4977,19 @@ impl RasterizerVulkan {
             }
             channel.maxwell3d.dirty.flags.clear(common_dirty::VertexBuffers as usize);
             channel.maxwell3d.dirty.flags.words_mut()[0] &= !(0xFFFF_FFFF_u64 << 16);
-            queries_render!(self, Some(&*channel.maxwell3d), notify_segment(true));
+            if self.query_cache_runtime.segments().hcr_is_set()
+                && !self.query_cache_runtime.segments().hcr_is_running()
+            {
+                queries_render!(self, Some(&*channel.maxwell3d), notify_segment(true));
+            }
             let zpass = channel.maxwell3d.regs.zpass_pixel_count_enable != 0;
-            queries_render!(
-                self,
-                Some(&*channel.maxwell3d),
-                counter_enable(QueryType::ZPassPixelCount64, zpass)
-            );
+            if self.query_cache_runtime.segments().samples_started() != zpass {
+                queries_render!(
+                    self,
+                    Some(&*channel.maxwell3d),
+                    counter_enable(QueryType::ZPassPixelCount64, zpass)
+                );
+            }
             let hashes = pipeline.shader_hashes();
             self.scheduler.trace_graphics_pipeline(hashes);
             self.trace_draw_hashes = (hashes[1], hashes[5]);

@@ -1246,6 +1246,7 @@ impl BufferCache {
 
     /// Cached GPU page -> device page lookup via the active channel's contiguous range cache +
     /// GPU page TLB.
+    #[inline]
     #[must_use]
     pub fn lookup_gpu_page_device_fast(
         &mut self,
@@ -1258,12 +1259,22 @@ impl BufferCache {
         }
         let id = Some(gpu_memory.get_id());
         let ch = &mut channel!(self);
-        for r in &ch.gpu_range_tlb {
+        let r0 = ch.gpu_range_tlb[0];
+        if r0.memory == id
+            && r0.map_serial == map_serial
+            && gpu_page >= r0.gpu_begin
+            && gpu_page < r0.gpu_end
+        {
+            return Some((r0.dev_begin + (gpu_page - r0.gpu_begin)) & !0xfff);
+        }
+        for i in 1..ch.gpu_range_tlb.len() {
+            let r = ch.gpu_range_tlb[i];
             if r.memory == id
                 && r.map_serial == map_serial
                 && gpu_page >= r.gpu_begin
                 && gpu_page < r.gpu_end
             {
+                ch.gpu_range_tlb.swap(0, i);
                 return Some((r.dev_begin + (gpu_page - r.gpu_begin)) & !0xfff);
             }
         }

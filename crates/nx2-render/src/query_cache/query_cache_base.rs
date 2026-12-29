@@ -63,17 +63,34 @@ impl Default for PendingPage {
     }
 }
 
-#[derive(Default)]
+const PENDING_SMALL_CAP: usize = 32;
+
 struct PendingReportsState {
+    small: [(DAddr, u32); PENDING_SMALL_CAP],
+    small_len: usize,
+    overflowed: bool,
     pending_reports: FastHashMap<DAddr, u32>,
     pending_pages: FastHashMap<DAddr, PendingPage>,
     free_pages: Vec<PendingPage>,
 }
 
+impl Default for PendingReportsState {
+    fn default() -> Self {
+        Self {
+            small: [(0, 0); PENDING_SMALL_CAP],
+            small_len: 0,
+            overflowed: false,
+            pending_reports: FastHashMap::default(),
+            pending_pages: FastHashMap::default(),
+            free_pages: Vec::new(),
+        }
+    }
+}
+
 /// Thread-safe tracker for query reports whose writes have not yet landed (`QueryFlushesOnBack`,
 /// The upstream reference `query_cache_base.h:141-225`). An atomic total count and lock-free
-/// [`ActivePageFilter`] reject non-query pages lock-free, while per-page 16-byte slot bitmasks
-/// answer same-page queries in O(1).
+/// [`ActivePageFilter`] reject non-query pages lock-free; up to 32 concurrent addresses live in
+/// a flat inline table without hashing, overflowing transparently into per-page bitmasks.
 #[derive(Default)]
 pub struct PendingReports {
     pending_total: AtomicUsize,
@@ -83,6 +100,7 @@ pub struct PendingReports {
 
 impl PendingReports {
     /// The pages and slots of 16 bytes that a report at `addr` reaches.
+    #[inline]
     fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
         let slot =
             |addr: DAddr| (addr >> DEVICE_PAGEBITS, ((addr & DEVICE_PAGEMASK) >> 4) as usize);
@@ -90,31 +108,94 @@ impl PendingReports {
         [Some(first), (first != second).then_some(second)]
     }
 
+    #[inline]
+    fn report_pages(addr: DAddr) -> [Option<DAddr>; 2] {
+        let first = addr >> DEVICE_PAGEBITS;
+        let second = addr.saturating_add(15) >> DEVICE_PAGEBITS;
+        [Some(first), (first != second).then_some(second)]
+    }
+
+    fn insert_overflow_page_slots(&self, state: &mut PendingReportsState, addr: DAddr) {
+        let PendingReportsState { pending_pages, free_pages, .. } = state;
+        for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
+            let entry =
+                pending_pages.entry(page).or_insert_with(|| free_pages.pop().unwrap_or_default());
+            entry.slot_counts[slot] += 1;
+            if entry.slot_counts[slot] == 1 {
+                entry.mask[slot >> 6] |= 1 << (slot & 63);
+            }
+            entry.page_count += 1;
+            if entry.page_count == 1 {
+                self.pending_page_filter.set_page(page);
+            }
+        }
+    }
+
     pub fn note_pending_report(&self, addr: DAddr) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.overflowed {
+            for i in 0..state.small_len {
+                if state.small[i].0 == addr {
+                    state.small[i].1 += 1;
+                    return;
+                }
+            }
+            if state.small_len < PENDING_SMALL_CAP {
+                let len = state.small_len;
+                state.small[len] = (addr, 1);
+                state.small_len = len + 1;
+                for page in Self::report_pages(addr).into_iter().flatten() {
+                    self.pending_page_filter.set_page(page);
+                }
+                self.pending_total.fetch_add(1, Ordering::Release);
+                return;
+            }
+            // Promote inline table to overflow hash maps.
+            state.overflowed = true;
+            let len = state.small_len;
+            state.small_len = 0;
+            for i in 0..len {
+                let (existing_addr, existing_count) = state.small[i];
+                state.pending_reports.insert(existing_addr, existing_count);
+                self.insert_overflow_page_slots(&mut state, existing_addr);
+            }
+        }
         let count = state.pending_reports.entry(addr).or_default();
         *count += 1;
         if *count == 1 {
-            let PendingReportsState { pending_pages, free_pages, .. } = &mut *state;
-            for (page, slot) in Self::report_slots(addr).into_iter().flatten() {
-                let entry = pending_pages
-                    .entry(page)
-                    .or_insert_with(|| free_pages.pop().unwrap_or_default());
-                entry.slot_counts[slot] += 1;
-                if entry.slot_counts[slot] == 1 {
-                    entry.mask[slot >> 6] |= 1 << (slot & 63);
-                }
-                entry.page_count += 1;
-                if entry.page_count == 1 {
-                    self.pending_page_filter.set_page(page);
-                }
-            }
+            self.insert_overflow_page_slots(&mut state, addr);
             self.pending_total.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn note_report_landed(&self, addr: DAddr) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.overflowed {
+            let mut found = None;
+            for i in 0..state.small_len {
+                if state.small[i].0 == addr {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let Some(idx) = found else { return false };
+            state.small[idx].1 -= 1;
+            if state.small[idx].1 == 0 {
+                state.small_len -= 1;
+                state.small[idx] = state.small[state.small_len];
+                for page in Self::report_pages(addr).into_iter().flatten() {
+                    let still_has_page = state.small[..state.small_len].iter().any(|&(a, _)| {
+                        (a >> DEVICE_PAGEBITS) == page
+                            || (a.saturating_add(15) >> DEVICE_PAGEBITS) == page
+                    });
+                    if !still_has_page {
+                        self.pending_page_filter.clear_page(page);
+                    }
+                }
+                self.pending_total.fetch_sub(1, Ordering::Release);
+            }
+            return true;
+        }
         let Some(count) = state.pending_reports.get_mut(&addr) else { return false };
         *count -= 1;
         if *count == 0 {
@@ -136,6 +217,9 @@ impl PendingReports {
                     }
                 }
             }
+            if state.pending_reports.is_empty() {
+                state.overflowed = false;
+            }
             self.pending_total.fetch_sub(1, Ordering::Release);
         }
         true
@@ -152,6 +236,12 @@ impl PendingReports {
             return false;
         }
         let end = addr.saturating_add(size);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.overflowed {
+            return state.small[..state.small_len]
+                .iter()
+                .any(|&(base, _)| base < end && base.saturating_add(16) > addr);
+        }
         let first_page = addr >> DEVICE_PAGEBITS;
         let last_page = (end - 1) >> DEVICE_PAGEBITS;
         let page_overlaps = |page: DAddr, entry: &PendingPage| {
@@ -171,7 +261,6 @@ impl PendingReports {
                 entry.mask[w] & m != 0
             })
         };
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.pending_pages.is_empty() {
             return false;
         }
@@ -448,5 +537,47 @@ impl QueryCacheBase {
             return;
         }
         self.pending_timestamps.retain(|&base, _| !(base >= first && base < limit));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_reports_inline_and_overflow_modes_match() {
+        let pr = PendingReports::default();
+        assert!(!pr.has_pending_reports(0x1000, 16));
+
+        // Cross-page report at 0x1ff8..0x2008 spans pages 1 and 2.
+        pr.note_pending_report(0x1ff8);
+        pr.note_pending_report(0x1ff8);
+        assert!(pr.has_pending_reports(0x1ff0, 16));
+        assert!(pr.has_pending_reports(0x2000, 8));
+        assert!(!pr.has_pending_reports(0x2008, 8));
+        assert!(pr.note_report_landed(0x1ff8));
+        assert!(pr.has_pending_reports(0x2000, 8));
+        assert!(pr.note_report_landed(0x1ff8));
+        assert!(!pr.has_pending_reports(0x1ff8, 16));
+        assert!(!pr.has_pending_reports(0x2000, 8));
+        assert!(!pr.note_report_landed(0x1ff8));
+
+        // Promote past PENDING_SMALL_CAP (32) into overflow hash maps, then drain back to inline.
+        for i in 0..40u64 {
+            pr.note_pending_report(0x10_0000 + i * 0x20);
+        }
+        assert!(pr.has_pending_reports(0x10_0000, 4));
+        assert!(pr.has_pending_reports(0x10_0000 + 39 * 0x20 + 12, 4));
+        assert!(!pr.has_pending_reports(0x10_0000 + 16, 16));
+        for i in 0..40u64 {
+            assert!(pr.note_report_landed(0x10_0000 + i * 0x20));
+        }
+        assert!(!pr.has_pending_reports(0x10_0000, 0x1000));
+
+        // After draining to zero, inline mode resumes cleanly.
+        pr.note_pending_report(0x20_0040);
+        assert!(pr.has_pending_reports(0x20_0044, 4));
+        assert!(pr.note_report_landed(0x20_0040));
+        assert!(!pr.has_pending_reports(0x20_0044, 4));
     }
 }

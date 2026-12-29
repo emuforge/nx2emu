@@ -2909,9 +2909,20 @@ struct RenderImageCache {
     misses: u32,
 }
 
+/// One recorded `u32` or `u64` read from an inline constant-buffer slice during deferred
+/// texture-handle evaluation.
+#[derive(Clone, Copy, Default)]
+struct DeferredInlineRead {
+    slice_idx: u8,
+    is_u64: bool,
+    rel: u32,
+    value: u64,
+}
+
 /// Per-pipeline memoization for deferred texture-handle evaluation when all reads come exclusively
-/// from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Avoids re-running
-/// `eval_deferred_handles_with` and `evaluate_texture_handle_cached` on identical consecutive draws.
+/// from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Validates only the specific
+/// inline offsets actually read by `eval_deferred_handles_with`, so changing non-handle constants
+/// (such as matrices or colors) in the same constant buffer still hits the cache.
 #[derive(Default)]
 struct DeferredHandleCache {
     valid: bool,
@@ -2919,7 +2930,8 @@ struct DeferredHandleCache {
     slices: [(u64, u32); 8],
     cbuf_count: u8,
     cbufs: [(u8, u8, bool, u64, u32); 8],
-    bytes: Vec<u8>,
+    read_count: u8,
+    reads: [DeferredInlineRead; 16],
     handles: Vec<u32>,
 }
 
@@ -5898,29 +5910,42 @@ impl GraphicsPipeline {
                         ci.enabled == en && ci.address == addr && ci.size == sz
                     });
                 if cbufs_ok {
-                    let mut off = 0usize;
-                    let mut slices_ok = true;
-                    for (i, s) in inline_slices.iter().enumerate() {
-                        if dc.slices[i] != (s.gpu_begin, s.size) {
-                            slices_ok = false;
-                            break;
-                        }
-                        let len = s.size as usize;
-                        if off + len > dc.bytes.len()
-                            || resolver.inline_slice(s.ring_offset, s.size)
-                                != &dc.bytes[off..off + len]
-                        {
-                            slices_ok = false;
-                            break;
-                        }
-                        off += len;
-                    }
-                    if slices_ok && off == dc.bytes.len() {
-                        half.handles.clear();
-                        half.handles.extend_from_slice(&dc.handles);
-                        deferred_cache_hit = true;
-                        if nx2_gpu::perf_counters::enabled() {
-                            nx2_gpu::perf_counters::RENDER_MISC.def_handles_cache_hit.inc();
+                    let slices_ok = inline_slices
+                        .iter()
+                        .enumerate()
+                        .all(|(i, s)| dc.slices[i] == (s.gpu_begin, s.size));
+                    if slices_ok {
+                        let reads_ok = dc.reads[..dc.read_count as usize].iter().all(|r| {
+                            let s = &inline_slices[r.slice_idx as usize];
+                            let bytes = resolver.inline_slice(s.ring_offset, s.size);
+                            let rel = r.rel as usize;
+                            if r.is_u64 {
+                                u64::from_le_bytes([
+                                    bytes[rel],
+                                    bytes[rel + 1],
+                                    bytes[rel + 2],
+                                    bytes[rel + 3],
+                                    bytes[rel + 4],
+                                    bytes[rel + 5],
+                                    bytes[rel + 6],
+                                    bytes[rel + 7],
+                                ]) == r.value
+                            } else {
+                                u64::from(u32::from_le_bytes([
+                                    bytes[rel],
+                                    bytes[rel + 1],
+                                    bytes[rel + 2],
+                                    bytes[rel + 3],
+                                ])) == r.value
+                            }
+                        });
+                        if reads_ok {
+                            half.handles.clear();
+                            half.handles.extend_from_slice(&dc.handles);
+                            deferred_cache_hit = true;
+                            if nx2_gpu::perf_counters::enabled() {
+                                nx2_gpu::perf_counters::RENDER_MISC.def_handles_cache_hit.inc();
+                            }
                         }
                     }
                 }
@@ -5971,24 +5996,41 @@ impl GraphicsPipeline {
                 } else {
                     let read_gpu_mem = Cell::new(false);
                     let page_cache_ready = Cell::new(false);
+                    let recorded_reads: [Cell<DeferredInlineRead>; 16] =
+                        std::array::from_fn(|_| Cell::new(DeferredInlineRead::default()));
+                    let recorded_count = Cell::new(0u8);
+                    let recorded_overflow = Cell::new(false);
                     let read_u32 = |addr: GPUVAddr| -> u32 {
                         if !resolver_ptr.is_null() {
                             // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
                             // and `read_u32` / `read_u64` never invoke each other re-entrantly.
                             let resolver = unsafe { &mut *resolver_ptr };
                             if has_inline {
-                                for s in inline_slices {
+                                for (slice_idx, s) in inline_slices.iter().enumerate() {
                                     if addr >= s.gpu_begin
                                         && addr + 4 <= s.gpu_begin + u64::from(s.size)
                                     {
                                         let rel = (addr - s.gpu_begin) as usize;
                                         let bytes = resolver.inline_slice(s.ring_offset, s.size);
-                                        return u32::from_le_bytes([
+                                        let val = u32::from_le_bytes([
                                             bytes[rel],
                                             bytes[rel + 1],
                                             bytes[rel + 2],
                                             bytes[rel + 3],
                                         ]);
+                                        let n = recorded_count.get() as usize;
+                                        if n < recorded_reads.len() {
+                                            recorded_reads[n].set(DeferredInlineRead {
+                                                slice_idx: slice_idx as u8,
+                                                is_u64: false,
+                                                rel: rel as u32,
+                                                value: u64::from(val),
+                                            });
+                                            recorded_count.set((n + 1) as u8);
+                                        } else {
+                                            recorded_overflow.set(true);
+                                        }
+                                        return val;
                                     }
                                 }
                             }
@@ -6014,13 +6056,13 @@ impl GraphicsPipeline {
                             // and `read_u32` / `read_u64` never invoke each other re-entrantly.
                             let resolver = unsafe { &mut *resolver_ptr };
                             if has_inline {
-                                for s in inline_slices {
+                                for (slice_idx, s) in inline_slices.iter().enumerate() {
                                     if addr >= s.gpu_begin
                                         && addr + 8 <= s.gpu_begin + u64::from(s.size)
                                     {
                                         let rel = (addr - s.gpu_begin) as usize;
                                         let bytes = resolver.inline_slice(s.ring_offset, s.size);
-                                        return u64::from_le_bytes([
+                                        let val = u64::from_le_bytes([
                                             bytes[rel],
                                             bytes[rel + 1],
                                             bytes[rel + 2],
@@ -6030,6 +6072,19 @@ impl GraphicsPipeline {
                                             bytes[rel + 6],
                                             bytes[rel + 7],
                                         ]);
+                                        let n = recorded_count.get() as usize;
+                                        if n < recorded_reads.len() {
+                                            recorded_reads[n].set(DeferredInlineRead {
+                                                slice_idx: slice_idx as u8,
+                                                is_u64: true,
+                                                rel: rel as u32,
+                                                value: val,
+                                            });
+                                            recorded_count.set((n + 1) as u8);
+                                        } else {
+                                            recorded_overflow.set(true);
+                                        }
+                                        return val;
                                     }
                                 }
                             }
@@ -6059,6 +6114,7 @@ impl GraphicsPipeline {
                     );
                     if has_inline
                         && !read_gpu_mem.get()
+                        && !recorded_overflow.get()
                         && !resolver_ptr.is_null()
                         && inline_slices.len() <= 8
                     {
@@ -6089,19 +6145,18 @@ impl GraphicsPipeline {
                             }
                         }
                         if fits {
-                            // SAFETY: `resolver_ptr` exclusively borrows `render_uniforms`.
-                            let resolver = unsafe { &*resolver_ptr };
                             let dc = &mut self.deferred_handle_cache;
                             dc.slice_count = inline_slices.len() as u8;
-                            dc.bytes.clear();
                             for (i, s) in inline_slices.iter().enumerate() {
                                 dc.slices[i] = (s.gpu_begin, s.size);
-                                dc.bytes.extend_from_slice(
-                                    resolver.inline_slice(s.ring_offset, s.size),
-                                );
                             }
                             dc.cbuf_count = cbuf_count as u8;
                             dc.cbufs[..cbuf_count].copy_from_slice(&cbuf_list[..cbuf_count]);
+                            let rc = recorded_count.get() as usize;
+                            dc.read_count = rc as u8;
+                            for i in 0..rc {
+                                dc.reads[i] = recorded_reads[i].get();
+                            }
                             dc.handles.clear();
                             dc.handles.extend_from_slice(&half.handles);
                             dc.valid = true;
