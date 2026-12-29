@@ -223,7 +223,7 @@ pub struct GpuRangeMemo {
 }
 
 pub struct BufferCacheChannelInfo {
-    pub gpu_range_tlb: [GpuRangeMemo; 4],
+    pub gpu_range_tlb: [GpuRangeMemo; 8],
     pub gpu_range_next: u8,
     pub gpu_page_tlb: Box<[GpuBindMemo; Self::GPU_PAGE_TLB_SIZE]>,
     pub index_buffer: Binding,
@@ -294,7 +294,7 @@ impl BufferCacheChannelInfo {
 impl Default for BufferCacheChannelInfo {
     fn default() -> Self {
         Self {
-            gpu_range_tlb: [GpuRangeMemo::default(); 4],
+            gpu_range_tlb: [GpuRangeMemo::default(); 8],
             gpu_range_next: 0,
             gpu_page_tlb: Box::new([GpuBindMemo::default(); Self::GPU_PAGE_TLB_SIZE]),
             index_buffer: Binding::default(),
@@ -1130,12 +1130,11 @@ pub struct BufferCache {
     /// Streamed constant-buffer pages write-watched for `GraphicsBackSpec::cbufs_unchanged` so
     /// unchanging SSBO/handle cbufs stay valid across draws without forcing a buffer upload.
     pub(super) cbuf_watch_pages: FastHashSet<DAddr>,
-    /// 8-slot L1 memo of verified single-page zero-copy UBO pages (clean in `G_NX2_GPU_WRITTEN`,
-    /// clean in `engine_written_pages`, and already marked in `deferred_direct_pages` +
-    /// `shader_read_pages`) to avoid touching four 2 MiB bitmaps on every UBO ring-buffer bind.
-    pub(super) zcopy_page_memo: [u64; 8],
+    /// 128-slot direct-mapped L1 memo of verified single-page zero-copy UBO pages (clean in
+    /// `G_NX2_GPU_WRITTEN`, clean in `engine_written_pages`, and already marked in
+    /// `deferred_direct_pages` + `shader_read_pages`), indexed by `(page_idx as usize) & 127`.
+    pub(super) zcopy_page_memo: Box<[u64; 128]>,
     pub(super) zcopy_page_memo_epoch: (u64, u64, u64),
-    pub(super) zcopy_page_memo_next: u8,
 }
 
 /// `StorageBufferBinding`'s recent results.
@@ -1290,11 +1289,21 @@ impl BufferCache {
             return (memo.device_page != u64::MAX).then_some(memo.device_page);
         }
         if let Some((gpu_begin, gpu_end, dev_begin)) = gpu_memory.find_gpu_range(gpu_page) {
-            let idx = usize::from(ch.gpu_range_next) & 3;
+            let idx = usize::from(ch.gpu_range_next) & 7;
             ch.gpu_range_next = ch.gpu_range_next.wrapping_add(1);
             ch.gpu_range_tlb[idx] =
                 GpuRangeMemo { memory: id, map_serial, gpu_begin, gpu_end, dev_begin };
-            return Some((dev_begin + (gpu_page - gpu_begin)) & !0xfff);
+            let device_page = (dev_begin + (gpu_page - gpu_begin)) & !0xfff;
+            *memo = GpuBindMemo {
+                memory: id,
+                map_serial,
+                gpu_page,
+                device_page,
+                phys_page: PAddr(0),
+                host_page: std::ptr::null(),
+                translation_gen: u64::MAX,
+            };
+            return Some(device_page);
         }
         *memo = GpuBindMemo {
             memory: id,
@@ -2387,8 +2396,7 @@ pub(super) fn new_buffer_cache(device_memory: Arc<MaxwellDeviceMemoryManager>) -
             .ok()
             .expect("exact length"),
         cbuf_watch_pages: FastHashSet::default(),
-        zcopy_page_memo: [u64::MAX; 8],
+        zcopy_page_memo: Box::new([u64::MAX; 128]),
         zcopy_page_memo_epoch: (u64::MAX, u64::MAX, u64::MAX),
-        zcopy_page_memo_next: 0,
     }
 }

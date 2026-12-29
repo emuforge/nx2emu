@@ -2962,13 +2962,13 @@ struct DeferredHandleCacheEntry {
     handles: Vec<u32>,
 }
 
-/// Per-pipeline 2-slot MRU memoization for deferred texture-handle evaluation when all reads come
+/// Per-pipeline 4-slot MRU memoization for deferred texture-handle evaluation when all reads come
 /// exclusively from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Validates only the
 /// specific inline offsets actually read by `eval_deferred_handles_with`, and supports ring-buffer
 /// address shifts when every enabled cbuf maps uniquely to a disjoint inline slice.
 #[derive(Default)]
 struct DeferredHandleCache {
-    slots: [DeferredHandleCacheEntry; 2],
+    slots: [DeferredHandleCacheEntry; 4],
 }
 
 pub struct GraphicsPipeline {
@@ -6037,7 +6037,7 @@ impl GraphicsPipeline {
                 }
                 if let Some(slot_idx) = hit_slot_idx {
                     if slot_idx != 0 {
-                        self.deferred_handle_cache.slots.swap(0, slot_idx);
+                        self.deferred_handle_cache.slots[..=slot_idx].rotate_right(1);
                     }
                     deferred_cache_hit = true;
                     if nx2_gpu::perf_counters::enabled() {
@@ -6090,8 +6090,8 @@ impl GraphicsPipeline {
                 } else {
                     let read_gpu_mem = Cell::new(false);
                     let page_cache_ready = Cell::new(false);
-                    let recorded_reads: [Cell<DeferredInlineRead>; 16] =
-                        std::array::from_fn(|_| Cell::new(DeferredInlineRead::default()));
+                    let recorded_reads: [Cell<std::mem::MaybeUninit<DeferredInlineRead>>; 16] =
+                        [const { Cell::new(std::mem::MaybeUninit::uninit()) }; 16];
                     let recorded_count = Cell::new(0u8);
                     let recorded_overflow = Cell::new(false);
                     let read_u32 = |addr: GPUVAddr| -> u32 {
@@ -6114,12 +6114,14 @@ impl GraphicsPipeline {
                                         ]);
                                         let n = recorded_count.get() as usize;
                                         if n < recorded_reads.len() {
-                                            recorded_reads[n].set(DeferredInlineRead {
-                                                slice_idx: slice_idx as u8,
-                                                is_u64: false,
-                                                rel: rel as u32,
-                                                value: u64::from(val),
-                                            });
+                                            recorded_reads[n].set(std::mem::MaybeUninit::new(
+                                                DeferredInlineRead {
+                                                    slice_idx: slice_idx as u8,
+                                                    is_u64: false,
+                                                    rel: rel as u32,
+                                                    value: u64::from(val),
+                                                },
+                                            ));
                                             recorded_count.set((n + 1) as u8);
                                         } else {
                                             recorded_overflow.set(true);
@@ -6168,12 +6170,14 @@ impl GraphicsPipeline {
                                         ]);
                                         let n = recorded_count.get() as usize;
                                         if n < recorded_reads.len() {
-                                            recorded_reads[n].set(DeferredInlineRead {
-                                                slice_idx: slice_idx as u8,
-                                                is_u64: true,
-                                                rel: rel as u32,
-                                                value: val,
-                                            });
+                                            recorded_reads[n].set(std::mem::MaybeUninit::new(
+                                                DeferredInlineRead {
+                                                    slice_idx: slice_idx as u8,
+                                                    is_u64: true,
+                                                    rel: rel as u32,
+                                                    value: val,
+                                                },
+                                            ));
                                             recorded_count.set((n + 1) as u8);
                                         } else {
                                             recorded_overflow.set(true);
@@ -6309,7 +6313,7 @@ impl GraphicsPipeline {
                                     c.addr_or_slice_off = ci.address;
                                 }
                             }
-                            self.deferred_handle_cache.slots.swap(0, 1);
+                            self.deferred_handle_cache.slots.rotate_right(1);
                             let dc = &mut self.deferred_handle_cache.slots[0];
                             dc.relative_slices = can_relative;
                             dc.slice_count = inline_slices.len() as u8;
@@ -6321,18 +6325,13 @@ impl GraphicsPipeline {
                             let rc = recorded_count.get() as usize;
                             dc.read_count = rc as u8;
                             for i in 0..rc {
-                                dc.reads[i] = recorded_reads[i].get();
+                                // SAFETY: indices `0..rc` were initialized above when recording reads.
+                                dc.reads[i] = unsafe { recorded_reads[i].get().assume_init() };
                             }
                             dc.handles.clear();
                             dc.handles.extend_from_slice(&half.handles);
                             dc.valid = true;
-                        } else {
-                            self.deferred_handle_cache.slots[0].valid = false;
-                            self.deferred_handle_cache.slots[1].valid = false;
                         }
-                    } else {
-                        self.deferred_handle_cache.slots[0].valid = false;
-                        self.deferred_handle_cache.slots[1].valid = false;
                     }
                 }
             }

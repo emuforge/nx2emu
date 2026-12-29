@@ -3324,6 +3324,7 @@ impl BufferCache {
         let mut last_bound_size = 0u32;
         let mut cache_hits = 0u32;
         let mut shots = 0u32;
+        let mut zcopy_synced = false;
         for index in enabled_bits(mask) {
             if index != 17 {
                 let slot = index as usize;
@@ -3425,14 +3426,20 @@ impl BufferCache {
                 {
                     let single_page = (device_addr & DEVICE_PAGEMASK) + bytes <= DEVICE_PAGESIZE;
                     let page_idx = device_addr >> crate::cache_types::DEVICE_PAGEBITS;
-                    let zcopy_epoch = (
-                        nx2::nx2_gpu_written_generation(),
-                        self.engine_written_pages.generation(),
-                        self.deferred_direct_pages.clear_serial(),
-                    );
-                    let memo_hit = single_page
-                        && self.zcopy_page_memo_epoch == zcopy_epoch
-                        && self.zcopy_page_memo.contains(&page_idx);
+                    let memo_slot = (page_idx as usize) & 127;
+                    if single_page && !zcopy_synced {
+                        let zcopy_epoch = (
+                            nx2::nx2_gpu_written_generation(),
+                            self.engine_written_pages.generation(),
+                            self.deferred_direct_pages.clear_serial(),
+                        );
+                        if self.zcopy_page_memo_epoch != zcopy_epoch {
+                            self.zcopy_page_memo.fill(u64::MAX);
+                            self.zcopy_page_memo_epoch = zcopy_epoch;
+                        }
+                        zcopy_synced = true;
+                    }
+                    let memo_hit = single_page && self.zcopy_page_memo[memo_slot] == page_idx;
                     if memo_hit {
                         shots += 1;
                         let mut touch = self.uniform_touches[stage][slot];
@@ -3485,15 +3492,7 @@ impl BufferCache {
                             }
                             self.shader_read_pages.mark(device_addr, bytes);
                             if single_page && !may_be_gpu_mod {
-                                if self.zcopy_page_memo_epoch != zcopy_epoch {
-                                    self.zcopy_page_memo = [u64::MAX; 8];
-                                    self.zcopy_page_memo_epoch = zcopy_epoch;
-                                    self.zcopy_page_memo_next = 0;
-                                }
-                                let idx = (self.zcopy_page_memo_next as usize) & 7;
-                                self.zcopy_page_memo[idx] = page_idx;
-                                self.zcopy_page_memo_next =
-                                    self.zcopy_page_memo_next.wrapping_add(1);
+                                self.zcopy_page_memo[memo_slot] = page_idx;
                             }
                             shots += 1;
                             let mut touch = self.uniform_touches[stage][slot];

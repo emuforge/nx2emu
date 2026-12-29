@@ -2301,8 +2301,16 @@ impl TextureCache {
     }
 
     /// Applies what deleting images left in the channel (see `RenderTargetsDirty`) to the engine's flags.
+    #[inline]
     fn apply_dirty_render_targets(&mut self, maxwell3d: &mut Maxwell3D) {
-        let dirty = std::mem::take(&mut self.channel_state_mut().dirty);
+        let ch_dirty = &mut self.channel_storage[self.current_channel_id].dirty;
+        if !ch_dirty.render_targets
+            && !ch_dirty.zeta_buffer
+            && ch_dirty.color_buffers == [false; NUM_RT]
+        {
+            return;
+        }
+        let dirty = std::mem::take(ch_dirty);
         let flags = &mut maxwell3d.dirty.flags;
         flags.or_bit(dirty::RenderTargets as usize, dirty.render_targets);
         for (rt, color_buffer) in dirty.color_buffers.into_iter().enumerate() {

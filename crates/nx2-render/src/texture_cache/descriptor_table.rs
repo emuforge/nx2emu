@@ -188,6 +188,8 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         }
         self.prepare_host_pages(gpu_memory);
         let mut entry_cursor = 0usize;
+        let mut cached_page = u64::MAX;
+        let mut cached_page_ptr: *const u8 = std::ptr::null();
         for &(first, count) in &snapshot.runs {
             let run_entries = &snapshot.entries[entry_cursor..entry_cursor + count as usize];
             entry_cursor += count as usize;
@@ -195,11 +197,22 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
             for entry in run_entries {
                 let page_off = addr & DEVICE_PAGEMASK;
                 if page_off + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE {
-                    let Some(ptr) = self.resolve_page_ptr(gpu_memory, addr) else {
-                        return false;
+                    let page = addr >> DEVICE_PAGEBITS;
+                    let page_base = if page == cached_page {
+                        cached_page_ptr
+                    } else {
+                        let Some(ptr) = self.resolve_page_ptr(gpu_memory, addr & !DEVICE_PAGEMASK)
+                        else {
+                            return false;
+                        };
+                        cached_page = page;
+                        cached_page_ptr = ptr;
+                        ptr
                     };
-                    // SAFETY: `ptr` lies within a 4 KiB guest page with `page_off + 32 <= 4096`.
-                    let actual = unsafe { ptr.cast::<[u64; 4]>().read_unaligned() };
+                    // SAFETY: `page_base` points to a full 4 KiB guest page and `page_off + 32 <= 4096`.
+                    let actual = unsafe {
+                        page_base.add(page_off as usize).cast::<[u64; 4]>().read_unaligned()
+                    };
                     if actual != entry.raw() {
                         return false;
                     }
