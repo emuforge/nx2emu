@@ -750,6 +750,11 @@ pub trait Renderer: Send {
     {
         None
     }
+    /// Direct handle to the per-page cached-object refcount table (`DeviceMemoryManager::cached_pages`),
+    /// allowing hot paths to inline `is_range_cached` without dynamic dispatch.
+    fn cached_pages_table(&self) -> Option<std::sync::Arc<[std::sync::atomic::AtomicU8]>> {
+        None
+    }
     /// `ReadGpuWrittenCommandList`: a part of a command list, at most to the end of its page, when the card may have written
     /// there. From the first time on the renderer copies the page behind each work that writes it.
     fn read_gpu_written_command_list(

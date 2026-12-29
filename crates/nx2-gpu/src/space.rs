@@ -391,6 +391,58 @@ impl Space {
         })
     }
 
+    /// Returns `(gpu_start, gpu_end, dev_start)` for the contiguous mapped non-sparse range
+    /// containing `at`, or `None` if `at` is unmapped or sparse.
+    #[must_use]
+    #[inline]
+    pub fn find_range(&self, at: GpuVa) -> Option<(u64, u64, u64)> {
+        let changes = self.changes as u32;
+        for slot in &self.mru {
+            let entry = slot.get();
+            if entry.changes == changes && at.0 >= entry.start && at.0 < entry.end {
+                return (entry.target != UNMAPPED_TARGET && entry.target != SPARSE_TARGET)
+                    .then_some((entry.start, entry.end, entry.target));
+            }
+        }
+        let near = &self.near.0[((at.0 >> 16) ^ (at.0 >> 28)) as usize & (NEAR - 1)];
+        let mut entry = near.get();
+        if entry.changes != changes || at.0 < entry.start || at.0 >= entry.end {
+            let prev = self.ranges.range(..=at.0).next_back();
+            match prev {
+                Some((&start, &range)) if range.end > at.0 => {
+                    entry = NearEntry {
+                        start,
+                        end: range.end,
+                        target: range.target.unwrap_or(SPARSE_TARGET),
+                        changes,
+                        kind: range.kind,
+                    };
+                }
+                other => {
+                    let gap_start = other.map_or(0, |(_, r)| r.end);
+                    let gap_end = self
+                        .ranges
+                        .range((std::ops::Bound::Excluded(at.0), std::ops::Bound::Unbounded))
+                        .next()
+                        .map_or(u64::MAX, |(&s, _)| s);
+                    entry = NearEntry {
+                        start: gap_start,
+                        end: gap_end,
+                        target: UNMAPPED_TARGET,
+                        changes,
+                        kind: 0,
+                    };
+                }
+            }
+            near.set(entry);
+        }
+        let next = self.mru_next.get();
+        self.mru[(next & 3) as usize].set(entry);
+        self.mru_next.set(next.wrapping_add(1));
+        (entry.target != UNMAPPED_TARGET && entry.target != SPARSE_TARGET && entry.end > at.0)
+            .then_some((entry.start, entry.end, entry.target))
+    }
+
     /// How many bytes from `at` on lead nowhere, up to the next range that has a target.
     #[must_use]
     pub fn gap(&self, at: GpuVa) -> u64 {

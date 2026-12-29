@@ -240,6 +240,18 @@ impl MemoryManager {
         Some((entry.device + (gpu_addr - entry.begin), entry.end - gpu_addr))
     }
 
+    /// Returns `(gpu_begin, gpu_end, dev_begin)` for the contiguous mapped range containing
+    /// `gpu_addr`, or `None` if unmapped / out of range.
+    #[inline]
+    #[must_use]
+    pub fn find_gpu_range(&self, gpu_addr: GPUVAddr) -> Option<(GPUVAddr, GPUVAddr, DAddr)> {
+        if !self.is_within_gpu_address_range(gpu_addr) {
+            return None;
+        }
+        let entry = self.find_entry(gpu_addr)?;
+        Some((entry.begin, entry.end, entry.device))
+    }
+
     #[inline]
     fn find_entry(&self, gpu_addr: GPUVAddr) -> Option<TlbEntry> {
         let serial = self.map_serial();

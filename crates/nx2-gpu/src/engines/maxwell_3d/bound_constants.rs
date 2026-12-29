@@ -10,9 +10,9 @@
 // write that changes nothing is hidden from the uniforms that a draw keeps only while whole draws are reused, as only then
 // `handle_memory_unchanged` learns of the processor's writes.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-use nx2_types::{PAGE_SIZE, PAddr};
+use nx2_types::{GpuVa, PAGE_SIZE, PAddr};
 
 use super::fast_draw::{ChannelMemory, fast_draw_headers_size, fast_draw_samplers_size};
 use crate::gpu::Context;
@@ -69,16 +69,32 @@ impl Slot {
     }
 }
 
+/// Contiguous GPU -> device mapping range memoized across ring-buffered constant buffer slices.
+#[derive(Clone, Copy, Debug)]
+struct RangeMemo {
+    gpu_start: GPUVAddr,
+    gpu_end: GPUVAddr,
+    dev_start: DAddr,
+    space: u32,
+    host_serial: u64,
+}
+
+impl RangeMemo {
+    const EMPTY: Self = Self { gpu_start: 0, gpu_end: 0, dev_start: 0, space: 0, host_serial: 0 };
+}
+
 /// The constant buffers that were last translated.
 #[derive(Debug)]
 pub(super) struct BoundConstantBuffers {
     slots: [Slot; SLOTS],
     next: usize,
+    ranges: [RangeMemo; 4],
+    range_next: usize,
 }
 
 impl Default for BoundConstantBuffers {
     fn default() -> Self {
-        Self { slots: [Slot::EMPTY; SLOTS], next: 0 }
+        Self { slots: [Slot::EMPTY; SLOTS], next: 0, ranges: [RangeMemo::EMPTY; 4], range_next: 0 }
     }
 }
 
@@ -109,9 +125,39 @@ impl BoundConstantBuffers {
                 return &mut self.slots[0];
             }
         }
-        let serial = (space_id as usize, memory.mapping_changes(space));
-        let channel_mem = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
-        let device = translate(&channel_mem, address, size, headers, header_spans, sampler_spans);
+        let device = if headers.is_none()
+            && memory.device.is_none()
+            && address != 0
+            && size != 0
+            && address.checked_add(u64::from(size)).is_some_and(|end| end <= (1u64 << 40))
+        {
+            let end = address + u64::from(size);
+            if let Some(hit) = self.ranges.iter().find(|r| {
+                r.host_serial == host_serial
+                    && r.space == space_id
+                    && address >= r.gpu_start
+                    && end <= r.gpu_end
+            }) {
+                Some(hit.dev_start + (address - hit.gpu_start))
+            } else if let Some((gpu_start, gpu_end, dev_start)) = space.find_range(GpuVa(address))
+                && end <= gpu_end
+            {
+                let idx = self.range_next & 3;
+                self.range_next = self.range_next.wrapping_add(1);
+                self.ranges[idx] =
+                    RangeMemo { gpu_start, gpu_end, dev_start, space: space_id, host_serial };
+                Some(dev_start + (address - gpu_start))
+            } else {
+                let serial = (space_id as usize, memory.mapping_changes(space));
+                let channel_mem =
+                    ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
+                translate(&channel_mem, address, size, headers, header_spans, sampler_spans)
+            }
+        } else {
+            let serial = (space_id as usize, memory.mapping_changes(space));
+            let channel_mem = ChannelMemory(MemoryManager { space: Some(space), memory }, serial);
+            translate(&channel_mem, address, size, headers, header_spans, sampler_spans)
+        };
         // Round-robin evict slots[1..SLOTS] and promote the new entry into slots[0] (MRU)
         // so the hottest constant buffer is never evicted by a cold lookup.
         let evict = 1 + (self.next % (SLOTS - 1));
@@ -303,6 +349,22 @@ impl Context<'_> {
         } else {
             self.shared.renderer.may_be_gpu_written(device, size as u64)
         };
+        let cached_pages = self.shared.cached_pages.as_deref();
+        let is_range_cached = |renderer: &crate::queued::Queue| -> bool {
+            if let Some(pages) = cached_pages {
+                if single_page {
+                    return pages
+                        .get((bound.cached_page >> 12) as usize)
+                        .is_some_and(|p| p.load(Ordering::Acquire) != 0);
+                }
+                let first = (device >> 12) as usize;
+                let page_end = (device + size as u64).div_ceil(PAGE_SIZE) as usize;
+                return pages.get(first..page_end).is_some_and(|slice| {
+                    slice.iter().all(|p: &AtomicU8| p.load(Ordering::Acquire) != 0)
+                });
+            }
+            renderer.is_range_cached(device, size)
+        };
         let renderer = &mut self.shared.renderer;
         if crate::perf_counters::enabled() {
             crate::perf_counters::DRAWS.gpu_wr_chk.inc();
@@ -315,7 +377,7 @@ impl Context<'_> {
                 Some(place) => memory.physical.matches(place, data),
                 None => multipage_matches(memory, device, data),
             }
-            && renderer.is_range_cached(device, size);
+            && is_range_cached(renderer);
         let skip_delta =
             cached_unchanged && (!full_fast_draw || nx2_fast_draw::handle_memory_unchanged());
         if !skip_delta {

@@ -1490,6 +1490,10 @@ impl Renderer for VulkanRenderer {
         ))
     }
 
+    fn cached_pages_table(&self) -> Option<Arc<[std::sync::atomic::AtomicU8]>> {
+        Some(self.device_memory.cached_pages())
+    }
+
     fn read_gpu_written_command_list(
         &mut self,
         addr: DAddr,

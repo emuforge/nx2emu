@@ -212,7 +212,19 @@ unsafe impl Send for GpuBindMemo {}
 // SAFETY: `host_page` is read-only and backed by `PhysicalMemory`'s thread-safe RAM mapping.
 unsafe impl Sync for GpuBindMemo {}
 
+/// 4-entry contiguous GPU -> device range cache covering multi-MiB heaps without 4 KiB TLB collisions.
+#[derive(Clone, Copy, Default)]
+pub struct GpuRangeMemo {
+    pub memory: Option<usize>,
+    pub map_serial: u64,
+    pub gpu_begin: GPUVAddr,
+    pub gpu_end: GPUVAddr,
+    pub dev_begin: DAddr,
+}
+
 pub struct BufferCacheChannelInfo {
+    pub gpu_range_tlb: [GpuRangeMemo; 4],
+    pub gpu_range_next: u8,
     pub gpu_page_tlb: Box<[GpuBindMemo; Self::GPU_PAGE_TLB_SIZE]>,
     pub index_buffer: Binding,
     pub vertex_buffers: [Binding; VERTICES],
@@ -282,6 +294,8 @@ impl BufferCacheChannelInfo {
 impl Default for BufferCacheChannelInfo {
     fn default() -> Self {
         Self {
+            gpu_range_tlb: [GpuRangeMemo::default(); 4],
+            gpu_range_next: 0,
             gpu_page_tlb: Box::new([GpuBindMemo::default(); Self::GPU_PAGE_TLB_SIZE]),
             index_buffer: Binding::default(),
             vertex_buffers: [Binding::default(); VERTICES],
@@ -1230,7 +1244,8 @@ impl BufferCache {
         &self.slot_buffers[id]
     }
 
-    /// Cached GPU page -> device page lookup via the active channel's GPU page TLB.
+    /// Cached GPU page -> device page lookup via the active channel's contiguous range cache +
+    /// GPU page TLB.
     #[must_use]
     pub fn lookup_gpu_page_device_fast(
         &mut self,
@@ -1242,49 +1257,38 @@ impl BufferCache {
             return gpu_memory.gpu_to_cpu_address(gpu_page);
         }
         let id = Some(gpu_memory.get_id());
+        let ch = &mut channel!(self);
+        for r in &ch.gpu_range_tlb {
+            if r.memory == id
+                && r.map_serial == map_serial
+                && gpu_page >= r.gpu_begin
+                && gpu_page < r.gpu_end
+            {
+                return Some((r.dev_begin + (gpu_page - r.gpu_begin)) & !0xfff);
+            }
+        }
         let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
-        let memo = &mut channel!(self).gpu_page_tlb[slot];
+        let memo = &mut ch.gpu_page_tlb[slot];
         if memo.memory == id && memo.map_serial == map_serial && memo.gpu_page == gpu_page {
             return (memo.device_page != u64::MAX).then_some(memo.device_page);
         }
-        let dev = gpu_memory.gpu_to_cpu_address(gpu_page);
-        if let Some(dev) = dev {
-            let dev_page = dev & !0xfff;
-            let translation_gen = self.device_memory.translation_generation();
-            let phys_page = self
-                .device_memory
-                .get_pointer(dev_page)
-                .filter(|&paddr| self.device_memory.physical().contains(paddr, DEVICE_PAGESIZE))
-                .unwrap_or(PAddr(0));
-            let host_page = if phys_page.0 != 0 {
-                self.device_memory
-                    .physical()
-                    .direct_ptr(phys_page, DEVICE_PAGESIZE as usize)
-                    .unwrap_or(std::ptr::null())
-            } else {
-                std::ptr::null()
-            };
-            *memo = GpuBindMemo {
-                memory: id,
-                map_serial,
-                gpu_page,
-                device_page: dev_page,
-                phys_page,
-                host_page,
-                translation_gen,
-            };
-        } else {
-            *memo = GpuBindMemo {
-                memory: id,
-                map_serial,
-                gpu_page,
-                device_page: u64::MAX,
-                phys_page: PAddr(0),
-                host_page: std::ptr::null(),
-                translation_gen: self.device_memory.translation_generation(),
-            };
+        if let Some((gpu_begin, gpu_end, dev_begin)) = gpu_memory.find_gpu_range(gpu_page) {
+            let idx = usize::from(ch.gpu_range_next) & 3;
+            ch.gpu_range_next = ch.gpu_range_next.wrapping_add(1);
+            ch.gpu_range_tlb[idx] =
+                GpuRangeMemo { memory: id, map_serial, gpu_begin, gpu_end, dev_begin };
+            return Some((dev_begin + (gpu_page - gpu_begin)) & !0xfff);
         }
-        dev
+        *memo = GpuBindMemo {
+            memory: id,
+            map_serial,
+            gpu_page,
+            device_page: u64::MAX,
+            phys_page: PAddr(0),
+            host_page: std::ptr::null(),
+            translation_gen: self.device_memory.translation_generation(),
+        };
+        None
     }
 
     /// Cached GPU page -> guest physical page lookup via the active channel's GPU page TLB,

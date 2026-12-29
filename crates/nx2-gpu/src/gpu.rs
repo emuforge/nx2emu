@@ -304,6 +304,8 @@ pub struct Shared {
     /// Cached direct handle to the renderer's global 4 KiB GPU-written page bitmap + generation.
     pub(crate) gpu_written_bitmap:
         Option<(&'static [std::sync::atomic::AtomicU64], &'static std::sync::atomic::AtomicU64)>,
+    /// Cached direct handle to the renderer's per-page cached-object count table (`is_range_cached`).
+    pub(crate) cached_pages: Option<Arc<[std::sync::atomic::AtomicU8]>>,
     /// How much was done.
     pub counts: Counts,
     /// What was not understood, and how often.
@@ -744,6 +746,7 @@ impl Gpu {
         let ending = renderer.ending();
         let is_rasterizer = renderer.is_rasterizer();
         let gpu_written_bitmap = renderer.gpu_written_pages_bitmap();
+        let cached_pages = renderer.cached_pages_table();
         renderer.set_semaphores(semaphores.clone());
         let default_dirty = crate::engines::maxwell_3d::DirtyState::default();
         let mut state_pack_meta = Box::new([0u32; MACRO_REGISTERS_START]);
@@ -758,6 +761,7 @@ impl Gpu {
             renderer,
             is_rasterizer,
             gpu_written_bitmap,
+            cached_pages,
             counts: Counts::default(),
             unknown: BTreeMap::new(),
             missing: BTreeMap::new(),

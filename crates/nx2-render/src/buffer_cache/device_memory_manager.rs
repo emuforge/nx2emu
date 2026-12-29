@@ -36,7 +36,7 @@ pub struct MaxwellDeviceMemoryManager {
     ram_base: *const u8,
     ram_size: u64,
     /// The counts of all pages of the device's address space.
-    cached_pages: Box<[AtomicU8]>,
+    cached_pages: Arc<[AtomicU8]>,
 }
 
 // SAFETY: `ram_base` points into `memory.physical`'s immutable backing mapping, which stays
@@ -67,6 +67,11 @@ impl MaxwellDeviceMemoryManager {
             ram_size,
             cached_pages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
         }
+    }
+
+    #[must_use]
+    pub fn cached_pages(&self) -> Arc<[AtomicU8]> {
+        Arc::clone(&self.cached_pages)
     }
 
     #[must_use]

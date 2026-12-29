@@ -640,6 +640,7 @@ impl Writes {
                     let mut bits = std::mem::replace(&mut self.dirty[word], 0);
                     let reg_base = (word * 64) as u32;
                     let regs_chunk = &reg_array[word * 64..word * 64 + 64];
+                    packet.words.reserve(bits.count_ones() as usize);
                     while bits != 0 {
                         let lane = bits.trailing_zeros();
                         bits &= bits - 1;

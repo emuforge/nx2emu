@@ -968,6 +968,12 @@ impl Queue {
         self.here().and_then(|renderer| renderer.gpu_written_pages_bitmap())
     }
 
+    pub(crate) fn cached_pages_table(
+        &mut self,
+    ) -> Option<std::sync::Arc<[std::sync::atomic::AtomicU8]>> {
+        self.here().and_then(|renderer| renderer.cached_pages_table())
+    }
+
     pub(crate) fn invalidate_region(&mut self, addr: DAddr, size: u64, which: CacheType) {
         match self.here() {
             Some(renderer) => renderer.invalidate_region(addr, size, which),
