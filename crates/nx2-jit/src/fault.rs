@@ -44,6 +44,7 @@ const POOL_NUMBERS: [i32; POOL.len()] = [
     libc::REG_R12,
     libc::REG_R13,
     libc::REG_R14,
+    libc::REG_RBP,
 ];
 
 const SIGNALS: [i32; 2] = [libc::SIGSEGV, libc::SIGFPE];

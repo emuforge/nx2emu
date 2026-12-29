@@ -389,12 +389,11 @@ const RSI: Reg = 6;
 const RDI: Reg = 7;
 /// The core's table.
 const TABLES: Reg = 15;
-/// The instructions that may still be done.
-const RBP: Reg = 5;
 /// The host's stack. Each call of the guest that has not returned can have 16 bytes there, see [`Block::call`].
 pub(super) const RSP: Reg = 4;
-/// Those that hold guest registers. No code around a block keeps anything in them.
-pub const POOL: [Reg; 8] = [8, 9, 10, 11, 3, 12, 13, 14];
+/// Those that hold guest registers (9 GPRs: R8..R11, RBX, R12..R14, RBP).
+/// RBP is freed by updating `WORD_BUDGET` directly in `[R15 - 128]` (`disp8`) once per block.
+pub const POOL: [Reg; 9] = [8, 9, 10, 11, 3, 12, 13, 14, 5];
 /// Those of vectors. XMM0 to XMM3 are for one instruction only.
 pub const VECTORS: [Reg; 12] = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -504,6 +503,7 @@ struct Block {
     tlb_refills: Vec<TlbRefill>,
     cached_tlb: [Option<CachedTlb>; TLB_SLOTS],
     tlb_next: u8,
+    last_mention: [u8; 32],
     save_tlb: Vec<bool>,
     /// See [`Side`].
     returns: Option<u64>,
@@ -674,7 +674,6 @@ pub fn shared() -> Shared {
     table(&mut code, &[0x48, 0x89, 0xa2], WORD_STACK); // MOV
     table(&mut code, &[0x0f, 0xae, 0x9a], WORD_MXCSR + 1); // STMXCSR
     table(&mut code, &[0x0f, 0xae, 0x92], WORD_MXCSR); // LDMXCSR
-    table(&mut code, &[0x8b, 0xaa], WORD_BUDGET); // MOV EBP
     code.extend([0x49, 0x89, 0xd7, 0x51]); // MOV R15, RDX and PUSH RCX
     flags_in(&mut code);
     code.extend([0x59, 0xff, 0xd1]); // POP and CALL RCX
@@ -687,7 +686,6 @@ pub fn shared() -> Shared {
     code.push(0x50); // PUSH RAX
     flags_out(&mut code);
     code.push(0x58);
-    table(&mut code, &[0x41, 0x89, 0xaf], WORD_BUDGET); // MOV
     table(&mut code, &[0x41, 0x0f, 0xae, 0x9f], WORD_MXCSR);
     table(&mut code, &[0x41, 0x0f, 0xae, 0x97], WORD_MXCSR + 1);
     code.extend([0x48, 0x83, 0xc4, 8]);
@@ -880,6 +878,7 @@ impl Block {
             tlb_refills: Vec::new(),
             cached_tlb: [None; TLB_SLOTS],
             tlb_next: 0,
+            last_mention: [u8::MAX; 32],
             save_tlb: Vec::new(),
             returns: None,
             again: None,
@@ -895,7 +894,13 @@ impl Block {
     /// Takes the block's instructions from those that may still be done. Gives the end of the jump for when there are too few.
     fn count(&mut self) -> i64 {
         let length = self.length as i32;
-        self.ri(false, 5, RBP, length);
+        let short = i8::try_from(length).is_ok();
+        self.rm(0, false, if short { 0x83 } else { 0x81 }, 5, Self::table(WORD_BUDGET), false);
+        if short {
+            self.byte(length as u8);
+        } else {
+            self.code.extend(length.to_le_bytes());
+        }
         self.code.extend([0x0f, 0x88, 0, 0, 0, 0]); // JS
         self.here()
     }
@@ -903,7 +908,14 @@ impl Block {
     /// Instructions that were counted, and are not done. Changes the host's flags.
     fn give_back(&mut self, count: usize) {
         if count != 0 {
-            self.ri(false, 0, RBP, count as i32);
+            let value = count as i32;
+            let short = i8::try_from(value).is_ok();
+            self.rm(0, false, if short { 0x83 } else { 0x81 }, 0, Self::table(WORD_BUDGET), false);
+            if short {
+                self.byte(value as u8);
+            } else {
+                self.code.extend(value.to_le_bytes());
+            }
         }
     }
 
@@ -952,6 +964,18 @@ impl Block {
             let n = bits(step.word, 5, 5);
             Some((if n == 31 { REG_SP as u32 } else { n }, is_write, span))
         };
+        // Conservative last-mention step per guest GPR (0..31, 31 = SP) for dead-first eviction.
+        self.last_mention = [0; 32];
+        for (i, step) in trace.steps.iter().enumerate() {
+            let idx = i as u8;
+            let w = step.word;
+            for field in [0, 5, 10, 16] {
+                self.last_mention[bits(w, field, 5) as usize] = idx;
+            }
+            if matches!(step.op, Op::B | Op::BranchReg) {
+                self.last_mention[30] = idx;
+            }
+        }
         self.save_tlb.clear();
         self.save_tlb.resize(trace.steps.len(), false);
         for (i, step) in trace.steps.iter().enumerate() {
@@ -995,9 +1019,9 @@ impl Block {
             let keep_gprs = if gprs.len() <= POOL.len() {
                 gprs.len()
             } else {
-                // Keep top 4 hottest GPRs pinned and leave 4 dynamic slots in `POOL[4..8]`.
+                // Keep top 5 hottest GPRs pinned and leave 4 dynamic slots in `POOL[5..9]`.
                 gprs.sort_by(|&a, &b| gpr_hits[b as usize].cmp(&gpr_hits[a as usize]));
-                4
+                5
             };
             for (&reg, &guest) in POOL.iter().zip(gprs.iter().take(keep_gprs)) {
                 let changed = general.1 >> guest & 1 == 1;
@@ -1395,8 +1419,21 @@ impl Block {
         let reg = found.unwrap_or_else(|| {
             let locked = self.pinned | self.fixed_regs;
             let free = POOL.into_iter().filter(|&r| locked >> r & 1 == 0);
-            let oldest = |&r: &Reg| self.held.general[r as usize].map_or(0, |held| held.used);
-            let reg = free.min_by_key(oldest).expect("no instruction needs this many");
+            let eviction_key = |&r: &Reg| match self.held.general[r as usize] {
+                None => (0u8, 0u8, 0usize),
+                Some(held) => {
+                    let dead = !self.fixed
+                        && (self.last_mention.get(held.guest as usize).copied().unwrap_or(u8::MAX)
+                            as usize)
+                            <= self.now;
+                    if dead {
+                        (1, u8::from(held.changed), held.used)
+                    } else {
+                        (2, 0, held.used)
+                    }
+                }
+            };
+            let reg = free.min_by_key(eviction_key).expect("no instruction needs this many");
             self.write_back(reg);
             self.held.general[reg as usize] = Some(Held { guest, changed: false, used: now });
             if load {
