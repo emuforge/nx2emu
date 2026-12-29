@@ -907,17 +907,9 @@ impl Block {
             let n = bits(step.word, 5, 5);
             Some(if n == 31 { REG_SP as u32 } else { n })
         };
-        let updates_base = |step: &Step| -> bool {
-            matches!(step.op, Op::LdStIndexed | Op::LdStSimdIndexed)
-                || (matches!(step.op, Op::Pair | Op::PairSimd) && (bits(step.word, 23, 2) & 1) == 1)
-                || (matches!(step.op, Op::Structures | Op::StructureElement) && bit(step.word, 23))
-        };
         self.save_tlb.clear();
         self.save_tlb.resize(trace.steps.len(), false);
         for (i, step) in trace.steps.iter().enumerate() {
-            if updates_base(step) {
-                continue;
-            }
             let Some(base) = mem_base(step) else { continue };
             for later in &trace.steps[i + 1..] {
                 if matches!(later.op, Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk)
@@ -1108,15 +1100,10 @@ impl Block {
             self.ri(true, 7, RDX, 1 << (ADDRESS_BITS - 12));
             self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE miss
             let from_range = self.code.len() as i64;
+            self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff
             if refill.span > 1 {
-                self.lea(
-                    false,
-                    RAX,
-                    Address { base: RCX, index: None, offset: (refill.span - 1) as i32 },
-                );
-                self.rr(false, 0x33, RAX, RCX);
-                self.code.extend([0xa9, 0x00, 0x10, 0x00, 0x00]); // TEST EAX, 0x1000
-                self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNZ miss
+                self.ri(false, 7, RCX, (4096 - refill.span) as i32); // CMP ECX, 4096 - span
+                self.code.extend([0x0f, 0x87, 0, 0, 0, 0]); // JA miss
                 from_cross = Some(self.code.len() as i64);
             }
             self.rm(0, true, 0x8b, RAX, Self::table(WORD_FAST_TABLE), false);
@@ -1159,7 +1146,6 @@ impl Block {
                     false,
                 );
             }
-            self.ri(false, 4, RCX, 0xfff);
             self.rr(true, 0x0b, RCX, RAX);
             self.byte(0xe9); // JMP rejoin
             self.distance(refill.rejoin);
@@ -1414,8 +1400,7 @@ impl Block {
         self.ri(true, 7, RDX, 0x1000); // CMP RDX, 0x1000
         self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNE fallthrough
         misses.push(self.code.len());
-        self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff
-        self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
+        self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX (RCX already holds ea & 0xfff)
         self.byte(0xe9); // JMP rejoin
         self.distance(rejoin);
         let miss_here = self.code.len();
@@ -1494,12 +1479,12 @@ impl Block {
         self.ri(true, 7, RDX, 1 << (ADDRESS_BITS - 12)); // CMP RDX, 1 << 27
         self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE miss
         let from_range = self.here();
-        // 3. Reject accesses crossing a 4 KiB page boundary.
+        // 3. Extract 12-bit page offset into RCX (zero-extended to 64 bits) and reject accesses
+        //    crossing a 4 KiB page boundary (`offset > 4096 - span`).
+        self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff
         let from_cross = if span > 1 {
-            self.lea(false, RAX, Address { base: RCX, index: None, offset: (span - 1) as i32 });
-            self.rr(false, 0x33, RAX, RCX); // XOR EAX, ECX
-            self.code.extend([0xa9, 0x00, 0x10, 0x00, 0x00]); // TEST EAX, 0x1000
-            self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNZ miss
+            self.ri(false, 7, RCX, (4096 - span) as i32); // CMP ECX, 4096 - span
+            self.code.extend([0x0f, 0x87, 0, 0, 0, 0]); // JA miss
             Some(self.here())
         } else {
             None
@@ -1519,7 +1504,7 @@ impl Block {
             self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS miss
             self.here()
         };
-        // 6. Merge paddr[39:12] from RAX with ea[11:0] from RCX -> 40-bit guest physical offset in RCX.
+        // 6. Merge paddr[39:12] from RAX with ea[11:0] already in RCX -> 40-bit guest physical offset.
         self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false); // AND RAX, PADDR_MASK
         if atomic_from.is_none()
             && self.save_tlb.get(self.now).copied().unwrap_or(false)
@@ -1540,7 +1525,6 @@ impl Block {
             self.rm(0, true, 0x89, RAX, Self::table(WORD_TLB_BASE + 2 * slot_idx + 1), false);
             self.cached_tlb[slot_idx] = Some(CachedTlb { guest, writable: is_write });
         }
-        self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff (zero-extends to 64-bit)
         self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
         let rejoin = self.here();
         if let Some(atomic_from) = atomic_from {
@@ -1571,9 +1555,18 @@ impl Block {
 
     /// Changes a base by an instruction's own offset. The space around the view is enough for a whole block of these.
     fn move_base(&mut self, n: u32, base: Reg, change: i32) {
+        let guest = if n == 31 { REG_SP as u32 } else { n };
+        let saved_tlb = self
+            .cached_tlb
+            .iter()
+            .enumerate()
+            .find_map(|(i, c)| c.filter(|c| c.guest == guest).map(|c| (i, c)));
         let to = self.result_or_sp(n);
         self.add_number(true, to, base, change);
         self.checked |= 1 << n;
+        if let Some((idx, entry)) = saved_tlb {
+            self.cached_tlb[idx] = Some(entry);
+        }
     }
 
     /// Xn, or a zero in `scratch`.
@@ -2306,14 +2299,37 @@ impl Block {
             let number = (bits(word, 10, 12) << (12 * bits(word, 22, 1))) as i32;
             let a = self.x_or_sp(n);
             if !flags_wanted {
+                let saved_tlb = (wide && d == n && (d != 31 || !flags) && number < 4096)
+                    .then(|| {
+                        let guest = if n == 31 { REG_SP as u32 } else { n };
+                        self.cached_tlb
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, c)| c.filter(|c| c.guest == guest).map(|c| (i, c)))
+                    })
+                    .flatten();
                 let to = if flags { self.result(d) } else { self.result_or_sp(d) };
                 self.add_number(wide, to, a, if subtract { -number } else { number });
+                if let Some((idx, entry)) = saved_tlb {
+                    self.cached_tlb[idx] = Some(entry);
+                }
             } else if subtract && d == 31 {
                 self.ri(wide, 7, a, number);
             } else {
+                let saved_tlb = (wide && d == n && d != 31 && number < 4096)
+                    .then(|| {
+                        self.cached_tlb
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, c)| c.filter(|c| c.guest == n).map(|c| (i, c)))
+                    })
+                    .flatten();
                 let to = self.result(d);
                 self.mov(true, to, a);
                 self.ri(wide, if subtract { 5 } else { 0 }, to, number);
+                if let Some((idx, entry)) = saved_tlb {
+                    self.cached_tlb[idx] = Some(entry);
+                }
             }
         } else {
             if subtract {
