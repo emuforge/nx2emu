@@ -2212,19 +2212,83 @@ impl RasterizerVulkan {
         }
 
         let mut dynamic_state_mask = Flags::ZERO;
-        for i in Dirty::First..Dirty::Last {
-            dynamic_state_mask.set(i as usize);
+        // Core dynamic state flags always checked and cleared by `update_dynamic_states_impl`.
+        for flag in [
+            Dirty::Viewports,
+            Dirty::Scissors,
+            Dirty::DepthBias,
+            Dirty::BlendConstants,
+            Dirty::DepthBounds,
+            Dirty::StencilProperties,
+            Dirty::StencilReference,
+            Dirty::StencilWriteMask,
+            Dirty::StencilCompare,
+            Dirty::LineWidth,
+            common_dirty::RescaleViewports,
+            common_dirty::RescaleScissors,
+            common_dirty::DepthBiasGlobal,
+        ] {
+            dynamic_state_mask.set(flag as usize);
         }
-        dynamic_state_mask.set(common_dirty::RescaleViewports as usize);
-        dynamic_state_mask.set(common_dirty::RescaleScissors as usize);
-        dynamic_state_mask.set(common_dirty::DepthBiasGlobal as usize);
-        dynamic_state_mask.set(common_dirty::RenderTargets as usize);
-        for i in 0..NUM_RENDER_TARGETS {
-            dynamic_state_mask.set(common_dirty::ColorBuffer0 as usize + i);
+        if device.is_ext_extended_dynamic_state_supported() {
+            for flag in [
+                Dirty::CullMode,
+                Dirty::DepthCompareOp,
+                Dirty::FrontFace,
+                Dirty::StencilOp,
+                Dirty::StateEnable,
+                Dirty::DepthBoundsEnable,
+                Dirty::DepthTestEnable,
+                Dirty::DepthWriteEnable,
+                Dirty::StencilTestEnable,
+            ] {
+                dynamic_state_mask.set(flag as usize);
+            }
         }
-        dynamic_state_mask.set(common_dirty::VertexBuffers as usize);
-        for i in 0..NUM_VERTEX_ARRAYS {
-            dynamic_state_mask.set(common_dirty::VertexBuffer0 as usize + i);
+        if device.is_ext_extended_dynamic_state2_supported() {
+            for flag in [
+                Dirty::PrimitiveRestartEnable,
+                Dirty::RasterizerDiscardEnable,
+                Dirty::DepthBiasEnable,
+            ] {
+                dynamic_state_mask.set(flag as usize);
+            }
+        }
+        if device.is_ext_extended_dynamic_state2_extras_supported() {
+            dynamic_state_mask.set(Dirty::LogicOp as usize);
+        }
+        if device.is_ext_extended_dynamic_state3_enables_supported() {
+            for flag in [
+                Dirty::LogicOpEnable,
+                Dirty::DepthClampEnable,
+                Dirty::LineStippleEnable,
+                Dirty::ConservativeRasterizationMode,
+                Dirty::AlphaToCoverageEnable,
+                Dirty::AlphaToOneEnable,
+            ] {
+                dynamic_state_mask.set(flag as usize);
+            }
+            if device.is_ext_line_rasterization_supported() {
+                dynamic_state_mask.set(Dirty::LineRasterizationMode as usize);
+            }
+        }
+        if device.is_ext_extended_dynamic_state3_blending_supported() {
+            for flag in
+                [Dirty::Blending, Dirty::BlendEnable, Dirty::BlendEquations, Dirty::ColorMask]
+            {
+                dynamic_state_mask.set(flag as usize);
+            }
+        } else if device.is_ext_color_write_enable_supported() {
+            dynamic_state_mask.set(Dirty::ColorMask as usize);
+        }
+        if device.is_ext_vertex_input_dynamic_state_supported() {
+            dynamic_state_mask.set(Dirty::VertexInput as usize);
+            for i in 0..NUM_VERTEX_ATTRIBUTES {
+                dynamic_state_mask.set(Dirty::VertexAttribute0 as usize + i);
+            }
+            for i in 0..NUM_VERTEX_ARRAYS {
+                dynamic_state_mask.set(Dirty::VertexBinding0 as usize + i);
+            }
         }
 
         // Exact Maxwell3D register bitmask read by `ShaderCache::refresh_stages` and
@@ -10829,9 +10893,40 @@ impl RasterizerVulkan {
             }
         }
 
-        let blending_clean = !self.device.is_ext_extended_dynamic_state3_blending_supported()
-            || pipeline.map_or(!0, GraphicsPipeline::color_output_mask)
+        let blending_clean = if self.device.is_ext_extended_dynamic_state3_blending_supported() {
+            let color_ok = pipeline.map_or(!0, GraphicsPipeline::color_output_mask)
                 == self.last_color_output_mask;
+            if !color_ok {
+                false
+            } else {
+                let regs = &*channel.maxwell3d.regs;
+                let mut target_formats = 0_u64;
+                for index in 0..NUM_RENDER_TARGETS {
+                    target_formats |= u64::from(regs.rt[index].format.0) << (index * 8);
+                }
+                target_formats == self.last_target_formats
+            }
+        } else {
+            true
+        };
+        let viewport_fallback_clean = {
+            let regs = &*channel.maxwell3d.regs;
+            let clip = regs.surface_clip;
+            let clip_set = clip.width() != 0 && clip.height() != 0;
+            let uses_rt_fallback = regs.viewport_scale_offset_enabled == 0 && !clip_set;
+            !uses_rt_fallback || [regs.rt[0].width, regs.rt[0].height] == self.unclipped_rt_extent
+        };
+        let depth_bias_scale_clean = self.depth_bias_slope_scale == self.up_factor();
+        let vertex_input_clean = no_input_assembly
+            || !self.device.is_ext_vertex_input_dynamic_state_supported()
+            || (!self.verify_vertex_input
+                && self.vertex_input_synced
+                && self.vertex_input_tick == self.scheduler.current_tick()
+                && !vertex_input_stride_changed(
+                    self.input_stride_streams,
+                    &self.input_strides,
+                    |stream| channel.maxwell3d.regs.vertex_streams[stream].stride(),
+                ));
         let driver_id = self.device.get_driver_id();
         let amd_logic_op = driver_id == vk::DriverId::AMD_OPEN_SOURCE
             || driver_id == vk::DriverId::AMD_PROPRIETARY;
@@ -10848,6 +10943,9 @@ impl RasterizerVulkan {
             && !stencil_reset
             && self.device.is_ext_extended_dynamic_state_supported()
             && blending_clean
+            && viewport_fallback_clean
+            && depth_bias_scale_clean
+            && vertex_input_clean
             && !amd_logic_op
             && !dyn_dirty
             // The render target flags that deleting or scaling an image left in the texture cache.
