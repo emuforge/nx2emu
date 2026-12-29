@@ -3015,14 +3015,15 @@ impl RasterizerVulkan {
             }
             self.buffer_cache.on_cbuf_watch_cpu_write(addr, size);
             if self.buffer_cache.is_region_registered(addr, size as usize) {
-                let page_begin = align_down(addr, DEVICE_PAGESIZE as usize);
-                let page_end = align_up(addr + size, DEVICE_PAGESIZE as usize);
-                let page_len = page_end - page_begin;
-                if nx2_may_be_gpu_written(page_begin, page_len)
-                    && self.buffer_cache.is_region_gpu_modified(page_begin, page_len as usize)
+                if nx2_may_be_gpu_written(addr, size)
+                    && self.buffer_cache.is_region_gpu_modified(addr, size as usize)
                 {
-                    ok = false;
-                    break;
+                    // Matches `on_cpu_write` -> `BufferCache::on_cpu_write` returning `true`:
+                    // collect into `self.gpu`'s pending writes (applied on the next fence/gather)
+                    // without draining `GPURender`.
+                    self.gpu.noted_written(range, true);
+                    pages.push(addr);
+                    continue;
                 }
                 let Self {
                     buffer_cache,
@@ -10405,8 +10406,12 @@ impl RasterizerVulkan {
         dest_address: GPUVAddr,
         amount: u64,
     ) -> Option<bool> {
-        let cpu_src = channel.gpu_memory.gpu_to_cpu_address(src_address)?;
-        let cpu_dst = channel.gpu_memory.gpu_to_cpu_address(dest_address)?;
+        let Some(cpu_src) = channel.gpu_memory.gpu_to_cpu_address(src_address) else {
+            return Some(false);
+        };
+        let Some(cpu_dst) = channel.gpu_memory.gpu_to_cpu_address(dest_address) else {
+            return Some(false);
+        };
         let src_dirty = self.buffer_cache.is_region_registered(cpu_src, amount as usize);
         let dst_dirty = self.buffer_cache.is_region_registered(cpu_dst, amount as usize);
         if !src_dirty && !dst_dirty {

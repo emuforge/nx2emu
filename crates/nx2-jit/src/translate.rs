@@ -504,6 +504,7 @@ struct Block {
     cached_tlb: [Option<CachedTlb>; TLB_SLOTS],
     tlb_next: u8,
     last_mention: [u8; 32],
+    last_vec_mention: [u8; 32],
     save_tlb: Vec<bool>,
     coalesce: Vec<CoalesceRole>,
     /// See [`Side`].
@@ -903,6 +904,7 @@ impl Block {
             cached_tlb: [None; TLB_SLOTS],
             tlb_next: 0,
             last_mention: [u8::MAX; 32],
+            last_vec_mention: [u8::MAX; 32],
             save_tlb: Vec::new(),
             coalesce: Vec::new(),
             returns: None,
@@ -1259,16 +1261,44 @@ impl Block {
                 }
                 None
             };
-        // Conservative last-mention step per guest GPR (0..31, 31 = SP) for dead-first eviction.
+        // Conservative last-mention step per guest GPR (0..31, 31 = SP) and vector (0..31)
+        // for dead-first register eviction.
         self.last_mention = [0; 32];
+        self.last_vec_mention = [0; 32];
         for (i, step) in trace.steps.iter().enumerate() {
             let idx = i as u8;
             let w = step.word;
+            let touches_vec = is_vector(step.op)
+                || matches!(
+                    step.op,
+                    Op::LdStSimdIndexed
+                        | Op::LdStSimdReg
+                        | Op::LdStSimdUnscaled
+                        | Op::LdStSimdUnsigned
+                        | Op::LdrLitSimd
+                        | Op::PairSimd
+                        | Op::Structures
+                        | Op::StructureElement
+                );
             for field in [0, 5, 10, 16] {
-                self.last_mention[bits(w, field, 5) as usize] = idx;
+                let reg = bits(w, field, 5) as usize;
+                self.last_mention[reg] = idx;
+                if touches_vec {
+                    self.last_vec_mention[reg] = idx;
+                }
             }
             if matches!(step.op, Op::B | Op::BranchReg) {
                 self.last_mention[30] = idx;
+            } else if matches!(step.op, Op::Structures | Op::StructureElement) {
+                let d = bits(w, 0, 5) as usize;
+                for k in 1..4 {
+                    self.last_vec_mention[(d + k) & 31] = idx;
+                }
+            } else if step.op == Op::Table {
+                let n = bits(w, 5, 5) as usize;
+                for k in 1..4 {
+                    self.last_vec_mention[(n + k) & 31] = idx;
+                }
             }
         }
         self.save_tlb.clear();

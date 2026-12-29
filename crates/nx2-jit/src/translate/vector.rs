@@ -250,8 +250,20 @@ impl Block {
         let reg = found.unwrap_or_else(|| {
             let locked = self.pinned_vectors | self.fixed_vector_regs;
             let free = VECTORS.into_iter().filter(|&reg| locked >> reg & 1 == 0);
-            let oldest = |&reg: &Reg| self.held.vectors[reg as usize].map_or(0, |held| held.used);
-            let reg = free.min_by_key(oldest).expect("no instruction needs this many");
+            let eviction_key = |&reg: &Reg| match self.held.vectors[reg as usize] {
+                None => (0u8, 0u8, 0usize),
+                Some(held) => {
+                    let dead = !self.fixed
+                        && (self
+                            .last_vec_mention
+                            .get(held.guest as usize)
+                            .copied()
+                            .unwrap_or(u8::MAX) as usize)
+                            <= self.now;
+                    if dead { (1, u8::from(held.changed), held.used) } else { (2, 0, held.used) }
+                }
+            };
+            let reg = free.min_by_key(eviction_key).expect("no instruction needs this many");
             self.write_vector_back(reg);
             self.held.vectors[reg as usize] = None;
             if load {
