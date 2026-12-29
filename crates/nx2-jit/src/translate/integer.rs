@@ -102,9 +102,9 @@ pub fn can(op: Op, word: u32) -> bool {
         | Op::Rshl
         | Op::Qshl
         | Op::Qrshl => true,
-        // LD1 and ST1, and those of two and four registers. Arm has no lanes of 64 bits in half a register.
+        // LD1 to LD4 and ST1 to ST4. Arm has no lanes of 64 bits in half a register.
         Op::Structures => match bits(word, 12, 4) {
-            0b0000 | 0b1000 => bits(word, 10, 2) != 3 || bit(word, 30),
+            0b0000 | 0b0100 | 0b1000 => bits(word, 10, 2) != 3 || bit(word, 30),
             kind => kind & 2 == 2,
         },
         Op::StructureElement => true,
@@ -2171,8 +2171,13 @@ impl Block {
 
     /// VPSHUFB: `reg` with its bytes in the order of `mask`.
     fn shuffle_by(&mut self, reg: Reg, mask: Reg) {
-        self.vex(false, 1, 2, reg, mask, reg);
-        self.code.extend([0, 0xc0 | (reg & 7) << 3 | mask & 7]);
+        self.vpshufb(reg, reg, mask);
+    }
+
+    /// VPSHUFB: `to` gets bytes of `src` selected by `mask` (zeros where bit 7 of mask byte is set).
+    fn vpshufb(&mut self, to: Reg, src: Reg, mask: Reg) {
+        self.vex(false, 1, 2, to, mask, src);
+        self.code.extend([0, 0xc0 | (to & 7) << 3 | mask & 7]);
     }
 
     /// LD2, LD4, ST2 and ST4: element by element, `count` registers in turn.
@@ -2272,7 +2277,90 @@ impl Block {
         }
     }
 
-    /// LD1 to LD4 and ST1 to ST4, but for LD3 and ST3 of whole registers.
+    /// LD3 and ST3 of whole registers (24 bytes for Q=0, 48 bytes for Q=1).
+    fn interleaved_three(&mut self, word: u32, base: Reg) {
+        const EMPTY_MASK: (u64, u64) = (0x8080_8080_8080_8080, 0x8080_8080_8080_8080);
+        let (first, scale) = (bits(word, 0, 5), bits(word, 10, 2));
+        let (load, q) = (bit(word, 22), bit(word, 30));
+        let whole: u32 = if q { 16 } else { 8 };
+        let size: u32 = 1 << scale;
+        let total = 3 * whole;
+        let chunks: u32 = if q { 3 } else { 2 };
+        let mem = self.resolve_guest(base, 0, total, !load);
+        let at = |c: u32| Address { offset: 16 * c as i32, ..mem };
+        if !load {
+            let from: [Reg; 3] =
+                std::array::from_fn(|s| self.hold_vector((first + s as u32) % 32, true));
+            for c in 0..chunks {
+                let chunk_bytes = if !q && c == 1 { 8 } else { 16 };
+                let mut started = false;
+                for (s, &src_reg) in from.iter().enumerate() {
+                    let mask = shuffle(|n| {
+                        if n >= chunk_bytes {
+                            return None;
+                        }
+                        let m = c * 16 + n;
+                        let elem = m / size;
+                        (elem % 3 == s as u32).then_some((elem / 3) * size + (m % size))
+                    });
+                    if mask == EMPTY_MASK {
+                        continue;
+                    }
+                    self.mask(1, mask);
+                    if !started {
+                        self.vpshufb(0, src_reg, 1);
+                        started = true;
+                    } else {
+                        self.vpshufb(1, src_reg, 1);
+                        self.three(0x66, 0xeb, 0, 0, 1);
+                    }
+                }
+                self.place();
+                if chunk_bytes == 16 {
+                    self.rm(0, false, 0x0f11, 0, at(c), false);
+                } else {
+                    self.rm(0x66, false, 0x0fd6, 0, at(c), false);
+                }
+            }
+            return;
+        }
+        // All loads come before a register changes.
+        self.place();
+        if q {
+            (0..3).for_each(|c| self.load_vector(c as Reg, 16, at(c)));
+        } else {
+            self.load_vector(0, 16, at(0));
+            self.load_vector(1, 8, at(1));
+        }
+        let to: [Reg; 3] =
+            std::array::from_fn(|s| self.hold_vector((first + s as u32) % 32, false));
+        for (s, &dst_reg) in to.iter().enumerate() {
+            let mut started = false;
+            for c in 0..chunks {
+                let mask = shuffle(|n| {
+                    if n >= whole {
+                        return None;
+                    }
+                    let src = ((n / size) * 3 + s as u32) * size + (n % size);
+                    (src / 16 == c).then_some(src % 16)
+                });
+                if mask == EMPTY_MASK {
+                    continue;
+                }
+                self.mask(3, mask);
+                if !started {
+                    self.vpshufb(dst_reg, c as Reg, 3);
+                    started = true;
+                } else {
+                    self.vpshufb(3, c as Reg, 3);
+                    self.three(0x66, 0xeb, dst_reg, dst_reg, 3);
+                }
+            }
+            self.is_now(dst_reg, (first + s as u32) % 32, whole);
+        }
+    }
+
+    /// LD1 to LD4 and ST1 to ST4 of whole registers and elements.
     fn structure(&mut self, op: Op, word: u32) {
         let (first, n, m) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 16, 5));
         let (load, q) = (bit(word, 22), bit(word, 30));
@@ -2282,7 +2370,11 @@ impl Block {
         let change = (bit(word, 23) && m != 31).then(|| self.x(m, RAX));
         let register = |s: u32| (first + s) % 32;
         if op == Op::Structures && bits(word, 12, 4) & 2 == 0 {
-            self.interleaved(word, base, if bits(word, 12, 4) == 0 { 4 } else { 2 });
+            match bits(word, 12, 4) {
+                0b0000 => self.interleaved(word, base, 4),
+                0b0100 => self.interleaved_three(word, base),
+                _ => self.interleaved(word, base, 2),
+            }
         } else if op == Op::Structures {
             let size = if q { 16 } else { 8 };
             let count = total / size;
