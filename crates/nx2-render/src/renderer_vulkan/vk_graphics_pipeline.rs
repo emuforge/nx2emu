@@ -5631,6 +5631,15 @@ impl GraphicsPipeline {
                 self.bounding_scissors
             )
         );
+        if views.is_empty() && sampled_views.is_empty() {
+            context.texture_cache_runtime.end_depth_feedback();
+            if context.scheduler.has_fragment_barrier()
+                && context.scheduler.render_pass_has_stores()
+            {
+                context.scheduler.request_outside_render_pass_operation_context();
+            }
+            return Some(false);
+        }
         let mesh_reads_target = self.hoists_mesh_dispatches()
             && context.scheduler.has_hoist_slot()
             && context.texture_cache.samples_render_target(sampled_views);
@@ -5690,6 +5699,87 @@ impl GraphicsPipeline {
         let num_descriptor_entries = self.shared.num_descriptor_entries;
         let is_bindless = self.shared.bindless.is_some();
         let uses_descriptor_buffer = self.shared.uses_descriptor_buffer;
+
+        // Fast path for pipelines with zero texture/image bindings (~39% of draws): skips
+        // descriptor-table sync, sampler/view resolution, scratch-buffer shuffling, and image
+        // descriptor pushes completely.
+        if num_image_elements == 0
+            && !spec.has_images
+            && self.separate_set_layout == vk::DescriptorSetLayout::null()
+            && !draw_reuse_probe_enabled()
+            && !recording_sampled_textures()
+        {
+            if nx2_gpu::perf_counters::enabled() {
+                nx2_gpu::perf_counters::RENDER_IMG.draws.inc();
+                nx2_gpu::perf_counters::RENDER_IMG.inelig_zero_tex.inc();
+                nx2_gpu::perf_counters::maybe_flush();
+            }
+            let mut uniform_resolve_tick = 0u64;
+            if !half.stream_uniforms.is_empty()
+                && let Some(resolver) = render_uniforms.as_deref_mut()
+            {
+                uniform_resolve_tick = context.scheduler.current_tick();
+                resolver.resolve_deferred_uniforms(
+                    context.memory_allocator,
+                    half.channel_id,
+                    &half.stream_uniforms,
+                    &mut half.entries,
+                    uses_descriptor_buffer,
+                    is_bindless,
+                    device_memory,
+                );
+            }
+            if is_bindless {
+                context
+                    .guest_descriptor_queue
+                    .acquire_bindless_bda(context.scheduler, num_descriptor_entries);
+            } else {
+                context.guest_descriptor_queue.acquire_descriptor_buffer(
+                    context.scheduler,
+                    num_descriptor_entries,
+                    uses_descriptor_buffer,
+                );
+            }
+            let rescaling = RescalingPushConstant::default();
+            let mut render_area = RenderAreaPushConstant::default();
+            for stage in spec.stages() {
+                let info = &self.shared.stage_infos[stage];
+                let (first, count) = half.stage_entries[stage];
+                if count != 0 {
+                    let first = first as usize;
+                    let count = count as usize;
+                    context.guest_descriptor_queue.add_entries(&half.entries[first..first + count]);
+                }
+                Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+            }
+            context.scheduler.play_collected_arena(
+                &half.commands,
+                half.stamp,
+                half.ensure_vertex_mask,
+            );
+            let geometry_tick = context.scheduler.current_tick();
+            let Some(mesh_reads_target) =
+                self.configure_render_targets(context, &[], &[], &spec.enabled_stages, 0, 0, &[])
+            else {
+                return false;
+            };
+            if self.is_built() && (self.shared.pipeline() == vk::Pipeline::null() || self.failed())
+            {
+                return false;
+            }
+            if context.scheduler.current_tick() != geometry_tick {
+                context.scheduler.extend_collected_stamp(half.stamp);
+                context.scheduler.rebind_collected_geometry(half.ensure_vertex_mask, is_indexed);
+            }
+            if !half.stream_uniforms.is_empty()
+                && context.scheduler.current_tick() != uniform_resolve_tick
+                && let Some(resolver) = render_uniforms.as_deref_mut()
+            {
+                resolver.extend_tick(uniform_resolve_tick);
+            }
+            return self.configure_draw(context, &rescaling, &render_area, mesh_reads_target);
+        }
+
         context.texture_cache.synchronize_descriptors(
             context.channel.maxwell3d,
             context.channel.kepler_compute,
@@ -6475,12 +6565,18 @@ impl GraphicsPipeline {
             c
         });
         let bucket = &mut cache.buckets[cache_bucket];
-        let target_way =
-            if !bucket[0].valid || (bucket[1].valid && bucket[0].use_tick <= bucket[1].use_tick) {
-                0
-            } else {
-                1
-            };
+        let mut target_way = 0usize;
+        let mut oldest_tick = u64::MAX;
+        for (way, entry) in bucket.iter().enumerate() {
+            if !entry.valid {
+                target_way = way;
+                break;
+            }
+            if entry.use_tick < oldest_tick {
+                oldest_tick = entry.use_tick;
+                target_way = way;
+            }
+        }
         let target = &mut bucket[target_way];
         target.valid = false;
         if context.texture_cache.capture_graphics_images(views, &mut target.image_snapshot) {
