@@ -581,6 +581,14 @@ def run_single(args, bin_path, tag):
             f"{clean_stats['fps']} FPS (avg {clean_stats['avg_ms']} ms, med {clean_stats['med_ms']} ms, "
             f"p95 {clean_stats['p95_ms']} ms, n={clean_stats['frames']})"
         )
+    if shown_rel:
+        buckets = defaultdict(int)
+        for t in shown_rel:
+            if t >= 20.0:
+                buckets[int(t // 2) * 2] += 1
+        timeline = " ".join(f"{sec}s:{cnt / 2.0:.1f}" for sec, cnt in sorted(buckets.items()))
+        if timeline:
+            print(f"[bench:{tag}] FPS (2s): {timeline}")
     if perf_stats:
         print(
             f"[bench:{tag}] perf   ({win_end:.0f}-{win_end + args.perf_seconds:.0f}s): "
@@ -637,8 +645,8 @@ def main():
     ap.add_argument("--press-count", type=int, default=15)
     ap.add_argument("--press-interval", type=float, default=1.0)
     ap.add_argument("--press-ms", type=int, default=120)
-    ap.add_argument("--settle", type=float, default=10.0)
-    ap.add_argument("--measure", type=float, default=5.0)
+    ap.add_argument("--settle", type=float, default=12.0)
+    ap.add_argument("--measure", type=float, default=15.0)
     ap.add_argument("--perf", action="store_true")
     ap.add_argument("--callgraph", action="store_true")
     ap.add_argument("--perf-seconds", type=int, default=10)
