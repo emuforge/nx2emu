@@ -1789,6 +1789,7 @@ struct BackCbufSnapshot {
 #[derive(Default)]
 struct DirectHandleMemo {
     valid: bool,
+    root_tables_loaded: bool,
     engine: usize,
     memory_id: usize,
     channel_id: usize,
@@ -1799,6 +1800,9 @@ struct DirectHandleMemo {
     tracked_write_serial: u64,
     count: u8,
     slots: [(u8, u8, bool, GPUVAddr, u32); 4],
+    root_stage_mask: u8,
+    root_range_count: u8,
+    root_ranges: [(u32, u32); 4],
 }
 
 /// Per-pipeline `GPUBack`-exclusive caches (`ssbo_back_cache` + `back_cache` handles,
@@ -2228,6 +2232,7 @@ impl GraphicsBackSpec {
                 let dm = &caches.direct_handles;
                 let direct_memo_hit = dm.valid
                     && !has_owed
+                    && dm.root_tables_loaded == maxwell3d.root_tables.loaded
                     && dm.engine == engine
                     && dm.memory_id == memory_id
                     && dm.channel_id == channel_id
@@ -2236,14 +2241,68 @@ impl GraphicsBackSpec {
                     && dm.gpu_serial == gpu_serial
                     && dm.ext_cpu_serial == ext_cpu_serial
                     && dm.tracked_write_serial == tracked_write_serial
+                    && (dm.root_stage_mask == 0 || {
+                        let mut rmask = dm.root_stage_mask;
+                        let mut ok = true;
+                        while rmask != 0 {
+                            let st = rmask.trailing_zeros() as usize;
+                            rmask &= rmask - 1;
+                            if maxwell3d.state.shader_stages[st].const_buffers[17].enabled {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok
+                    })
                     && dm.slots[..dm.count as usize].iter().all(|&(st, sl, en, addr, sz)| {
                         let cbuf =
                             &maxwell3d.state.shader_stages[st as usize].const_buffers[sl as usize];
                         cbuf.enabled == en && cbuf.address == addr && cbuf.size == sz
                     });
-                if !direct_memo_hit {
+                if direct_memo_hit {
+                    if dm.root_range_count != 0 {
+                        let tables = &maxwell3d.root_tables.tables;
+                        let total_bytes = size_of_val(tables) as u32;
+                        // SAFETY: `tables` is POD `[u32; 64]` x 8 and recorded ranges satisfy
+                        // `w_begin + watch_size <= total_bytes`.
+                        let src_bytes = unsafe {
+                            std::slice::from_raw_parts(
+                                std::ptr::from_ref(tables).cast::<u8>(),
+                                total_bytes as usize,
+                            )
+                        };
+                        for &(w_begin, watch_size) in
+                            &dm.root_ranges[..dm.root_range_count as usize]
+                        {
+                            if (half.inline_cbuf_count as usize) >= half.inline_cbuf_slices.len() {
+                                can_defer_handles = false;
+                                break;
+                            }
+                            let Some((dst, ring_offset)) =
+                                buffer_runtime.alloc_render_inline(watch_size)
+                            else {
+                                can_defer_handles = false;
+                                break;
+                            };
+                            dst.copy_from_slice(
+                                &src_bytes[w_begin as usize..(w_begin + watch_size) as usize],
+                            );
+                            let idx = half.inline_cbuf_count as usize;
+                            half.inline_cbuf_slices[idx] = InlineCbufSlice {
+                                gpu_begin: ROOT_TABLE_INLINE_BASE + u64::from(w_begin),
+                                size: watch_size,
+                                ring_offset,
+                            };
+                            half.inline_cbuf_count += 1;
+                        }
+                    }
+                } else {
                     let mut memo_slots = [(0u8, 0u8, false, 0u64, 0u32); 4];
                     let mut memo_count = 0usize;
+                    let mut root_stage_mask = 0u8;
+                    let mut root_ranges = [(0u32, 0u32); 4];
+                    let mut root_range_count = 0usize;
+                    let mut non_root_inlined = false;
                     let mut memo_eligible = !has_owed;
                     let mut stages = self.handle_cbuf_stages_mask;
                     'defer_handles: while stages != 0 {
@@ -2257,7 +2316,7 @@ impl GraphicsBackSpec {
                             mask &= mask - 1;
                             let cbuf = &cbufs[slot];
                             if slot == 17 && !cbuf.enabled && maxwell3d.root_tables.loaded {
-                                memo_eligible = false;
+                                root_stage_mask |= 1u8 << stage;
                                 let tables = &maxwell3d.root_tables.tables;
                                 let total_bytes = size_of_val(tables) as u32;
                                 let (r_begin, r_end) = self.handle_only_cbuf_ranges[stage][slot];
@@ -2316,6 +2375,12 @@ impl GraphicsBackSpec {
                                     ring_offset,
                                 };
                                 half.inline_cbuf_count += 1;
+                                if memo_eligible && root_range_count < root_ranges.len() {
+                                    root_ranges[root_range_count] = (w_begin, watch_size);
+                                    root_range_count += 1;
+                                } else {
+                                    memo_eligible = false;
+                                }
                                 continue;
                             }
                             if !cbuf.enabled || cbuf.size == 0 {
@@ -2436,6 +2501,7 @@ impl GraphicsBackSpec {
                                         ring_offset,
                                     };
                                     half.inline_cbuf_count += 1;
+                                    non_root_inlined = true;
                                     continue;
                                 }
                                 let Some(paddr) = device_memory.get_pointer(dev_addr) else {
@@ -2461,6 +2527,7 @@ impl GraphicsBackSpec {
                                     ring_offset,
                                 };
                                 half.inline_cbuf_count += 1;
+                                non_root_inlined = true;
                                 continue;
                             }
                             let mut chunks =
@@ -2571,11 +2638,13 @@ impl GraphicsBackSpec {
                                 ring_offset,
                             };
                             half.inline_cbuf_count += 1;
+                            non_root_inlined = true;
                         }
                     }
-                    if can_defer_handles && memo_eligible && half.inline_cbuf_count == 0 {
+                    if can_defer_handles && memo_eligible && !non_root_inlined {
                         caches.direct_handles = DirectHandleMemo {
                             valid: true,
+                            root_tables_loaded: maxwell3d.root_tables.loaded,
                             engine,
                             memory_id,
                             channel_id,
@@ -2586,6 +2655,9 @@ impl GraphicsBackSpec {
                             tracked_write_serial,
                             count: memo_count as u8,
                             slots: memo_slots,
+                            root_stage_mask,
+                            root_range_count: root_range_count as u8,
+                            root_ranges,
                         };
                     }
                 }
