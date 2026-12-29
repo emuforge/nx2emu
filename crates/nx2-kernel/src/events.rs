@@ -72,6 +72,10 @@ impl Events {
         self.mail.take()
     }
 
+    pub fn mail(&self) -> &Arc<Mail> {
+        &self.mail
+    }
+
     /// How many user-created events exist now.
     pub fn user_count(&self) -> usize {
         self.all.values().filter(|event| !event.kept).count()

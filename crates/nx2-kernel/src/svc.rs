@@ -110,7 +110,36 @@ const ANY_CORE: i32 = -1;
 /// The core that means the one that is set.
 const SAME_CORE: i32 = -3;
 
-type Values = Result<Vec<u64>>;
+/// Up to three return registers (`X0..X2`), stored inline without heap allocation.
+#[derive(Clone, Copy)]
+pub struct ReturnValues {
+    regs: [u64; 3],
+    len: u8,
+}
+
+impl ReturnValues {
+    #[inline]
+    pub const fn one(x0: u64) -> Self {
+        Self { regs: [x0, 0, 0], len: 1 }
+    }
+
+    #[inline]
+    pub const fn two(x0: u64, x1: u64) -> Self {
+        Self { regs: [x0, x1, 0], len: 2 }
+    }
+
+    #[inline]
+    pub const fn three(x0: u64, x1: u64, x2: u64) -> Self {
+        Self { regs: [x0, x1, x2], len: 3 }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u64] {
+        &self.regs[..self.len as usize]
+    }
+}
+
+pub type Values = Result<ReturnValues>;
 
 impl Machine {
     /// Answers the system call of the thread that runs on `core`.
@@ -128,7 +157,9 @@ impl Machine {
         if let Some(line) = line {
             let end = match &outcome {
                 None => String::new(),
-                Some(Ok(values)) => values.iter().map(|value| format!(" {value:#x}")).collect(),
+                Some(Ok(values)) => {
+                    values.as_slice().iter().map(|value| format!(" {value:#x}")).collect()
+                }
                 Some(Err(error)) => format!(" error {:#x} ({})", error.0, error.description()),
             };
             self.log(&format!("{line} ={end}"));
@@ -137,7 +168,8 @@ impl Machine {
         let context = self.threads.all.get_mut(id).and_then(|thread| thread.context.as_mut());
         match (outcome, context) {
             (Some(Ok(values)), Some(context)) => {
-                context.x[..values.len()].copy_from_slice(&values);
+                let slice = values.as_slice();
+                context.x[..slice.len()].copy_from_slice(slice);
             }
             (Some(Err(error)), Some(context)) => {
                 context.x[0] = error.0.into();
@@ -158,8 +190,8 @@ impl Machine {
     fn answer(&mut self, core: usize, id: ThreadId, number: u16, x: &[u64; 31]) -> Option<Values> {
         let word = |n: usize| x[n] as u32;
         let memory = &mut self.process.memory;
-        let done = |result: Result<()>| Some(result.map(|()| vec![0]));
-        let one = |result: Result<u64>| Some(result.map(|value| vec![0, value]));
+        let done = |result: Result<()>| Some(result.map(|()| ReturnValues::one(0)));
+        let one = |result: Result<u64>| Some(result.map(|value| ReturnValues::two(0, value)));
         let now = self.config.clock.ticks();
         let caller = Caller { core, id, now };
         match number {
@@ -213,10 +245,10 @@ impl Machine {
             0x0d => done(self.set_thread_priority(word(0), id, word(1) as i32)),
             0x0e => Some(self.process.thread(word(2), id).map(|id| {
                 let thread = self.threads.get(id);
-                vec![0, u64::from(thread.ideal as u32), thread.cores]
+                ReturnValues::three(0, u64::from(thread.ideal as u32), thread.cores)
             })),
             0x0f => done(self.set_thread_cores(word(0), id, word(1) as i32, x[2])),
-            0x10 => Some(Ok(vec![core as u64])),
+            0x10 => Some(Ok(ReturnValues::one(core as u64))),
             0x11 => done(self.signal_handle(word(0))),
             0x12 => done(self.clear_handle(word(0))),
             0x13 => done(self.map_shared(word(0), VAddr(x[1]), x[2], Some(word(3)))),
@@ -236,7 +268,7 @@ impl Machine {
                 self.signal_key(VAddr(x[0]), word(1) as i32);
                 None
             }
-            0x1e => Some(Ok(vec![now])),
+            0x1e => Some(Ok(ReturnValues::one(now))),
             0x1f => one(self.connect(VAddr(x[1])).map(u64::from)),
             0x21 => self.send(caller, word(0), None),
             0x22 => self.send(caller, word(2), Some((VAddr(x[0]), x[1]))),
@@ -288,7 +320,11 @@ impl Machine {
             0x37 => one(self.resource_limit_peak(word(1), word(2))),
             0x45 => {
                 let pair = self.create_event_pair();
-                Some(pair.map(|(signals, waits)| vec![0, signals.into(), waits.into()]))
+                Some(
+                    pair.map(|(signals, waits)| {
+                        ReturnValues::three(0, signals.into(), waits.into())
+                    }),
+                )
             }
             0x4b => one(self.create_code_memory(VAddr(x[1]), x[2]).map(u64::from)),
             0x4c => done(self.control_code_memory(word(0), word(1), VAddr(x[2]), x[3], word(4))),
@@ -486,7 +522,7 @@ impl Machine {
                 self.threads.wait(caller.core, caller.now, On::Pause(id), None);
                 None
             }
-            Ok(false) => Some(Ok(vec![0])),
+            Ok(false) => Some(Ok(ReturnValues::one(0))),
             Err(err) => Some(Err(err)),
         }
     }

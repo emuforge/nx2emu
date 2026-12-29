@@ -3,12 +3,15 @@
 //! What each does is the reference (`k_condition_variable.cpp`, `k_address_arbiter.cpp`, `k_synchronization_object.cpp`).
 //! All of it is done under the kernel's lock, so nothing comes between a look at a value and the wait for it.
 
+use std::sync::atomic::Ordering;
+
 use nx2_mem::Atomic;
 use nx2_types::VAddr;
 
 use crate::handles::Target;
 use crate::machine::Machine;
 use crate::results::*;
+use crate::svc::ReturnValues;
 use crate::threads::{List, On, State, ThreadId, Waitable};
 
 /// In a lock's word: others wait for it. The other bits are the owner's handle.
@@ -25,7 +28,7 @@ pub struct Caller {
 }
 
 /// What came of a call that can wait: nothing yet when the thread waits.
-type Waited = Result<Option<Vec<u64>>>;
+type Waited = Result<Option<ReturnValues>>;
 
 /// When a wait of so many nanoseconds ends. A negative time never does.
 fn until(now: u64, time: i64) -> Option<u64> {
@@ -69,7 +72,7 @@ impl Machine {
         let word = self.process.memory.space.read::<u32>(address);
         // The owner can have let go of it meanwhile.
         if word.map_err(|_| INVALID_CURRENT_MEMORY)? != handle | HAS_WAITERS {
-            return Ok(Some(vec![0]));
+            return Ok(Some(ReturnValues::one(0)));
         }
         let owner = self.owner(handle).ok_or(INVALID_HANDLE)?;
         let on = On::Lock { owner, address: address.0, tag };
@@ -119,6 +122,10 @@ impl Machine {
     /// `SignalProcessWideKey`: lets up to `count` threads go on once they have their locks. 0 or less is all.
     pub fn signal_key(&mut self, key: VAddr, count: i32) {
         let key = VAddr(key.0 & !3);
+        if !self.threads.has_listed(List::Key, key.0) {
+            let _ = self.process.memory.space.write(key, 0u32);
+            return;
+        }
         let waiters = self.threads.listed(List::Key, key.0);
         let count = usize::try_from(count).ok().filter(|&count| count > 0).unwrap_or(usize::MAX);
         for &id in waiters.iter().take(count) {
@@ -149,23 +156,30 @@ impl Machine {
     ) -> Waited {
         check(kind <= 3, INVALID_ENUM_VALUE)?;
         check(address.is_aligned(if kind == 3 { 8 } else { 4 }), INVALID_ADDRESS)?;
-        let word = value as i32;
-        let waits = match kind {
-            0 => self.change::<u32>(address, |_| None)?.cast_signed() < word,
-            1 => {
-                let less = |old: u32| old.cast_signed() < word;
-                let one_less = |old: u32| less(old).then(|| old.wrapping_sub(1));
-                less(self.change(address, one_less)?)
-            }
-            2 => self.change::<u32>(address, |_| None)?.cast_signed() == word,
-            // Switch 2.
-            _ => self.change::<u64>(address, |_| None)? == value,
-        };
-        check(waits, INVALID_STATE)?;
-        check(time != 0, TIMED_OUT)?;
-        let on = On::Address(address.0);
-        self.threads.wait(caller.core, caller.now, on, until(caller.now, time));
-        Ok(None)
+        // Publish our pending wait before reading guest memory so a concurrent lock-free
+        // SignalToAddress(kind=0) sees a non-zero bucket and takes the kernel lock.
+        self.threads.fast.addr_bucket(address.0).fetch_add(1, Ordering::SeqCst);
+        let result = (|| {
+            let word = value as i32;
+            let waits = match kind {
+                0 => self.change::<u32>(address, |_| None)?.cast_signed() < word,
+                1 => {
+                    let less = |old: u32| old.cast_signed() < word;
+                    let one_less = |old: u32| less(old).then(|| old.wrapping_sub(1));
+                    less(self.change(address, one_less)?)
+                }
+                2 => self.change::<u32>(address, |_| None)?.cast_signed() == word,
+                // Switch 2.
+                _ => self.change::<u64>(address, |_| None)? == value,
+            };
+            check(waits, INVALID_STATE)?;
+            check(time != 0, TIMED_OUT)?;
+            let on = On::Address(address.0);
+            self.threads.wait(caller.core, caller.now, on, until(caller.now, time));
+            Ok(None)
+        })();
+        self.threads.fast.addr_bucket(address.0).fetch_sub(1, Ordering::Release);
+        result
     }
 
     /// `SignalToAddress`: changes the value there when asked, and lets up to `count` threads go on. 0 or less is all.
@@ -178,6 +192,17 @@ impl Machine {
     ) -> Result<()> {
         check(kind <= 2, INVALID_ENUM_VALUE)?;
         check(address.is_aligned(4), INVALID_ADDRESS)?;
+        if !self.threads.has_listed(List::Address, address.0) {
+            if kind != 0 {
+                let new = value.wrapping_add(1);
+                let same = |old: u32| old.cast_signed() == value;
+                let found = self.change(address, |old| {
+                    (same(old) && new != value).then_some(new.cast_unsigned())
+                })?;
+                check(same(found), INVALID_STATE)?;
+            }
+            return Ok(());
+        }
         let waiters = self.threads.listed(List::Address, address.0);
         let limit = usize::try_from(count).ok().filter(|&count| count > 0);
         let new = match (kind, limit) {
@@ -240,7 +265,7 @@ impl Machine {
             .collect();
         let objects = objects?;
         if let Some(place) = objects.iter().position(|&object| self.is_ready(object)) {
-            return Ok(Some(vec![0, place as u64]));
+            return Ok(Some(ReturnValues::two(0, place as u64)));
         }
         check(time != 0, TIMED_OUT)?;
         let cancelled = std::mem::take(&mut self.threads.get_mut(caller.id).cancelled);

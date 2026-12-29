@@ -1,11 +1,12 @@
 //! The state that all cores share, and what a core does with it.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use nx2_cpu::{Cpu, Exit};
+use nx2_types::VAddr;
 
 use crate::bell::{Bell, Mail};
 use crate::events::Events;
@@ -302,6 +303,10 @@ pub fn run_core(
     let prof_c0 = core == 0 && profile_enabled();
     let mut m = lock(machine);
     let clock = Arc::clone(&m.config.clock);
+    let space = m.process.memory.space.clone();
+    let halt = m.threads.halts[core].clone();
+    let mail = Arc::clone(m.events.mail());
+    let fast = Arc::clone(&m.threads.fast);
     let tracing = m.config.trace.is_some();
     let mut waited = false;
     let mut last_c0_id: Option<ThreadId> = None;
@@ -364,9 +369,45 @@ pub fn run_core(
             let mut fast_svcs = 0u32;
             while let Exit::Svc(number) = exit {
                 let handled = match number {
+                    0x0b => {
+                        let time = context.x[0] as i64;
+                        if time < -2 {
+                            true
+                        } else if time <= 0
+                            && !mail.has_pending()
+                            && !halt.is_requested()
+                            && clock.ticks() < fast.next_deadline.load(Ordering::Relaxed)
+                        {
+                            let mask = fast.ready_mask.load(Ordering::Acquire);
+                            let can_skip =
+                                if time == 0 { (mask & (1u8 << core)) == 0 } else { mask == 0 };
+                            if can_skip {
+                                context.exclusive = None;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
                     0x10 => {
                         context.x[0] = core as u64;
                         true
+                    }
+                    0x1a => {
+                        let handle = context.x[0] as u32;
+                        let address = VAddr(context.x[1]);
+                        if address.is_aligned(4)
+                            && space
+                                .read::<u32>(address)
+                                .is_ok_and(|word| word != handle | (1u32 << 30))
+                        {
+                            context.x[0] = 0;
+                            true
+                        } else {
+                            false
+                        }
                     }
                     0x1e => {
                         context.x[0] = clock.ticks();
@@ -375,6 +416,60 @@ pub fn run_core(
                     0x2a | 0x2b => {
                         context.x[0] = 0;
                         true
+                    }
+                    0x34 => {
+                        let address = VAddr(context.x[0]);
+                        let kind = context.x[1] as u32;
+                        let value = context.x[2];
+                        let word = value as i32;
+                        let immediate_invalid = match kind {
+                            0 | 1 if address.is_aligned(4) => space
+                                .read::<u32>(address)
+                                .is_ok_and(|old| old.cast_signed() >= word),
+                            2 if address.is_aligned(4) => space
+                                .read::<u32>(address)
+                                .is_ok_and(|old| old.cast_signed() != word),
+                            3 if address.is_aligned(8) => {
+                                space.read::<u64>(address).is_ok_and(|old| old != value)
+                            }
+                            _ => false,
+                        };
+                        if immediate_invalid {
+                            context.x[0] = crate::results::INVALID_STATE.0.into();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    0x35 => {
+                        let address = VAddr(context.x[0]);
+                        let kind = context.x[1] as u32;
+                        if address.is_aligned(4) {
+                            if kind == 0 {
+                                fence(Ordering::SeqCst);
+                                if fast.addr_bucket(address.0).load(Ordering::SeqCst) == 0 {
+                                    context.x[0] = 0;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else if kind <= 2 {
+                                let value = context.x[2] as u32 as i32;
+                                if space
+                                    .read::<u32>(address)
+                                    .is_ok_and(|old| old.cast_signed() != value)
+                                {
+                                    context.x[0] = crate::results::INVALID_STATE.0.into();
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     }
                     _ => false,
                 };
@@ -385,7 +480,7 @@ pub fn run_core(
                     KERNEL_PROF.c0_svc.fetch_add(1, Ordering::Relaxed);
                 }
                 fast_svcs += 1;
-                if fast_svcs >= 16 || stop.load(Ordering::Relaxed) {
+                if fast_svcs >= 64 || stop.load(Ordering::Relaxed) {
                     exit = Exit::Preempted;
                     break;
                 }

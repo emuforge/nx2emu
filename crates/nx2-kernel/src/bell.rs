@@ -87,6 +87,12 @@ impl Mail {
         self.bells[0].ring();
     }
 
+    /// Whether any event is waiting to be delivered.
+    #[inline]
+    pub fn has_pending(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
     /// Takes what came.
     pub fn take(&self) -> Vec<EventId> {
         if !self.any.swap(false, Ordering::AcqRel) {

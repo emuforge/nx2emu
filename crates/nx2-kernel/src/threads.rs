@@ -4,6 +4,8 @@
 //! waits for another core and may run here.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nx2_cpu::{Halt, ThreadContext};
@@ -13,6 +15,32 @@ use crate::CORES;
 use crate::bell::{Bell, Bells};
 use crate::ipc::EventId;
 use crate::results::TIMED_OUT;
+
+/// Lock-free summary of scheduler queues, earliest timer deadline, and address waiters so cores
+/// can resolve no-op yields and uncontended waits/signals without taking the global kernel lock.
+pub struct FastKernelState {
+    /// Bit `core` is set iff `queues[core]` is non-empty.
+    pub ready_mask: AtomicU8,
+    /// Earliest deadline tick in `deadlines`, or `u64::MAX` when empty.
+    pub next_deadline: AtomicU64,
+    /// Per-bucket waiter count for `List::Address`, indexed by `(addr >> 2) & 63`.
+    pub addr_waiters: [AtomicU32; 64],
+}
+
+impl FastKernelState {
+    pub fn new() -> Self {
+        Self {
+            ready_mask: AtomicU8::new(0),
+            next_deadline: AtomicU64::new(u64::MAX),
+            addr_waiters: [const { AtomicU32::new(0) }; 64],
+        }
+    }
+
+    #[inline]
+    pub fn addr_bucket(&self, addr: u64) -> &AtomicU32 {
+        &self.addr_waiters[((addr >> 2) as usize) & 63]
+    }
+}
 
 /// A thread.
 pub type ThreadId = Id<Thread>;
@@ -158,6 +186,8 @@ pub struct Threads {
     wake: Bells,
     /// What brings each core back. The loader sets them when the cores are made.
     pub halts: Vec<Halt>,
+    /// Lock-free summary mirrored from `queues`, `deadlines`, and `List::Address`.
+    pub fast: Arc<FastKernelState>,
     front: i64,
     back: i64,
     numbers: u64,
@@ -178,10 +208,27 @@ impl Threads {
             waits: [false; CORES],
             wake,
             halts: Vec::new(),
+            fast: Arc::new(FastKernelState::new()),
             front: 0,
             back: 0,
             numbers: 0,
         }
+    }
+
+    #[inline]
+    fn sync_queue(&self, core: usize) {
+        let bit = 1u8 << core;
+        if self.queues[core].is_empty() {
+            self.fast.ready_mask.fetch_and(!bit, Ordering::Release);
+        } else {
+            self.fast.ready_mask.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn sync_deadline(&self) {
+        let next = self.deadlines.first_key_value().map_or(u64::MAX, |(k, _)| k.0);
+        self.fast.next_deadline.store(next, Ordering::Release);
     }
 
     /// Makes a thread. It runs when it is started.
@@ -242,8 +289,13 @@ impl Threads {
         (thread.state, thread.order) = (State::Ready, order);
         let (core, priority, cores) = (thread.core, thread.priority, thread.cores);
         self.queues[core].insert((priority, order), id);
+        self.sync_queue(core);
         match self.running[core] {
-            None => self.wake_core(core),
+            None => {
+                if self.waits[core] {
+                    self.wake_core(core);
+                }
+            }
             Some(other) => {
                 if self.get(other).priority > priority {
                     self.halts[core].request();
@@ -271,6 +323,7 @@ impl Threads {
         let thread = self.get(id);
         let (core, key) = (thread.core, (thread.priority, thread.order));
         self.queues[core].remove(&key);
+        self.sync_queue(core);
     }
 
     /// Takes the core from the thread that runs there. Its exclusive access is over.
@@ -291,13 +344,13 @@ impl Threads {
         let deadline = until.map(|until| (until, self.next()));
         let thread = self.get_mut(id);
         (thread.state, thread.deadline) = (State::Waiting, deadline);
-        thread.wait_since =
-            (core == 0 && crate::machine::profile_enabled()).then(Instant::now);
+        thread.wait_since = (core == 0 && crate::machine::profile_enabled()).then(Instant::now);
         self.enlist(id, on);
         if let Some(deadline) = deadline {
             let earliest =
                 self.deadlines.first_key_value().is_none_or(|(first, _)| deadline < *first);
             self.deadlines.insert(deadline, id);
+            self.sync_deadline();
             // Only wake the idle timer-watching core if this deadline is earlier than the one it is
             // already waiting for; later deadlines will be observed once the earlier one fires.
             if earliest && let Some(idle) = self.waits.iter().position(|&waits| waits) {
@@ -332,6 +385,9 @@ impl Threads {
         thread.on = Some(on);
         if let Some((list, at)) = list {
             self.lists.insert((list, at, priority, order), id);
+            if list == List::Address {
+                self.fast.addr_bucket(at).fetch_add(1, Ordering::SeqCst);
+            }
         }
         if any {
             self.waiting.push(id);
@@ -349,6 +405,9 @@ impl Threads {
         let on = thread.on.take()?;
         if let Some((list, at)) = Self::list(&on) {
             self.lists.remove(&(list, at, priority, order));
+            if list == List::Address {
+                self.fast.addr_bucket(at).fetch_sub(1, Ordering::Release);
+            }
         }
         match on {
             On::Lock { owner, .. } => {
@@ -378,6 +437,7 @@ impl Threads {
         context.x[..values.len()].copy_from_slice(values);
         if let Some(deadline) = deadline {
             self.deadlines.remove(&deadline);
+            self.sync_deadline();
         }
         if self.get(id).paused {
             self.get_mut(id).state = State::Paused;
@@ -442,6 +502,15 @@ impl Threads {
         self.enlist(id, On::Lock { owner, address, tag });
     }
 
+    /// Whether any thread currently waits in `list` at `at`.
+    #[inline]
+    pub fn has_listed(&self, list: List, at: u64) -> bool {
+        self.lists
+            .range((list, at, i32::MIN, i64::MIN)..=(list, at, i32::MAX, i64::MAX))
+            .next()
+            .is_some()
+    }
+
     /// Those that wait in a list, the most urgent first.
     pub fn listed(&self, list: List, at: u64) -> Vec<ThreadId> {
         self.lists
@@ -463,6 +532,9 @@ impl Threads {
     /// Gives a lock of `from` to the most urgent thread that waits for it, and to that one the others that do. The new
     /// owner still has to be woken. Gives it with whether others wait.
     pub fn pass_lock(&mut self, from: ThreadId, lock: u64) -> Option<(ThreadId, u32, bool)> {
+        if self.get(from).waiters.is_empty() {
+            return None;
+        }
         let wants = |id: ThreadId| match self.get(id).on {
             Some(On::Lock { address, tag, .. }) if address == lock => Some(tag),
             _ => None,
@@ -518,6 +590,14 @@ impl Threads {
 
     /// Lets the core's thread go behind the others of its priority.
     pub fn give_way(&mut self, core: usize, now: u64, how: Yield) {
+        if how == Yield::Here && self.queues[core].is_empty() {
+            if let Some(id) = self.running[core]
+                && let Some(context) = &mut self.get_mut(id).context
+            {
+                context.exclusive = None;
+            }
+            return;
+        }
         let Some(id) = self.leave_core(core, now) else { return };
         self.make_ready(id, false);
         let priority = self.get(id).priority;
@@ -554,6 +634,7 @@ impl Threads {
         self.get_mut(id).core = core;
         let thread = self.get(id);
         self.queues[core].insert((thread.priority, thread.order), id);
+        self.sync_queue(core);
     }
 
     /// Changes a thread's own priority.
@@ -693,6 +774,7 @@ impl Threads {
             self.migrate(id, core);
         }
         let (_, id) = self.queues[core].pop_first()?;
+        self.sync_queue(core);
         self.start(core, id, now);
         // One that is left can run on a core that has nothing to do.
         let other =

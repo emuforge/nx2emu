@@ -45,6 +45,12 @@ impl Halt {
     pub fn request(&self) {
         self.0.store(true, Ordering::Release);
     }
+    /// Whether a halt has been requested, without clearing it.
+    #[inline]
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
     /// Whether it was asked for, and takes the request back.
     #[must_use]
     pub fn take(&self) -> bool {

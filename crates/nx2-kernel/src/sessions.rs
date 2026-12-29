@@ -140,10 +140,10 @@ impl Machine {
         caller: Caller,
         handle: u32,
         buffer: Option<(VAddr, u64)>,
-    ) -> Option<Result<Vec<u64>>> {
+    ) -> Option<crate::svc::Values> {
         match self.answer_message(caller, handle, buffer) {
             Ok(None) => None,
-            Ok(Some(())) => Some(Ok(vec![0])),
+            Ok(Some(())) => Some(Ok(crate::svc::ReturnValues::one(0))),
             Err(error) => Some(Err(error)),
         }
     }
