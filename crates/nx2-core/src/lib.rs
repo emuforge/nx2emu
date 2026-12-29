@@ -45,10 +45,29 @@ pub enum Drawing {
     Card(nx2_render::Options, Box<dyn Watcher>, nx2_render::Log),
 }
 
+/// Prints `nx2-jit` counts on drop when `NX2EMU_GPU_PROFILE` is set.
+struct JitProfileDrop(Arc<nx2_jit::Counts>);
+
+impl Drop for JitProfileDrop {
+    fn drop(&mut self) {
+        if std::env::var("NX2EMU_GPU_PROFILE")
+            .is_ok_and(|value| !value.is_empty() && !value.starts_with('0'))
+        {
+            eprintln!("JIT counts: {}", self.0);
+        }
+    }
+}
+
 /// The fastest processor for this host: the recompiler, or the interpreter where that does not run.
 pub fn fastest_cpu() -> CpuFactory {
     match nx2_jit::Jit::new(nx2_jit::Options::default()) {
-        Some(jit) => Box::new(move |space, clock| jit.core(space, clock)),
+        Some(jit) => {
+            let _profile = JitProfileDrop(jit.counts());
+            Box::new(move |space, clock| {
+                let _keep = &_profile;
+                jit.core(space, clock)
+            })
+        }
         None => Box::new(|space, clock| Box::new(Interpreter::new(space.clone(), clock))),
     }
 }

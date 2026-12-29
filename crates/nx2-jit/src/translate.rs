@@ -47,6 +47,7 @@ pub const WORD_TICKS: usize = 9;
 /// infinity (above which are NaNs), and the smallest normal number. Then for one 64-bit number:
 /// infinity and the smallest normal number, both shifted left by one bit. Finally 1.0 in 32 and 64 bits
 /// for flushing denormal winners of FMAX/FMIN under DAZ/FTZ.
+/// Must stay at `10..28` so every entry fits in an `i8` `disp8` offset from `R15`.
 pub const WORD_NUMBERS: usize = 10;
 pub const NUMBERS: [u64; 18] = {
     let (all, inf, least, one) = (0x7fff_ffff, 0x7f80_0000, 0x0080_0000, 0x3f80_0000);
@@ -81,15 +82,16 @@ const FLAG_BITS: u32 = 0xc101;
 pub const WORD_FAST_TABLE: usize = 29;
 /// Mask `0x0000_00ff_ffff_f000` for extracting the 4 KiB-aligned guest physical page from `fast_table`.
 pub const WORD_PADDR_MASK: usize = 30;
-/// Intra-block software-TLB cached virtual page base (`ea & !0xfff`) and physical page base.
-pub const WORD_TLB_VBASE: usize = 31;
-pub const WORD_TLB_PADDR: usize = 32;
 /// Scratch slot used by inline atomic exchanges to preserve `VERSION` / resolved physical offset.
-pub const WORD_SCRATCH: usize = 33;
+pub const WORD_SCRATCH: usize = 31;
 /// Optional pointer to a pinned [`crate::tsc::FastClock`] for inline `rdtsc` `CNTPCT_EL0` reads.
-pub const WORD_FAST_CLOCK: usize = 34;
+pub const WORD_FAST_CLOCK: usize = 32;
+/// Number of intra-block software-TLB cache slots (each holds a `(vbase, paddr)` pair).
+pub const TLB_SLOTS: usize = 4;
+/// Intra-block 4-entry software-TLB cache (`TLB_SLOTS` consecutive `(vbase, paddr)` pairs).
+pub const WORD_TLB_BASE: usize = 34;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = 35;
+pub const WORD_ENTRIES: usize = WORD_TLB_BASE + 2 * TLB_SLOTS;
 pub const ENTRIES: usize = 0x4_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -489,7 +491,8 @@ struct Block {
     sides: Vec<Side>,
     soft_misses: Vec<SoftMiss>,
     tlb_refills: Vec<TlbRefill>,
-    cached_tlb: Option<CachedTlb>,
+    cached_tlb: [Option<CachedTlb>; TLB_SLOTS],
+    tlb_next: u8,
     save_tlb: Vec<bool>,
     /// See [`Side`].
     returns: Option<u64>,
@@ -511,6 +514,8 @@ struct TlbRefill {
     offset: i32,
     span: u32,
     is_write: bool,
+    slot_idx: usize,
+    update_slot: bool,
     held: Registers,
     flags: Flags,
     pc: u64,
@@ -830,7 +835,8 @@ impl Block {
             sides: Vec::new(),
             soft_misses: Vec::new(),
             tlb_refills: Vec::new(),
-            cached_tlb: None,
+            cached_tlb: [None; TLB_SLOTS],
+            tlb_next: 0,
             save_tlb: Vec::new(),
             returns: None,
             again: None,
@@ -973,7 +979,7 @@ impl Block {
             self.load_all();
         }
         let head = self.here();
-        self.cached_tlb = None;
+        self.clear_tlb();
         let (mut end, mut over) = (Some(start), None);
         for (n, step) in trace.steps.iter().enumerate() {
             (self.pinned, self.pinned_vectors) = (0, 0);
@@ -1130,6 +1136,25 @@ impl Block {
                 far_from.push(self.code.len());
             }
             self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false);
+            if refill.update_slot {
+                self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
+                self.rm(
+                    0,
+                    true,
+                    0x89,
+                    RDX,
+                    Self::table(WORD_TLB_BASE + 2 * refill.slot_idx),
+                    false,
+                );
+                self.rm(
+                    0,
+                    true,
+                    0x89,
+                    RAX,
+                    Self::table(WORD_TLB_BASE + 2 * refill.slot_idx + 1),
+                    false,
+                );
+            }
             self.ri(false, 4, RCX, 0xfff);
             self.rr(true, 0x0b, RCX, RAX);
             self.byte(0xe9); // JMP rejoin
@@ -1246,8 +1271,10 @@ impl Block {
             self.used.general.1 |= 1 << guest;
             self.known[guest as usize] = None;
             self.checked &= !(1 << guest);
-            if self.cached_tlb.is_some_and(|c| c.guest == guest) {
-                self.cached_tlb = None;
+            for slot in &mut self.cached_tlb {
+                if slot.is_some_and(|c| c.guest == guest) {
+                    *slot = None;
+                }
             }
         }
         let held = self.held.general[reg as usize].as_mut().expect("it was just set");
@@ -1300,6 +1327,11 @@ impl Block {
     ///
     /// Clobbers `RAX`, `RCX`, `RDX`, and host flags (flushes live guest flags first).
     /// `ea_base` may be any `POOL` register or `RDX` (never `RAX` or `RCX`).
+    #[inline]
+    fn clear_tlb(&mut self) {
+        self.cached_tlb = [None; TLB_SLOTS];
+    }
+
     fn resolve_guest_into(
         &mut self,
         ea_base: Reg,
@@ -1314,26 +1346,27 @@ impl Block {
         let held = self.held;
         let flags = self.flags;
         let base_guest = self.held.general[ea_base as usize].map(|h| h.guest);
-        // Intra-block same-base fast path: when an earlier instruction in this block already
-        // verified a 4 KiB page for the same unmodified base register with >= permission, a single
-        // unsigned range check `(ea - vbase) <= 4096 - span` proves bounds, no TBI tag, no page
-        // crossing, and exact page permissions in 5 instructions with zero `fast_table` load.
+        // Intra-block 4-slot same-base fast path: when an earlier instruction in this block
+        // already verified a 4 KiB page for the same unmodified base register with >= permission,
+        // a single unsigned range check `(ea - vbase) <= 4096 - span` proves bounds, no TBI tag,
+        // no page crossing, and exact page permissions in 5 instructions with zero `fast_table` load.
         if atomic_from.is_none()
             && let Some(guest) = base_guest
-            && let Some(cached) = self.cached_tlb
-            && cached.guest == guest
-            && (!is_write || cached.writable)
+            && let Some((slot_idx, cached)) =
+                self.cached_tlb.iter().enumerate().find_map(|(i, c)| {
+                    c.filter(|c| c.guest == guest && (!is_write || c.writable)).map(|c| (i, c))
+                })
         {
             if offset == 0 {
                 self.mov(true, RCX, ea_base);
             } else {
                 self.lea(true, RCX, Address { base: ea_base, index: None, offset });
             }
-            self.rm(0, true, 0x2b, RCX, Self::table(WORD_TLB_VBASE), false); // SUB RCX, [VBASE]
+            self.rm(0, true, 0x2b, RCX, Self::table(WORD_TLB_BASE + 2 * slot_idx), false); // SUB RCX, [VBASE]
             self.ri(true, 7, RCX, (4096 - span) as i32); // CMP RCX, 4096 - span
             self.code.extend([0x0f, 0x87, 0, 0, 0, 0]); // JA far_refill
             let from = self.here();
-            self.rm(0, true, 0x03, RCX, Self::table(WORD_TLB_PADDR), false); // ADD RCX, [PADDR]
+            self.rm(0, true, 0x03, RCX, Self::table(WORD_TLB_BASE + 2 * slot_idx + 1), false); // ADD RCX, [PADDR]
             let rejoin = self.here();
             self.tlb_refills.push(TlbRefill {
                 from,
@@ -1342,6 +1375,8 @@ impl Block {
                 offset,
                 span,
                 is_write,
+                slot_idx,
+                update_slot: is_write || !cached.writable,
                 held,
                 flags,
                 pc: self.pc,
@@ -1391,10 +1426,20 @@ impl Block {
             && self.save_tlb.get(self.now).copied().unwrap_or(false)
             && let Some(guest) = base_guest
         {
+            let slot_idx = self
+                .cached_tlb
+                .iter()
+                .position(|c| c.is_some_and(|c| c.guest == guest))
+                .or_else(|| self.cached_tlb.iter().position(Option::is_none))
+                .unwrap_or_else(|| {
+                    let idx = usize::from(self.tlb_next) & (TLB_SLOTS - 1);
+                    self.tlb_next = self.tlb_next.wrapping_add(1);
+                    idx
+                });
             self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
-            self.rm(0, true, 0x89, RDX, Self::table(WORD_TLB_VBASE), false);
-            self.rm(0, true, 0x89, RAX, Self::table(WORD_TLB_PADDR), false);
-            self.cached_tlb = Some(CachedTlb { guest, writable: is_write });
+            self.rm(0, true, 0x89, RDX, Self::table(WORD_TLB_BASE + 2 * slot_idx), false);
+            self.rm(0, true, 0x89, RAX, Self::table(WORD_TLB_BASE + 2 * slot_idx + 1), false);
+            self.cached_tlb[slot_idx] = Some(CachedTlb { guest, writable: is_write });
         }
         self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff (zero-extends to 64-bit)
         self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
@@ -1691,7 +1736,7 @@ impl Block {
                 self.rm(0, false, 0x0fb6, RAX, mem, false);
             }
             Op::Barrier => {
-                self.cached_tlb = None;
+                self.clear_tlb();
                 self.code.extend([0x0f, 0xae, 0xf0]); // MFENCE
             }
             Op::Rev => {
@@ -1908,9 +1953,9 @@ impl Block {
             }
             Op::Crc32 => self.checksum(word),
             _ if ATOMIC.contains(&op) => {
-                self.cached_tlb = None;
+                self.clear_tlb();
                 self.atomic(op, word);
-                self.cached_tlb = None;
+                self.clear_tlb();
             }
             Op::Madd | Op::MaddLong => {
                 self.clobber();
@@ -2020,16 +2065,16 @@ impl Block {
             Op::Ldar => {
                 // The host never does a load before an earlier one, nor a store.
                 // ARMv8.4-A FEAT_LSE2: LDAR/LDAPR do not alignment-fault.
-                self.cached_tlb = None;
+                self.clear_tlb();
                 let scale = bits(word, 30, 2);
                 let base = self.base(n);
                 let mem = self.resolve_guest(base, 0, 1 << scale, false);
                 self.transfer(word & !(3 << 22) | 1 << 22, mem);
-                self.cached_tlb = None;
+                self.clear_tlb();
             }
             Op::Stlr => {
                 // ARMv8.4-A FEAT_LSE2: STLR does not alignment-fault.
-                self.cached_tlb = None;
+                self.clear_tlb();
                 let scale = bits(word, 30, 2);
                 let base = self.base(n);
                 let mem = self.resolve_guest(base, 0, 1 << scale, true);
@@ -2037,7 +2082,7 @@ impl Block {
                 self.clobber();
                 // Full StoreLoad barrier without MFENCE serializing penalty on x86-64.
                 self.code.extend([0xf0, 0x83, 0x04, 0x24, 0x00]); // LOCK ADD DWORD PTR [RSP], 0
-                self.cached_tlb = None;
+                self.clear_tlb();
             }
             Op::Mrs => {
                 let register = system_register(word).expect("it is supported");
