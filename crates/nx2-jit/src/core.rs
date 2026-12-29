@@ -471,4 +471,94 @@ mod tests {
         assert_eq!(ctx.x[4], 0x5555_6666_7777_8888);
         assert_eq!(counts.faults(), 2, "non-contiguous cross-page STP + LDP must fault");
     }
+
+    #[test]
+    fn jit_coalesced_same_base_prologue_epilogue_and_partial_fault() {
+        struct ZeroClock;
+        impl Clock for ZeroClock {
+            fn ticks(&self) -> u64 {
+                0
+            }
+            fn unix_seconds(&self) -> i64 {
+                0
+            }
+        }
+
+        let phys = PhysicalMemory::new(PAGE_SIZE * 4);
+        let space = AddressSpace::new(phys.clone(), 39);
+        let code_va = VAddr(0x1_0000);
+        let data_va = VAddr(0x2_0000);
+        let rw = Permission { read: true, write: true, execute: false };
+        space
+            .map(
+                code_va,
+                PAddr(0),
+                PAGE_SIZE,
+                Permission { read: true, write: false, execute: true },
+            )
+            .unwrap();
+        // Map only 1 page at data_va (0x2_1000 is unmapped).
+        space.map(data_va, PAddr(PAGE_SIZE), PAGE_SIZE, rw).unwrap();
+
+        // Block 1 (at 0x1_0000): pre-indexed STP prologue + arithmetic + reload + reverse LDP epilogue.
+        //   STP X1, X2, [SP, #-32]!     (0xa9be_0bf1 -> wait: X1=1, X2=2, SP=31, imm7=-4 -> 0xa9be0be1)
+        //   STP X3, X4, [SP, #16]       (0xa901_13e3)
+        //   ADD X5, X1, X2              (0x8b02_0025) -- clobbers flags/intervening op
+        //   LDR X6, [SP, #24]           (0xf940_0fe6) -- reload_rcx from WORD_SCRATCH
+        //   LDP X7, X8, [SP, #16]       (0xa941_23e7)
+        //   LDP X9, X10, [SP], #32      (0xa8c2_2be9)
+        //   SVC #0                      (0xd400_0001)
+        let prog1: [u32; 7] = [
+            0xa9be_0be1,
+            0xa901_13e3,
+            0x8b02_0025,
+            0xf940_0fe6,
+            0xa941_23e7,
+            0xa8c2_2be9,
+            0xd400_0001,
+        ];
+        for (i, &w) in prog1.iter().enumerate() {
+            phys.write(PAddr((i * 4) as u64), w);
+        }
+
+        // Block 2 (at 0x1_0100): STR X1, [X0, #0]; STR X2, [X0, #8]; SVC #0
+        // When X0 = data_va + PAGE_SIZE - 8, first store succeeds and second faults at 0x1_0104.
+        let prog2: [u32; 3] = [0xf900_0001, 0xf900_0402, 0xd400_0001];
+        for (i, &w) in prog2.iter().enumerate() {
+            phys.write(PAddr(0x100 + (i * 4) as u64), w);
+        }
+
+        let jit = Jit::new(Options::default()).expect("x86-64 linux jit supported");
+        let mut core = jit.core(&space, Arc::new(ZeroClock));
+
+        // Test Block 1: prologue/epilogue + interleaved ADD + reverse LDP.
+        let mut ctx =
+            ThreadContext { pc: code_va.0, sp: data_va.0 + 0x200, ..ThreadContext::default() };
+        ctx.x[1] = 0x1111_2222_3333_4444;
+        ctx.x[2] = 0x2222_3333_4444_5555;
+        ctx.x[3] = 0x3333_4444_5555_6666;
+        ctx.x[4] = 0x4444_5555_6666_7777;
+        assert_eq!(core.run(&mut ctx, 40), Exit::Svc(0));
+        assert_eq!(ctx.sp, data_va.0 + 0x200);
+        assert_eq!(ctx.x[5], ctx.x[1] + ctx.x[2]);
+        assert_eq!(ctx.x[6], ctx.x[4]);
+        assert_eq!(ctx.x[7], ctx.x[3]);
+        assert_eq!(ctx.x[8], ctx.x[4]);
+        assert_eq!(ctx.x[9], ctx.x[1]);
+        assert_eq!(ctx.x[10], ctx.x[2]);
+
+        // Test Block 2: partial cross-page into unmapped page must commit STR #1 and fault at STR #2.
+        let mut ctx2 = ThreadContext { pc: code_va.0 + 0x100, ..ThreadContext::default() };
+        ctx2.x[0] = data_va.0 + PAGE_SIZE - 8;
+        ctx2.x[1] = 0xaaaa_bbbb_cccc_dddd;
+        ctx2.x[2] = 0x9999_8888_7777_6666;
+        let exit = core.run(&mut ctx2, 20);
+        assert!(matches!(exit, Exit::MemoryFault(_)), "expected data abort fault, got {exit:?}");
+        assert_eq!(ctx2.pc, code_va.0 + 0x104, "fault must land precisely on second store");
+        assert_eq!(
+            phys.read::<u64>(PAddr(PAGE_SIZE + PAGE_SIZE - 8)),
+            0xaaaa_bbbb_cccc_dddd,
+            "first store must have committed before second store faulted"
+        );
+    }
 }

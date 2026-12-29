@@ -876,10 +876,18 @@ impl Block {
                 let (size, mode) = (4 << bits(word, 30, 2), bits(word, 23, 2));
                 let change = sign_extend(bits(word, 15, 7), 7) as i32 * size as i32;
                 let second = bits(word, 10, 5);
-                let base = self.base(n);
+                let base = (mode & 1 == 1 || !self.is_coalesced_follower()).then(|| self.base(n));
                 let offset = if mode == 1 { 0 } else { change };
-                let low = self.resolve_guest(base, offset, 2 * size, !load);
-                let high = Address { offset: size as i32, ..low };
+                let low = match self.coalesced_follower() {
+                    Some(mem) => mem,
+                    None => self.resolve_guest(
+                        base.expect("non-follower has base"),
+                        offset,
+                        2 * size,
+                        !load,
+                    ),
+                };
+                let high = Address { offset: low.offset + size as i32, ..low };
                 self.place();
                 if load {
                     // Both, before a register changes.
@@ -892,7 +900,7 @@ impl Block {
                     self.transfer_vector(second, size, false, high);
                 }
                 if mode & 1 == 1 {
-                    self.move_base(n, base, change);
+                    self.move_base(n, base.expect("pair simd writeback has base"), change);
                 }
             }
             Op::LdStSimdReg => {
@@ -907,19 +915,32 @@ impl Block {
                 self.transfer_vector(register, size, load, mem);
             }
             Op::LdStSimdUnsigned => {
-                let base = self.base(n);
                 let offset = (bits(word, 10, 12) << scale) as i32;
-                let mem = self.resolve_guest(base, offset, size, !load);
+                let mem = match self.coalesced_follower() {
+                    Some(mem) => mem,
+                    None => {
+                        let base = self.base(n);
+                        self.resolve_guest(base, offset, size, !load)
+                    }
+                };
                 self.transfer_vector(register, size, load, mem);
             }
             _ => {
-                let base = self.base(n);
                 let indexed = op == Op::LdStSimdIndexed;
+                let base = (indexed || !self.is_coalesced_follower()).then(|| self.base(n));
                 let offset = if !indexed || bit(word, 11) { imm9 } else { 0 };
-                let mem = self.resolve_guest(base, offset, size, !load);
+                let mem = match self.coalesced_follower() {
+                    Some(mem) => mem,
+                    None => self.resolve_guest(
+                        base.expect("non-follower has base"),
+                        offset,
+                        size,
+                        !load,
+                    ),
+                };
                 self.transfer_vector(register, size, load, mem);
                 if indexed {
-                    self.move_base(n, base, imm9);
+                    self.move_base(n, base.expect("indexed simd has base"), imm9);
                 }
             }
         }

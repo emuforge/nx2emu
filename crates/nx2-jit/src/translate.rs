@@ -505,9 +505,33 @@ struct Block {
     tlb_next: u8,
     last_mention: [u8; 32],
     save_tlb: Vec<bool>,
+    coalesce: Vec<CoalesceRole>,
     /// See [`Side`].
     returns: Option<u64>,
     again: Option<Again>,
+}
+
+/// Straight-line same-base memory-access coalescing plan for a single step in a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalesceRole {
+    None,
+    /// First op in a straight-line group of >= 2 ops sharing an unmodified base register.
+    /// Resolves `[ea_base + min_off .. ea_base + min_off + group_span)` once into `RCX`
+    /// (host pointer), spills `RCX` to `WORD_SCRATCH` if any follower needs a reload, and
+    /// accesses `[RCX + self_delta]`.
+    Leader {
+        min_off: i32,
+        group_span: u32,
+        group_write: bool,
+        self_delta: i32,
+        spill_rcx: bool,
+    },
+    /// Subsequent op in a coalesced group; reuses `RCX` (reloading from `WORD_SCRATCH` only
+    /// when an intervening instruction may have clobbered `RCX`) and accesses `[RCX + self_delta]`.
+    Follower {
+        self_delta: i32,
+        reload_rcx: bool,
+    },
 }
 
 /// Intra-block or loop-invariant cached 4 KiB software-TLB page for a guest base register.
@@ -880,6 +904,7 @@ impl Block {
             tlb_next: 0,
             last_mention: [u8::MAX; 32],
             save_tlb: Vec::new(),
+            coalesce: Vec::new(),
             returns: None,
             again: None,
         }
@@ -936,34 +961,304 @@ impl Block {
 
     /// All but the links' stubs. A loop has all registers of `used` loaded before it starts, and written back when it ends.
     fn body(&mut self, trace: &Trace, used: Option<Used>) {
-        // Precompute `(base_guest, is_write, span)` for base-relative memory ops.
-        let mem_info = |step: &Step| -> Option<(u32, bool, u32)> {
-            let (is_write, span) = match step.op {
-                Op::LdStUnsigned | Op::LdStUnscaled | Op::LdStIndexed => {
-                    let scale = bits(step.word, 30, 2);
-                    (bits(step.word, 22, 2) == 0, 1u32 << scale)
+        // Precompute base-relative memory-op metadata for coalescing, `save_tlb`, and `loop_tlb`.
+        #[derive(Clone, Copy)]
+        struct CoalesceOp {
+            base: u32,
+            offset: i32,
+            span: u32,
+            is_write: bool,
+            /// `Some((true, change))` = pre-indexed writeback, `Some((false, change))` = post-indexed.
+            writeback: Option<(bool, i32)>,
+            /// Whether this op loads into its own `base` GPR (can end a group, cannot lead one).
+            loads_into_base: bool,
+        }
+        let coalesce_op = |step: &Step| -> Option<CoalesceOp> {
+            let w = step.word;
+            let n = bits(w, 5, 5);
+            let base = if n == 31 { REG_SP as u32 } else { n };
+            let (offset, span, is_write, writeback, loads_into_base) = match step.op {
+                Op::LdStUnsigned => {
+                    let scale = bits(w, 30, 2);
+                    let is_write = bits(w, 22, 2) == 0;
+                    let d = bits(w, 0, 5);
+                    (
+                        (bits(w, 10, 12) << scale) as i32,
+                        1u32 << scale,
+                        is_write,
+                        None,
+                        !is_write && d < 31 && d == base,
+                    )
+                }
+                Op::LdStUnscaled => {
+                    let scale = bits(w, 30, 2);
+                    let is_write = bits(w, 22, 2) == 0;
+                    let d = bits(w, 0, 5);
+                    (
+                        sign_extend(bits(w, 12, 9), 9) as i32,
+                        1u32 << scale,
+                        is_write,
+                        None,
+                        !is_write && d < 31 && d == base,
+                    )
+                }
+                Op::LdStIndexed => {
+                    let scale = bits(w, 30, 2);
+                    let change = sign_extend(bits(w, 12, 9), 9) as i32;
+                    let pre = bit(w, 11);
+                    let is_write = bits(w, 22, 2) == 0;
+                    let d = bits(w, 0, 5);
+                    (
+                        if pre { change } else { 0 },
+                        1u32 << scale,
+                        is_write,
+                        Some((pre, change)),
+                        !is_write && d < 31 && d == base,
+                    )
                 }
                 Op::Pair => {
-                    let kind = bits(step.word, 30, 2);
+                    let kind = bits(w, 30, 2);
                     let size = if kind == 2 { 3 } else { 2 };
-                    (!bit(step.word, 22), 2u32 << size)
+                    let mode = bits(w, 23, 2);
+                    let change = (sign_extend(bits(w, 15, 7), 7) << size) as i32;
+                    let is_write = !bit(w, 22);
+                    let d = bits(w, 0, 5);
+                    let second = bits(w, 10, 5);
+                    let wb = match mode {
+                        1 => Some((false, change)),
+                        3 => Some((true, change)),
+                        _ => None,
+                    };
+                    (
+                        if mode == 1 { 0 } else { change },
+                        2u32 << size,
+                        is_write,
+                        wb,
+                        !is_write && ((d < 31 && d == base) || (second < 31 && second == base)),
+                    )
+                }
+                Op::LdStSimdUnsigned => {
+                    let scale = bits(w, 23, 1) << 2 | bits(w, 30, 2);
+                    ((bits(w, 10, 12) << scale) as i32, 1u32 << scale, !bit(w, 22), None, false)
+                }
+                Op::LdStSimdUnscaled => {
+                    let scale = bits(w, 23, 1) << 2 | bits(w, 30, 2);
+                    (sign_extend(bits(w, 12, 9), 9) as i32, 1u32 << scale, !bit(w, 22), None, false)
+                }
+                Op::LdStSimdIndexed => {
+                    let scale = bits(w, 23, 1) << 2 | bits(w, 30, 2);
+                    let change = sign_extend(bits(w, 12, 9), 9) as i32;
+                    let pre = bit(w, 11);
+                    (
+                        if pre { change } else { 0 },
+                        1u32 << scale,
+                        !bit(w, 22),
+                        Some((pre, change)),
+                        false,
+                    )
                 }
                 Op::PairSimd => {
-                    let size = 4u32 << bits(step.word, 30, 2);
-                    (!bit(step.word, 22), 2 * size)
-                }
-                Op::LdStSimdUnsigned | Op::LdStSimdUnscaled | Op::LdStSimdIndexed => {
-                    let scale = bits(step.word, 23, 1) << 2 | bits(step.word, 30, 2);
-                    (!bit(step.word, 22), 1u32 << scale)
-                }
-                Op::Structures | Op::StructureElement => {
-                    (!bit(step.word, 22), structure_size(step.op, step.word))
+                    let size = 4u32 << bits(w, 30, 2);
+                    let mode = bits(w, 23, 2);
+                    let change = sign_extend(bits(w, 15, 7), 7) as i32 * size as i32;
+                    let wb = match mode {
+                        1 => Some((false, change)),
+                        3 => Some((true, change)),
+                        _ => None,
+                    };
+                    (if mode == 1 { 0 } else { change }, 2 * size, !bit(w, 22), wb, false)
                 }
                 _ => return None,
             };
-            let n = bits(step.word, 5, 5);
-            Some((if n == 31 { REG_SP as u32 } else { n }, is_write, span))
+            Some(CoalesceOp { base, offset, span, is_write, writeback, loads_into_base })
         };
+        let step_may_write_gpr = |step: &Step, guest: u32| -> bool {
+            let w = step.word;
+            if guest == REG_SP as u32 {
+                return (matches!(step.op, Op::AddSubImm | Op::AddSubExt | Op::LogicImm)
+                    && bits(w, 0, 5) == 31)
+                    || (matches!(
+                        step.op,
+                        Op::LdStIndexed
+                            | Op::Pair
+                            | Op::LdStSimdIndexed
+                            | Op::PairSimd
+                            | Op::Structures
+                            | Op::StructureElement
+                    ) && bits(w, 5, 5) == 31);
+            }
+            match step.op {
+                Op::LdStUnsigned | Op::LdStUnscaled | Op::LdStReg => {
+                    bits(w, 22, 2) != 0 && bits(w, 0, 5) == guest
+                }
+                Op::LdStIndexed => {
+                    (bits(w, 22, 2) != 0 && bits(w, 0, 5) == guest) || bits(w, 5, 5) == guest
+                }
+                Op::Pair => {
+                    (bit(w, 22) && (bits(w, 0, 5) == guest || bits(w, 10, 5) == guest))
+                        || (bits(w, 23, 2) & 1 == 1 && bits(w, 5, 5) == guest)
+                }
+                Op::LdStSimdUnsigned | Op::LdStSimdUnscaled | Op::LdStSimdReg | Op::LdrLitSimd => {
+                    false
+                }
+                Op::LdStSimdIndexed => bits(w, 5, 5) == guest,
+                Op::PairSimd => bits(w, 23, 2) & 1 == 1 && bits(w, 5, 5) == guest,
+                Op::Structures | Op::StructureElement => bits(w, 5, 5) == guest,
+                Op::Hint | Op::Prfm | Op::Clrex => false,
+                _ => bits(w, 0, 5) == guest,
+            }
+        };
+
+        // Plan straight-line same-base memory coalescing groups.
+        const MAX_COALESCE_SPAN: u32 = 1024;
+        self.coalesce.clear();
+        self.coalesce.resize(trace.steps.len(), CoalesceRole::None);
+        let mut scratch_used = vec![false; trace.steps.len()];
+        let mut members: Vec<(usize, i32, bool)> = Vec::new();
+        for i in 0..trace.steps.len() {
+            if self.coalesce[i] != CoalesceRole::None {
+                continue;
+            }
+            let Some(op0) = coalesce_op(&trace.steps[i]) else { continue };
+            if op0.loads_into_base || matches!(op0.writeback, Some((false, _))) {
+                continue;
+            }
+            let base_shift = match op0.writeback {
+                Some((true, change)) => change,
+                _ => 0,
+            };
+            members.clear();
+            members.push((i, op0.offset, false));
+            let mut min_off = op0.offset;
+            let mut max_end = match op0.offset.checked_add(op0.span as i32) {
+                Some(end) => end,
+                None => continue,
+            };
+            let mut group_write = op0.is_write;
+            let mut clobbered = false;
+            for j in i + 1..trace.steps.len() {
+                let s = &trace.steps[j];
+                if ends_a_block(s.op)
+                    || matches!(
+                        s.op,
+                        Op::Barrier
+                            | Op::Ldar
+                            | Op::Stlr
+                            | Op::DcClean
+                            | Op::Structures
+                            | Op::StructureElement
+                    )
+                    || ATOMIC.contains(&s.op)
+                {
+                    break;
+                }
+                if self.coalesce[j] == CoalesceRole::None
+                    && let Some(op_j) = coalesce_op(s)
+                    && op_j.base == op0.base
+                {
+                    if matches!(op_j.writeback, Some((true, _))) {
+                        break;
+                    }
+                    let Some(eff_off) = base_shift.checked_add(op_j.offset) else { break };
+                    let Some(eff_end) = eff_off.checked_add(op_j.span as i32) else { break };
+                    let new_min = min_off.min(eff_off);
+                    let new_max = max_end.max(eff_end);
+                    let Some(new_span_i) = new_max.checked_sub(new_min) else { break };
+                    let new_span = new_span_i as u32;
+                    if new_span > MAX_COALESCE_SPAN {
+                        if op_j.loads_into_base || op_j.writeback.is_some() {
+                            break;
+                        }
+                        clobbered = true;
+                        continue;
+                    }
+                    min_off = new_min;
+                    max_end = new_max;
+                    group_write |= op_j.is_write;
+                    members.push((j, eff_off, clobbered));
+                    clobbered = false;
+                    if op_j.loads_into_base || op_j.writeback.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                if step_may_write_gpr(s, op0.base) {
+                    break;
+                }
+                clobbered = true;
+            }
+            if members.len() < 2 {
+                continue;
+            }
+            let mut needs_spill = members[1..].iter().any(|&(_, _, reload)| reload);
+            if needs_spill {
+                let last_j = members.last().expect("len >= 2").0;
+                if scratch_used[i..=last_j].iter().any(|&b| b) {
+                    // `WORD_SCRATCH` is busy across this span; keep any adjacent prefix that
+                    // needs no reload.
+                    let adj_len =
+                        members[1..].iter().take_while(|&&(_, _, reload)| !reload).count() + 1;
+                    if adj_len < 2 {
+                        continue;
+                    }
+                    members.truncate(adj_len);
+                    needs_spill = false;
+                    // Recompute exact min/max/write for the truncated prefix.
+                    min_off = i32::MAX;
+                    max_end = i32::MIN;
+                    group_write = false;
+                    for &(idx, eff_off, _) in &members {
+                        let op = coalesce_op(&trace.steps[idx]).expect("coalesce member");
+                        min_off = min_off.min(eff_off);
+                        max_end = max_end.max(eff_off + op.span as i32);
+                        group_write |= op.is_write;
+                    }
+                }
+            }
+            let group_span = (max_end - min_off) as u32;
+            self.coalesce[i] = CoalesceRole::Leader {
+                min_off,
+                group_span,
+                group_write,
+                self_delta: members[0].1 - min_off,
+                spill_rcx: needs_spill,
+            };
+            for &(idx, eff_off, reload_rcx) in &members[1..] {
+                self.coalesce[idx] =
+                    CoalesceRole::Follower { self_delta: eff_off - min_off, reload_rcx };
+            }
+            if needs_spill {
+                let last_j = members.last().expect("len >= 2").0;
+                for slot in &mut scratch_used[i..=last_j] {
+                    *slot = true;
+                }
+            }
+        }
+
+        // Precompute `(base_guest, is_write, span)` for non-follower base-relative memory ops.
+        let mem_info =
+            |coalesce: &[CoalesceRole], idx: usize, step: &Step| -> Option<(u32, bool, u32)> {
+                match coalesce[idx] {
+                    CoalesceRole::Follower { .. } => return None,
+                    CoalesceRole::Leader { group_span, group_write, .. } => {
+                        let op = coalesce_op(step)?;
+                        return Some((op.base, group_write, group_span));
+                    }
+                    CoalesceRole::None => {}
+                }
+                if let Some(op) = coalesce_op(step) {
+                    return Some((op.base, op.is_write, op.span));
+                }
+                if matches!(step.op, Op::Structures | Op::StructureElement) {
+                    let n = bits(step.word, 5, 5);
+                    return Some((
+                        if n == 31 { REG_SP as u32 } else { n },
+                        !bit(step.word, 22),
+                        structure_size(step.op, step.word),
+                    ));
+                }
+                None
+            };
         // Conservative last-mention step per guest GPR (0..31, 31 = SP) for dead-first eviction.
         self.last_mention = [0; 32];
         for (i, step) in trace.steps.iter().enumerate() {
@@ -979,14 +1274,14 @@ impl Block {
         self.save_tlb.clear();
         self.save_tlb.resize(trace.steps.len(), false);
         for (i, step) in trace.steps.iter().enumerate() {
-            let Some((base, _, _)) = mem_info(step) else { continue };
-            for later in &trace.steps[i + 1..] {
+            let Some((base, _, _)) = mem_info(&self.coalesce, i, step) else { continue };
+            for (j, later) in trace.steps.iter().enumerate().skip(i + 1) {
                 if matches!(later.op, Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk)
                     || ATOMIC.contains(&later.op)
                 {
                     break;
                 }
-                if mem_info(later).is_some_and(|(b, _, _)| b == base) {
+                if mem_info(&self.coalesce, j, later).is_some_and(|(b, _, _)| b == base) {
                     self.save_tlb[i] = true;
                     break;
                 }
@@ -1055,8 +1350,10 @@ impl Block {
             if !has_barrier_or_call {
                 // Entries: (guest, is_write, hits, max_span)
                 let mut candidates: Vec<(u32, bool, u32, u32)> = Vec::new();
-                for step in &trace.steps {
-                    let Some((guest, is_write, span)) = mem_info(step) else { continue };
+                for (idx, step) in trace.steps.iter().enumerate() {
+                    let Some((guest, is_write, span)) = mem_info(&self.coalesce, idx, step) else {
+                        continue;
+                    };
                     if (unsafe_base_writes >> guest) & 1 != 0 || span > 4096 {
                         continue;
                     }
@@ -1426,11 +1723,7 @@ impl Block {
                         && (self.last_mention.get(held.guest as usize).copied().unwrap_or(u8::MAX)
                             as usize)
                             <= self.now;
-                    if dead {
-                        (1, u8::from(held.changed), held.used)
-                    } else {
-                        (2, 0, held.used)
-                    }
+                    if dead { (1, u8::from(held.changed), held.used) } else { (2, 0, held.used) }
                 }
             };
             let reg = free.min_by_key(eviction_key).expect("no instruction needs this many");
@@ -1606,14 +1899,7 @@ impl Block {
             } else {
                 self.lea(true, RCX, Address { base: ea_base, index: None, offset });
             }
-            self.rm(
-                0,
-                true,
-                0x2b,
-                RCX,
-                Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx),
-                false,
-            ); // SUB RCX, [VBASE]
+            self.rm(0, true, 0x2b, RCX, Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx), false); // SUB RCX, [VBASE]
             let from = if cached.loop_limit.is_some() {
                 self.rm(
                     0,
@@ -1716,14 +2002,7 @@ impl Block {
                 })
         {
             self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
-            self.rm(
-                0,
-                true,
-                0x89,
-                RDX,
-                Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx),
-                false,
-            );
+            self.rm(0, true, 0x89, RDX, Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx), false);
             self.lea(true, RDX, Address { base: RSI, index: Some((RAX, 0)), offset: 0 });
             self.rm(
                 0,
@@ -1760,7 +2039,46 @@ impl Block {
         Address { base: RSI, index: Some((RCX, 0)), offset: 0 }
     }
 
+    #[inline]
+    pub(super) fn is_coalesced_follower(&self) -> bool {
+        matches!(self.coalesce.get(self.now), Some(CoalesceRole::Follower { .. }))
+    }
+
+    #[inline]
+    pub(super) fn coalesced_follower(&mut self) -> Option<Address> {
+        if let Some(&CoalesceRole::Follower { self_delta, reload_rcx }) =
+            self.coalesce.get(self.now)
+        {
+            if reload_rcx {
+                self.rm(0, true, 0x8b, RCX, Self::table(WORD_SCRATCH), false);
+            }
+            return Some(Address { base: RCX, index: None, offset: self_delta });
+        }
+        None
+    }
+
     fn resolve_guest(&mut self, ea_base: Reg, offset: i32, span: u32, is_write: bool) -> Address {
+        if let Some(addr) = self.coalesced_follower() {
+            return addr;
+        }
+        if let Some(&CoalesceRole::Leader {
+            min_off,
+            group_span,
+            group_write,
+            self_delta,
+            spill_rcx,
+        }) = self.coalesce.get(self.now)
+        {
+            let resolved = self.resolve_guest_into(ea_base, min_off, group_span, group_write, None);
+            if resolved.base == RSI {
+                // `fast_table` path returned `[RSI + RCX]`; convert `RCX` to direct host pointer.
+                self.rr(true, 0x03, RCX, RSI);
+            }
+            if spill_rcx {
+                self.rm(0, true, 0x89, RCX, Self::table(WORD_SCRATCH), false);
+            }
+            return Address { base: RCX, index: None, offset: self_delta };
+        }
         self.resolve_guest_into(ea_base, offset, span, is_write, None)
     }
 
@@ -2321,24 +2639,33 @@ impl Block {
             Op::LdStUnsigned => {
                 let scale = bits(word, 30, 2);
                 let offset = (bits(word, 10, 12) << scale) as i32;
-                let base = self.base(n);
-                let mem = self.resolve_guest(base, offset, 1 << scale, bits(word, 22, 2) == 0);
+                let mem = match self.coalesced_follower() {
+                    Some(mem) => mem,
+                    None => {
+                        let base = self.base(n);
+                        self.resolve_guest(base, offset, 1 << scale, bits(word, 22, 2) == 0)
+                    }
+                };
                 self.transfer(word, mem);
             }
             Op::LdStUnscaled | Op::LdStIndexed => {
                 let scale = bits(word, 30, 2);
                 let change = sign_extend(bits(word, 12, 9), 9) as i32;
-                let base = self.base(n);
-                let before = op == Op::LdStUnscaled || bit(word, 11);
-                let mem = self.resolve_guest(
-                    base,
-                    if before { change } else { 0 },
-                    1 << scale,
-                    bits(word, 22, 2) == 0,
-                );
+                let indexed = op == Op::LdStIndexed;
+                let base = (indexed || !self.is_coalesced_follower()).then(|| self.base(n));
+                let before = !indexed || bit(word, 11);
+                let mem = match self.coalesced_follower() {
+                    Some(mem) => mem,
+                    None => self.resolve_guest(
+                        base.expect("non-follower has base"),
+                        if before { change } else { 0 },
+                        1 << scale,
+                        bits(word, 22, 2) == 0,
+                    ),
+                };
                 self.transfer(word, mem);
-                if op == Op::LdStIndexed {
-                    self.move_base(n, base, change);
+                if indexed {
+                    self.move_base(n, base.expect("indexed op has base"), change);
                 }
             }
             Op::LdStReg => {
@@ -2356,10 +2683,18 @@ impl Block {
                 let second = bits(word, 10, 5);
                 let (load, mode) = (bit(word, 22), bits(word, 23, 2));
                 let change = (sign_extend(bits(word, 15, 7), 7) << size) as i32;
-                let base = self.base(n);
+                let base = (mode & 1 == 1 || !self.is_coalesced_follower()).then(|| self.base(n));
                 let offset = if mode == 1 { 0 } else { change };
-                let low = self.resolve_guest(base, offset, 2 << size, !load);
-                let high = Address { offset: 1 << size, ..low };
+                let low = match self.coalesced_follower() {
+                    Some(mem) => mem,
+                    None => self.resolve_guest(
+                        base.expect("non-follower has base"),
+                        offset,
+                        2 << size,
+                        !load,
+                    ),
+                };
+                let high = Address { offset: low.offset + (1 << size), ..low };
                 if load {
                     let (wide, opcode) = [(false, 0x8b), (true, 0x63), (true, 0x8b)][kind as usize];
                     // The first register changes only when both loads are done.
@@ -2374,7 +2709,7 @@ impl Block {
                     self.store(size, second, high);
                 }
                 if mode & 1 == 1 {
-                    self.move_base(n, base, change);
+                    self.move_base(n, base.expect("pair writeback has base"), change);
                 }
             }
             Op::Ldar => {
