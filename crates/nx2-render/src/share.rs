@@ -820,7 +820,7 @@ impl Pictures {
         // Cold path (first frame bootstrap or static frame after re-enabling DMA-BUF).
         let Some(inner) = self.inner.upgrade() else { return Ok(DmabufResult::default()) };
         let Some(mut guard) = lock_soon(&inner) else { return Ok(DmabufResult::default()) };
-        guard.stage_dmabuf_into_mailbox()?;
+        let _ = guard.stage_dmabuf_into_mailbox()?;
         let read_pixels = if wants_pixels { guard.read_frame() } else { None };
         drop(guard);
         let Some(ready) = self.side.take_ready_dmabuf() else {
@@ -877,7 +877,7 @@ impl Pictures {
         // Cold path (first frame bootstrap or a static frame produced while previous was unconsumed).
         let Some(inner) = self.inner.upgrade() else { return Ok(Shared::default()) };
         let Some(mut inner) = lock_soon(&inner) else { return Ok(Shared::default()) };
-        inner.stage_share_into_mailbox()?;
+        let _ = inner.stage_share_into_mailbox()?;
         let read_pixels = if pixels { inner.read_frame() } else { None };
         drop(inner);
         let Some(ready) = self.side.take_ready() else {
@@ -897,9 +897,8 @@ impl Pictures {
 
 impl Inner {
     /// Stages the newest presented frame into `Side::mailbox` without blocking on `wait_worker()`
-    /// or `scheduler.finish()`. Called from `VulkanRenderer::present()` on the GPU thread whenever
-    /// a window is actively consuming frames, and from `Pictures::shared()` on cold bootstrap.
-    pub(crate) fn stage_share_into_mailbox(&mut self) -> Result<(), Error> {
+    /// or `scheduler.finish()`. Returns `Ok(true)` when it flushed the command buffer.
+    pub(crate) fn stage_share_into_mailbox(&mut self) -> Result<bool, Error> {
         let Self { renderer, shares, side, pictures, .. } = self;
         let device = &renderer.device;
         let rasterizer = &mut renderer.rasterizer;
@@ -911,7 +910,7 @@ impl Inner {
             let taken = mailbox.taken_slot.take();
             shares.sync_taken(taken);
             if mailbox.ready.is_some() {
-                return Ok(());
+                return Ok(false);
             }
         }
         // Destroy any retired resize slots whose GPU tick has finished (zero `finish()` stall).
@@ -933,10 +932,10 @@ impl Inner {
         }
 
         let Some(frame) = renderer.present_manager.shown_frame() else {
-            return Ok(());
+            return Ok(false);
         };
         if shares.last == *pictures {
-            return Ok(());
+            return Ok(false);
         }
         let Some(outside) = &side.outside else {
             return Err(Error::NoMemoryType("other programs"));
@@ -946,7 +945,7 @@ impl Inner {
         let stride = (size[0] * 4).next_multiple_of(256);
         shares.fit(device, outside, u64::from(stride) * u64::from(size[1]))?;
         let Some(index) = shares.pick() else {
-            return Ok(());
+            return Ok(false);
         };
         let slot = &shares.slots[index];
         let (id, buffer) = (slot.id, slot.buffer);
@@ -1002,14 +1001,14 @@ impl Inner {
             slot_index: index,
             picture_serial: *pictures,
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Stages the newest presented frame into `Side::dmabuf_mailbox` using an asynchronous GPU
-    /// copy into a free linear DMA-BUF ring slot. The host thread waits for `copy_tick` outside
-    /// the `Inner` lock before handing `fd` to the streaming encoder.
+    /// copy into a free linear DMA-BUF ring slot. Returns `Ok(true)` when it flushed the command
+    /// buffer.
     #[cfg(unix)]
-    pub(crate) fn stage_dmabuf_into_mailbox(&mut self) -> Result<(), Error> {
+    pub(crate) fn stage_dmabuf_into_mailbox(&mut self) -> Result<bool, Error> {
         let Self { renderer, dmabufs, side, pictures, .. } = self;
         let device = &renderer.device;
         let rasterizer = &mut renderer.rasterizer;
@@ -1022,17 +1021,17 @@ impl Inner {
                 dmabufs.mark_released(id);
             }
             if mailbox.ready.is_some() {
-                return Ok(());
+                return Ok(false);
             }
             mailbox.last_taken
         };
         dmabufs.drain_retired(device, |tick| rasterizer.scheduler.is_free(tick));
 
         let Some(frame) = renderer.present_manager.shown_frame() else {
-            return Ok(());
+            return Ok(false);
         };
         if dmabufs.last == *pictures && last_taken == *pictures {
-            return Ok(());
+            return Ok(false);
         }
         let Some(outside) = side.outside.as_ref().filter(|o| o.can_export_dmabuf()) else {
             return Err(Error::NoMemoryType("DMA-BUF export"));
@@ -1042,7 +1041,7 @@ impl Inner {
         let needed = u64::from(stride) * u64::from(size[1]);
         dmabufs.fit(device, outside, needed)?;
         let Some(index) = dmabufs.pick(|tick| rasterizer.scheduler.is_free(tick)) else {
-            return Ok(());
+            return Ok(false);
         };
         dmabufs.handed += 1;
         let slot = &mut dmabufs.slots[index];
@@ -1079,7 +1078,7 @@ impl Inner {
             copy_tick: tick,
             picture_serial: *pictures,
         });
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -2029,27 +2029,38 @@ impl Renderer for VulkanRenderer {
                 color_space: ColorSpace::RGB709,
             });
         }
-        inner.renderer.composite(&framebuffers);
+        let frame = inner.renderer.composite_for_present(&framebuffers);
         inner.pictures += 1;
-        inner.side.note_presented(inner.pictures);
+        let mut flushed = false;
         #[cfg(unix)]
         let staged_dmabuf = if inner.side.is_dmabuf_active() {
-            if let Err(error) = inner.stage_dmabuf_into_mailbox() {
-                inner.say(&format!("graphics card: dmabuf staging failed: {error}"));
-                inner.side.disable_dmabuf();
+            match inner.stage_dmabuf_into_mailbox() {
+                Ok(did_flush) => {
+                    flushed = did_flush;
+                    true
+                }
+                Err(error) => {
+                    inner.say(&format!("graphics card: dmabuf staging failed: {error}"));
+                    inner.side.disable_dmabuf();
+                    true
+                }
             }
-            true
         } else {
             false
         };
         #[cfg(not(unix))]
         let staged_dmabuf = false;
-        if !staged_dmabuf
-            && inner.side.is_window_active()
-            && let Err(error) = inner.stage_share_into_mailbox()
-        {
-            inner.say(&format!("graphics card: share staging failed: {error}"));
+        if !staged_dmabuf && inner.side.is_window_active() {
+            match inner.stage_share_into_mailbox() {
+                Ok(did_flush) => flushed = did_flush,
+                Err(error) => inner.say(&format!("graphics card: share staging failed: {error}")),
+            }
         }
+        if !flushed {
+            inner.renderer.flush_composite(frame);
+        }
+        inner.side.note_presented(inner.pictures);
+        inner.renderer.rasterizer.tick_frame();
     }
 
     fn read_frame(&mut self) -> Option<Frame> {

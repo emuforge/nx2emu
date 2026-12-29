@@ -539,7 +539,7 @@ macro_rules! pipelines {
 
 /// `submission_policy.h`
 pub mod submission_policy {
-    pub const DEFAULT_NATIVE_BUDGET: u32 = 512;
+    pub const DEFAULT_NATIVE_BUDGET: u32 = 2048;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Action {

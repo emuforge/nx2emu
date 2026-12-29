@@ -279,6 +279,15 @@ impl RendererVulkan {
     }
 
     pub fn composite(&mut self, framebuffers: &[FramebufferConfig]) {
+        let frame = self.composite_for_present(framebuffers);
+        self.flush_composite(frame);
+        self.rasterizer.tick_frame();
+    }
+
+    /// Records compositing into a presentation frame and marks it shown without flushing or
+    /// running `tick_frame()` yet, so `present()` can append share/DMA-BUF staging into the same
+    /// Vulkan submission and run `tick_frame()` asynchronously afterward without draining.
+    pub fn composite_for_present(&mut self, framebuffers: &[FramebufferConfig]) -> usize {
         let Self { blit_swapchain, present_manager, rasterizer, device, trace_frame, .. } = self;
         rasterizer.drain_render_follower();
         let current = present_manager.shown_frame().map(|frame| (frame.width, frame.height));
@@ -305,12 +314,15 @@ impl RendererVulkan {
             *trace_frame += 1;
             rasterizer.scheduler.mark_frame_end(*trace_frame, mark);
         }
-        let tick = rasterizer.scheduler.flush(&mut rasterizer.state_tracker);
-        present_manager.frames[frame].present_done = tick;
-
         present_manager.present(frame);
+        frame
+    }
 
-        rasterizer.tick_frame();
+    /// Flushes a frame recorded by [`Self::composite_for_present`] when share/DMA-BUF staging did
+    /// not already flush the command buffer.
+    pub fn flush_composite(&mut self, frame: usize) {
+        let tick = self.rasterizer.scheduler.flush(&mut self.rasterizer.state_tracker);
+        self.present_manager.frames[frame].present_done = tick;
     }
 
     /// The part of `RenderToBuffer` that reads a frame back, for the frame that is shown: its width, its height and its pixels.
