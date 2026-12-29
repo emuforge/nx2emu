@@ -1430,6 +1430,7 @@ pub struct RasterizerVulkan {
     input_stride_streams: u32,
     vertex_input_synced: bool,
     vertex_input_tick: u64,
+    last_vertex_input_state: Option<Arc<VertexInputState>>,
     recorded_vertex_input: VertexInputState,
     vertex_input_recorded: bool,
     /// A whole-surface zero colour clear clear_impl recorded over these guest bytes (address, size):
@@ -2534,6 +2535,7 @@ impl RasterizerVulkan {
             input_stride_streams: 0,
             vertex_input_synced: false,
             vertex_input_tick: u64::MAX,
+            last_vertex_input_state: None,
             recorded_vertex_input: VertexInputState::default(),
             vertex_input_recorded: false,
             pending_zero_clear: None,
@@ -11848,8 +11850,18 @@ impl RasterizerVulkan {
             self.vertex_input_recorded = true;
         }
 
+        let already_bound = self.vertex_input_synced
+            && self.vertex_input_tick == current_tick
+            && self
+                .last_vertex_input_state
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, &state));
         self.vertex_input_synced = true;
         self.vertex_input_tick = current_tick;
+        if already_bound {
+            return;
+        }
+        self.last_vertex_input_state = Some(Arc::clone(&state));
         self.scheduler.record(move |cmdbuf| {
             cmdbuf.set_vertex_input_ext(&state.bindings, &state.attributes);
         });

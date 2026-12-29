@@ -355,12 +355,12 @@ impl Context<'_> {
                 if single_page {
                     return pages
                         .get((bound.cached_page >> 12) as usize)
-                        .is_some_and(|p| p.load(Ordering::Acquire) != 0);
+                        .is_some_and(|p| p.load(Ordering::Relaxed) != 0);
                 }
                 let first = (device >> 12) as usize;
                 let page_end = (device + size as u64).div_ceil(PAGE_SIZE) as usize;
                 return pages.get(first..page_end).is_some_and(|slice| {
-                    slice.iter().all(|p: &AtomicU8| p.load(Ordering::Acquire) != 0)
+                    slice.iter().all(|p: &AtomicU8| p.load(Ordering::Relaxed) != 0)
                 });
             }
             renderer.is_range_cached(device, size)
@@ -373,11 +373,11 @@ impl Context<'_> {
             }
         }
         let cached_unchanged = !may_be_gpu
+            && is_range_cached(renderer)
             && match place {
                 Some(place) => memory.physical.matches(place, data),
                 None => multipage_matches(memory, device, data),
-            }
-            && is_range_cached(renderer);
+            };
         let skip_delta =
             cached_unchanged && (!full_fast_draw || nx2_fast_draw::handle_memory_unchanged());
         if !skip_delta {

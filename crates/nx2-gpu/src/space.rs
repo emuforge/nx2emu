@@ -146,9 +146,9 @@ pub struct Space {
     changes: u64,
     /// The last of them.
     log: Vec<Change>,
-    /// 4-entry L1 MRU cache over whole contiguous `Range` intervals so scanning across pages of
-    /// hot multi-MiB GPU heaps never touches `near` or `BTreeMap`.
-    mru: [Cell<NearEntry>; 4],
+    /// 8-entry L1 MRU cache over whole contiguous `Range` intervals so scanning across pages of
+    /// hot multi-MiB GPU heaps (command lists, CBs, semaphores, QMDs) never touches `near` or `BTreeMap`.
+    mru: [Cell<NearEntry>; 8],
     mru_next: Cell<u8>,
     near: Near,
     /// Cached immutable snapshot of `ranges`, invalidated automatically when `changes` advances.
@@ -163,7 +163,7 @@ impl Clone for Space {
             syncpoints: self.syncpoints,
             changes: self.changes,
             log: self.log.clone(),
-            mru: [const { Cell::new(NearEntry::EMPTY) }; 4],
+            mru: [const { Cell::new(NearEntry::EMPTY) }; 8],
             mru_next: Cell::new(0),
             near: self.near.clone(),
             cached_snapshot: RefCell::new(None),
@@ -179,7 +179,7 @@ impl Default for Space {
             syncpoints: None,
             changes: 0,
             log: Vec::new(),
-            mru: [const { Cell::new(NearEntry::EMPTY) }; 4],
+            mru: [const { Cell::new(NearEntry::EMPTY) }; 8],
             mru_next: Cell::new(0),
             near: Near::default(),
             cached_snapshot: RefCell::new(None),
@@ -242,7 +242,7 @@ impl Space {
     fn note(&mut self, change: Change) {
         self.changes += 1;
         if self.changes as u32 == 0 {
-            self.mru = [const { Cell::new(NearEntry::EMPTY) }; 4];
+            self.mru = [const { Cell::new(NearEntry::EMPTY) }; 8];
             self.near = Near::default();
         }
         if self.log.len() >= REMEMBERED * 2 {
@@ -333,22 +333,9 @@ impl Space {
         }
     }
 
-    /// What is at an address.
-    #[must_use]
-    #[inline]
-    pub fn find(&self, at: GpuVa) -> Option<Found> {
-        let changes = self.changes as u32;
-        for slot in &self.mru {
-            let entry = slot.get();
-            if entry.changes == changes && at.0 >= entry.start && at.0 < entry.end {
-                return (entry.target != UNMAPPED_TARGET).then(|| Found {
-                    target: (entry.target != SPARSE_TARGET)
-                        .then(|| entry.target + (at.0 - entry.start)),
-                    left: entry.end - at.0,
-                    kind: entry.kind,
-                });
-            }
-        }
+    #[cold]
+    #[inline(never)]
+    fn find_entry_slow(&self, at: GpuVa, changes: u32) -> NearEntry {
         let near = &self.near.0[((at.0 >> 16) ^ (at.0 >> 28)) as usize & (NEAR - 1)];
         let mut entry = near.get();
         if entry.changes != changes || at.0 < entry.start || at.0 >= entry.end {
@@ -382,8 +369,37 @@ impl Space {
             near.set(entry);
         }
         let next = self.mru_next.get();
-        self.mru[(next & 3) as usize].set(entry);
+        let idx = 1 + (usize::from(next) % 7);
         self.mru_next.set(next.wrapping_add(1));
+        let prev0 = self.mru[0].get();
+        self.mru[idx].set(prev0);
+        self.mru[0].set(entry);
+        entry
+    }
+
+    #[inline(always)]
+    fn lookup_entry(&self, at: GpuVa) -> NearEntry {
+        let changes = self.changes as u32;
+        let e0 = self.mru[0].get();
+        if e0.changes == changes && at.0 >= e0.start && at.0 < e0.end {
+            return e0;
+        }
+        for i in 1..self.mru.len() {
+            let entry = self.mru[i].get();
+            if entry.changes == changes && at.0 >= entry.start && at.0 < entry.end {
+                self.mru[i].set(e0);
+                self.mru[0].set(entry);
+                return entry;
+            }
+        }
+        self.find_entry_slow(at, changes)
+    }
+
+    /// What is at an address.
+    #[must_use]
+    #[inline]
+    pub fn find(&self, at: GpuVa) -> Option<Found> {
+        let entry = self.lookup_entry(at);
         (entry.target != UNMAPPED_TARGET && entry.end > at.0).then(|| Found {
             target: (entry.target != SPARSE_TARGET).then(|| entry.target + (at.0 - entry.start)),
             left: entry.end - at.0,
@@ -396,49 +412,7 @@ impl Space {
     #[must_use]
     #[inline]
     pub fn find_range(&self, at: GpuVa) -> Option<(u64, u64, u64)> {
-        let changes = self.changes as u32;
-        for slot in &self.mru {
-            let entry = slot.get();
-            if entry.changes == changes && at.0 >= entry.start && at.0 < entry.end {
-                return (entry.target != UNMAPPED_TARGET && entry.target != SPARSE_TARGET)
-                    .then_some((entry.start, entry.end, entry.target));
-            }
-        }
-        let near = &self.near.0[((at.0 >> 16) ^ (at.0 >> 28)) as usize & (NEAR - 1)];
-        let mut entry = near.get();
-        if entry.changes != changes || at.0 < entry.start || at.0 >= entry.end {
-            let prev = self.ranges.range(..=at.0).next_back();
-            match prev {
-                Some((&start, &range)) if range.end > at.0 => {
-                    entry = NearEntry {
-                        start,
-                        end: range.end,
-                        target: range.target.unwrap_or(SPARSE_TARGET),
-                        changes,
-                        kind: range.kind,
-                    };
-                }
-                other => {
-                    let gap_start = other.map_or(0, |(_, r)| r.end);
-                    let gap_end = self
-                        .ranges
-                        .range((std::ops::Bound::Excluded(at.0), std::ops::Bound::Unbounded))
-                        .next()
-                        .map_or(u64::MAX, |(&s, _)| s);
-                    entry = NearEntry {
-                        start: gap_start,
-                        end: gap_end,
-                        target: UNMAPPED_TARGET,
-                        changes,
-                        kind: 0,
-                    };
-                }
-            }
-            near.set(entry);
-        }
-        let next = self.mru_next.get();
-        self.mru[(next & 3) as usize].set(entry);
-        self.mru_next.set(next.wrapping_add(1));
+        let entry = self.lookup_entry(at);
         (entry.target != UNMAPPED_TARGET && entry.target != SPARSE_TARGET && entry.end > at.0)
             .then_some((entry.start, entry.end, entry.target))
     }

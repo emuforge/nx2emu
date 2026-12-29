@@ -266,10 +266,12 @@ pub fn run_core(
     nx2_types::affinity::pin_cpu_core(core);
     let prof_c0 = core == 0 && profile_enabled();
     let mut m = lock(machine);
+    let clock = Arc::clone(&m.config.clock);
+    let tracing = m.config.trace.is_some();
     let mut waited = false;
     while m.stopped.is_none() && !stop.load(Ordering::Relaxed) {
         m.read_mail();
-        let now = m.config.clock.ticks();
+        let now = clock.ticks();
         let Some(id) = m.threads.schedule(core, now) else {
             let time = m.threads.begin_wait(core, now);
             drop(m);
@@ -285,7 +287,7 @@ pub fn run_core(
             if let Some(t) = t_lk {
                 KERNEL_PROF.c0_lock_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
-            let ticks = m.config.clock.ticks().saturating_sub(now);
+            let ticks = clock.ticks().saturating_sub(now);
             m.threads.end_wait(core, ticks);
             waited = true;
             continue;
@@ -298,7 +300,39 @@ pub fn run_core(
         }
         let mut context = m.threads.get_mut(id).context.take().expect("nobody else runs it");
         drop(m);
-        let exit = cpu.run(&mut context, BUDGET);
+        let mut exit = cpu.run(&mut context, BUDGET);
+        if !tracing {
+            let mut fast_svcs = 0u32;
+            while let Exit::Svc(number) = exit {
+                let handled = match number {
+                    0x10 => {
+                        context.x[0] = core as u64;
+                        true
+                    }
+                    0x1e => {
+                        context.x[0] = clock.ticks();
+                        true
+                    }
+                    0x2a | 0x2b => {
+                        context.x[0] = 0;
+                        true
+                    }
+                    _ => false,
+                };
+                if !handled {
+                    break;
+                }
+                if prof_c0 {
+                    KERNEL_PROF.c0_svc.fetch_add(1, Ordering::Relaxed);
+                }
+                fast_svcs += 1;
+                if fast_svcs >= 16 || stop.load(Ordering::Relaxed) {
+                    exit = Exit::Preempted;
+                    break;
+                }
+                exit = cpu.run(&mut context, BUDGET);
+            }
+        }
         let t_lk = prof_c0.then(Instant::now);
         m = lock(machine);
         if let Some(t) = t_lk {
