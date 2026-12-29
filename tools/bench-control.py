@@ -510,7 +510,7 @@ def run_single(args, bin_path, tag):
                 perf_path,
             ]
             if args.callgraph:
-                perf_cmd += ["-g", "--call-graph", "dwarf,16384"]
+                perf_cmd += ["-g", "--call-graph", "lbr"]
             perf_cmd += ["--", "sleep", str(args.perf_seconds)]
             pr = subprocess.run(perf_cmd, capture_output=True, text=True, check=False)
             print(f"[bench:{tag}] perf rc={pr.returncode} {pr.stderr.strip().splitlines()[-1] if pr.stderr.strip() else ''}")
@@ -566,9 +566,6 @@ def run_single(args, bin_path, tag):
     unlend_line = next((l for l in reversed(log_lines) if "GPURender unlend stats" in l), None)
     prof_totals, prof_windows = parse_nx2_prof(log_lines, t0_epoch, win_start, win_end)
 
-    if (args.perf or args.callgraph) and os.path.exists(perf_path) and os.path.getsize(perf_path) > 0:
-        perf_reports = run_perf_reports(perf_path)
-
     print(f"[bench:{tag}] exit_code={exit_code} frames_total={len(shown_rel)}")
     if settle_stats:
         print(
@@ -596,11 +593,22 @@ def run_single(args, bin_path, tag):
         )
     if unlend_line:
         print(f"[bench:{tag}] {unlend_line.strip()}")
+    split_idx = next((i for i, l in enumerate(log_lines) if "GPU split report:" in l), None)
+    if split_idx is not None:
+        print(f"[bench:{tag}] GPU split report:")
+        for l in log_lines[split_idx + 1 : split_idx + 28]:
+            if l.startswith("["):
+                break
+            if l.strip():
+                print(f"  {l}")
     top_threads = ", ".join(f"{k}={v:.1f}%" for k, v in list(thread_cpu.items())[:10])
     print(f"[bench:{tag}] /proc thread CPU% (clean window): {top_threads}")
     if gpu_during:
         print(f"[bench:{tag}] host GPU: {gpu_during}")
     print_prof_summary(prof_totals, prof_windows)
+
+    if (args.perf or args.callgraph) and os.path.exists(perf_path) and os.path.getsize(perf_path) > 0:
+        perf_reports = run_perf_reports(perf_path)
     for k, lines in perf_reports.items():
         print(f"[perf:{tag}:{k}]")
         for l in lines[:12]:
