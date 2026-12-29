@@ -86,12 +86,14 @@ pub const WORD_PADDR_MASK: usize = 30;
 pub const WORD_SCRATCH: usize = 31;
 /// Optional pointer to a pinned [`crate::tsc::FastClock`] for inline `rdtsc` `CNTPCT_EL0` reads.
 pub const WORD_FAST_CLOCK: usize = 32;
-/// Number of intra-block software-TLB cache slots (each holds a `(vbase, paddr)` pair).
+/// Number of intra-block / loop-invariant software-TLB cache slots.
 pub const TLB_SLOTS: usize = 4;
-/// Intra-block 4-entry software-TLB cache (`TLB_SLOTS` consecutive `(vbase, paddr)` pairs).
+/// Words per software-TLB slot: `[vbase, paddr, limit]`.
+pub const TLB_STRIDE: usize = 3;
+/// Software-TLB cache (`TLB_SLOTS` consecutive `(vbase, paddr, limit)` triples).
 pub const WORD_TLB_BASE: usize = 34;
 /// Behind them are the entries for the lookup, an address and its code each.
-pub const WORD_ENTRIES: usize = WORD_TLB_BASE + 2 * TLB_SLOTS;
+pub const WORD_ENTRIES: usize = WORD_TLB_BASE + TLB_STRIDE * TLB_SLOTS;
 pub const ENTRIES: usize = 0x4_0000;
 pub const WORDS: usize = WORD_ENTRIES + 2 * ENTRIES;
 /// The registers for the table and the context point this many bytes behind their starts, so that short offsets reach more.
@@ -434,13 +436,21 @@ struct Registers {
 struct Used {
     general: (u64, u64),
     vectors: (u32, u32),
+    /// Guest GPRs written by something other than `move_base` or small same-register `AddSubImm`.
+    unsafe_base_writes: u64,
     gpr_hits: [u16; 64],
     vec_hits: [u16; 32],
 }
 
 impl Default for Used {
     fn default() -> Self {
-        Self { general: (0, 0), vectors: (0, 0), gpr_hits: [0; 64], vec_hits: [0; 32] }
+        Self {
+            general: (0, 0),
+            vectors: (0, 0),
+            unsafe_base_writes: 0,
+            gpr_hits: [0; 64],
+            vec_hits: [0; 32],
+        }
     }
 }
 
@@ -499,14 +509,18 @@ struct Block {
     again: Option<Again>,
 }
 
-/// Intra-block cached 4 KiB software-TLB page for a still-unmodified guest base register.
+/// Intra-block or loop-invariant cached 4 KiB software-TLB page for a guest base register.
 #[derive(Clone, Copy)]
 struct CachedTlb {
     guest: u32,
     writable: bool,
+    /// When `Some(limit)`, pre-allocated before a loop `head` with `limit_word = 0` so iteration 0
+    /// refills `(vbase, paddr, limit = 4097 - max_span)` and subsequent iterations validate
+    /// `(ea - vbase) < [TABLES + limit_word]` in 5 instructions across the back-edge.
+    loop_limit: Option<u64>,
 }
 
-/// Cold `far` refill stub when an intra-block cached-base access crosses onto an adjacent 4 KiB page.
+/// Cold `far` refill stub when a cached-base access misses its 4 KiB page (or on loop iter 0).
 struct TlbRefill {
     from: i64,
     rejoin: i64,
@@ -516,6 +530,7 @@ struct TlbRefill {
     is_write: bool,
     slot_idx: usize,
     update_slot: bool,
+    loop_limit: Option<u64>,
     held: Registers,
     flags: Flags,
     pc: u64,
@@ -885,39 +900,45 @@ impl Block {
 
     /// All but the links' stubs. A loop has all registers of `used` loaded before it starts, and written back when it ends.
     fn body(&mut self, trace: &Trace, used: Option<Used>) {
-        // Precompute which memory ops share an unmodified base register with a later memory op
-        // in the same block so single-access ops pay zero TLB-cache save overhead.
-        let mem_base = |step: &Step| -> Option<u32> {
-            let has_base = matches!(
-                step.op,
-                Op::LdStUnsigned
-                    | Op::LdStUnscaled
-                    | Op::LdStIndexed
-                    | Op::Pair
-                    | Op::PairSimd
-                    | Op::LdStSimdUnsigned
-                    | Op::LdStSimdUnscaled
-                    | Op::LdStSimdIndexed
-                    | Op::Structures
-                    | Op::StructureElement
-            );
-            if !has_base {
-                return None;
-            }
+        // Precompute `(base_guest, is_write, span)` for base-relative memory ops.
+        let mem_info = |step: &Step| -> Option<(u32, bool, u32)> {
+            let (is_write, span) = match step.op {
+                Op::LdStUnsigned | Op::LdStUnscaled | Op::LdStIndexed => {
+                    let scale = bits(step.word, 30, 2);
+                    (bits(step.word, 22, 2) == 0, 1u32 << scale)
+                }
+                Op::Pair => {
+                    let kind = bits(step.word, 30, 2);
+                    let size = if kind == 2 { 3 } else { 2 };
+                    (!bit(step.word, 22), 2u32 << size)
+                }
+                Op::PairSimd => {
+                    let size = 4u32 << bits(step.word, 30, 2);
+                    (!bit(step.word, 22), 2 * size)
+                }
+                Op::LdStSimdUnsigned | Op::LdStSimdUnscaled | Op::LdStSimdIndexed => {
+                    let scale = bits(step.word, 23, 1) << 2 | bits(step.word, 30, 2);
+                    (!bit(step.word, 22), 1u32 << scale)
+                }
+                Op::Structures | Op::StructureElement => {
+                    (!bit(step.word, 22), structure_size(step.op, step.word))
+                }
+                _ => return None,
+            };
             let n = bits(step.word, 5, 5);
-            Some(if n == 31 { REG_SP as u32 } else { n })
+            Some((if n == 31 { REG_SP as u32 } else { n }, is_write, span))
         };
         self.save_tlb.clear();
         self.save_tlb.resize(trace.steps.len(), false);
         for (i, step) in trace.steps.iter().enumerate() {
-            let Some(base) = mem_base(step) else { continue };
+            let Some((base, _, _)) = mem_info(step) else { continue };
             for later in &trace.steps[i + 1..] {
                 if matches!(later.op, Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk)
                     || ATOMIC.contains(&later.op)
                 {
                     break;
                 }
-                if mem_base(later) == Some(base) {
+                if mem_info(later).is_some_and(|(b, _, _)| b == base) {
                     self.save_tlb[i] = true;
                     break;
                 }
@@ -943,7 +964,8 @@ impl Block {
             self.code.extend([0x0f, 0x88, 0, 0, 0, 0]);
             self.here()
         });
-        if let Some(Used { general, vectors, gpr_hits, vec_hits }) = used {
+        let mut loop_tlb: [Option<CachedTlb>; TLB_SLOTS] = [None; TLB_SLOTS];
+        if let Some(Used { general, vectors, unsafe_base_writes, gpr_hits, vec_hits }) = used {
             self.fixed = true;
             let mut gprs: Vec<u32> = (0..64).filter(|&g| general.0 >> g & 1 == 1).collect();
             let keep_gprs = if gprs.len() <= POOL.len() {
@@ -973,9 +995,58 @@ impl Block {
                 self.fixed_vector_regs |= 1 << reg;
             }
             self.load_all();
+            // Pre-allocate up to `TLB_SLOTS` loop-invariant software-TLB slots for base registers
+            // that are never overwritten by non-base-update ops inside a barrier/call-free loop.
+            let has_barrier_or_call = trace.steps.iter().any(|step| {
+                matches!(
+                    step.op,
+                    Op::Barrier | Op::Ldar | Op::Stlr | Op::Svc | Op::Brk | Op::BranchReg
+                ) || ATOMIC.contains(&step.op)
+                    || (step.op == Op::B && bit(step.word, 31))
+            });
+            if !has_barrier_or_call {
+                // Entries: (guest, is_write, hits, max_span)
+                let mut candidates: Vec<(u32, bool, u32, u32)> = Vec::new();
+                for step in &trace.steps {
+                    let Some((guest, is_write, span)) = mem_info(step) else { continue };
+                    if (unsafe_base_writes >> guest) & 1 != 0 || span > 4096 {
+                        continue;
+                    }
+                    if let Some(entry) =
+                        candidates.iter_mut().find(|e| e.0 == guest && e.1 == is_write)
+                    {
+                        entry.2 += 1;
+                        entry.3 = entry.3.max(span);
+                    } else {
+                        candidates.push((guest, is_write, 1, span));
+                    }
+                }
+                candidates.sort_by(|a, b| b.2.cmp(&a.2));
+                let take = candidates.len().min(TLB_SLOTS);
+                if take > 0 {
+                    self.rr(false, 0x31, RAX, RAX); // XOR EAX, EAX -> 0 (invalid limit)
+                    for (slot_idx, &(guest, is_write, _, max_span)) in
+                        candidates.iter().take(take).enumerate()
+                    {
+                        self.rm(
+                            0,
+                            true,
+                            0x89,
+                            RAX,
+                            Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx + 2),
+                            false,
+                        );
+                        loop_tlb[slot_idx] = Some(CachedTlb {
+                            guest,
+                            writable: is_write,
+                            loop_limit: Some(4097 - u64::from(max_span)),
+                        });
+                    }
+                }
+            }
         }
         let head = self.here();
-        self.clear_tlb();
+        self.cached_tlb = loop_tlb;
         let (mut end, mut over) = (Some(start), None);
         for (n, step) in trace.steps.iter().enumerate() {
             (self.pinned, self.pinned_vectors) = (0, 0);
@@ -1134,7 +1205,7 @@ impl Block {
                     true,
                     0x89,
                     RDX,
-                    Self::table(WORD_TLB_BASE + 2 * refill.slot_idx),
+                    Self::table(WORD_TLB_BASE + TLB_STRIDE * refill.slot_idx),
                     false,
                 );
                 self.rm(
@@ -1142,9 +1213,20 @@ impl Block {
                     true,
                     0x89,
                     RAX,
-                    Self::table(WORD_TLB_BASE + 2 * refill.slot_idx + 1),
+                    Self::table(WORD_TLB_BASE + TLB_STRIDE * refill.slot_idx + 1),
                     false,
                 );
+                if let Some(limit) = refill.loop_limit {
+                    self.number(RDX, limit);
+                    self.rm(
+                        0,
+                        true,
+                        0x89,
+                        RDX,
+                        Self::table(WORD_TLB_BASE + TLB_STRIDE * refill.slot_idx + 2),
+                        false,
+                    );
+                }
             }
             self.rr(true, 0x0b, RCX, RAX);
             self.byte(0xe9); // JMP rejoin
@@ -1302,6 +1384,7 @@ impl Block {
         self.used.gpr_hits[guest as usize] = self.used.gpr_hits[guest as usize].saturating_add(1);
         if changed {
             self.used.general.1 |= 1 << guest;
+            self.used.unsafe_base_writes |= 1 << guest;
             self.known[guest as usize] = None;
             self.checked &= !(1 << guest);
             for slot in &mut self.cached_tlb {
@@ -1429,27 +1512,67 @@ impl Block {
         let held = self.held;
         let flags = self.flags;
         let base_guest = self.held.general[ea_base as usize].map(|h| h.guest);
-        // Intra-block 4-slot same-base fast path: when an earlier instruction in this block
-        // already verified a 4 KiB page for the same unmodified base register with >= permission,
-        // a single unsigned range check `(ea - vbase) <= 4096 - span` proves bounds, no TBI tag,
-        // no page crossing, and exact page permissions in 5 instructions with zero `fast_table` load.
-        if atomic_from.is_none()
+        // Cached 4-slot same-base fast path: handles both intra-block cached pages (immediate
+        // `4096 - span` check) and loop-invariant slots (memory `limit` check, initialized to `0`
+        // before loop `head` so iter 0 always refills safely for all 2^64 possible EAs).
+        let tlb_match = if atomic_from.is_none()
             && let Some(guest) = base_guest
-            && let Some((slot_idx, cached)) =
-                self.cached_tlb.iter().enumerate().find_map(|(i, c)| {
-                    c.filter(|c| c.guest == guest && (!is_write || c.writable)).map(|c| (i, c))
-                })
         {
+            self.cached_tlb
+                .iter()
+                .enumerate()
+                .find_map(|(i, c)| {
+                    c.filter(|c| c.guest == guest && c.writable == is_write).map(|c| (i, c))
+                })
+                .or_else(|| {
+                    self.cached_tlb.iter().enumerate().find_map(|(i, c)| {
+                        c.filter(|c| {
+                            c.guest == guest && c.writable && !is_write && c.loop_limit.is_none()
+                        })
+                        .map(|c| (i, c))
+                    })
+                })
+        } else {
+            None
+        };
+        if let Some((slot_idx, cached)) = tlb_match {
             if offset == 0 {
                 self.mov(true, RCX, ea_base);
             } else {
                 self.lea(true, RCX, Address { base: ea_base, index: None, offset });
             }
-            self.rm(0, true, 0x2b, RCX, Self::table(WORD_TLB_BASE + 2 * slot_idx), false); // SUB RCX, [VBASE]
-            self.ri(true, 7, RCX, (4096 - span) as i32); // CMP RCX, 4096 - span
-            self.code.extend([0x0f, 0x87, 0, 0, 0, 0]); // JA far_refill
-            let from = self.here();
-            self.rm(0, true, 0x03, RCX, Self::table(WORD_TLB_BASE + 2 * slot_idx + 1), false); // ADD RCX, [PADDR]
+            self.rm(
+                0,
+                true,
+                0x2b,
+                RCX,
+                Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx),
+                false,
+            ); // SUB RCX, [VBASE]
+            let from = if cached.loop_limit.is_some() {
+                self.rm(
+                    0,
+                    true,
+                    0x3b,
+                    RCX,
+                    Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx + 2),
+                    false,
+                ); // CMP RCX, [LIMIT]
+                self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE far_refill
+                self.here()
+            } else {
+                self.ri(true, 7, RCX, (4096 - span) as i32); // CMP RCX, 4096 - span
+                self.code.extend([0x0f, 0x87, 0, 0, 0, 0]); // JA far_refill
+                self.here()
+            };
+            self.rm(
+                0,
+                true,
+                0x03,
+                RCX,
+                Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx + 1),
+                false,
+            ); // ADD RCX, [PADDR]
             let rejoin = self.here();
             self.tlb_refills.push(TlbRefill {
                 from,
@@ -1459,7 +1582,8 @@ impl Block {
                 span,
                 is_write,
                 slot_idx,
-                update_slot: is_write || !cached.writable,
+                update_slot: cached.loop_limit.is_some() || is_write || !cached.writable,
+                loop_limit: cached.loop_limit,
                 held,
                 flags,
                 pc: self.pc,
@@ -1509,21 +1633,42 @@ impl Block {
         if atomic_from.is_none()
             && self.save_tlb.get(self.now).copied().unwrap_or(false)
             && let Some(guest) = base_guest
-        {
-            let slot_idx = self
+            && let Some(slot_idx) = self
                 .cached_tlb
                 .iter()
-                .position(|c| c.is_some_and(|c| c.guest == guest))
+                .position(|c| c.is_some_and(|c| c.guest == guest && c.loop_limit.is_none()))
                 .or_else(|| self.cached_tlb.iter().position(Option::is_none))
-                .unwrap_or_else(|| {
-                    let idx = usize::from(self.tlb_next) & (TLB_SLOTS - 1);
-                    self.tlb_next = self.tlb_next.wrapping_add(1);
-                    idx
-                });
+                .or_else(|| {
+                    (0..TLB_SLOTS).find_map(|k| {
+                        let idx = (usize::from(self.tlb_next) + k) & (TLB_SLOTS - 1);
+                        if self.cached_tlb[idx].is_none_or(|c| c.loop_limit.is_none()) {
+                            self.tlb_next = (idx as u8).wrapping_add(1);
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                })
+        {
             self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
-            self.rm(0, true, 0x89, RDX, Self::table(WORD_TLB_BASE + 2 * slot_idx), false);
-            self.rm(0, true, 0x89, RAX, Self::table(WORD_TLB_BASE + 2 * slot_idx + 1), false);
-            self.cached_tlb[slot_idx] = Some(CachedTlb { guest, writable: is_write });
+            self.rm(
+                0,
+                true,
+                0x89,
+                RDX,
+                Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx),
+                false,
+            );
+            self.rm(
+                0,
+                true,
+                0x89,
+                RAX,
+                Self::table(WORD_TLB_BASE + TLB_STRIDE * slot_idx + 1),
+                false,
+            );
+            self.cached_tlb[slot_idx] =
+                Some(CachedTlb { guest, writable: is_write, loop_limit: None });
         }
         self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
         let rejoin = self.here();
@@ -1556,16 +1701,19 @@ impl Block {
     /// Changes a base by an instruction's own offset. The space around the view is enough for a whole block of these.
     fn move_base(&mut self, n: u32, base: Reg, change: i32) {
         let guest = if n == 31 { REG_SP as u32 } else { n };
-        let saved_tlb = self
-            .cached_tlb
-            .iter()
-            .enumerate()
-            .find_map(|(i, c)| c.filter(|c| c.guest == guest).map(|c| (i, c)));
+        let prev_unsafe = (self.used.unsafe_base_writes >> guest) & 1;
+        let saved_tlb: [Option<CachedTlb>; TLB_SLOTS] =
+            self.cached_tlb.map(|c| c.filter(|c| c.guest == guest));
         let to = self.result_or_sp(n);
         self.add_number(true, to, base, change);
         self.checked |= 1 << n;
-        if let Some((idx, entry)) = saved_tlb {
-            self.cached_tlb[idx] = Some(entry);
+        if prev_unsafe == 0 {
+            self.used.unsafe_base_writes &= !(1 << guest);
+        }
+        for (i, entry) in saved_tlb.into_iter().enumerate() {
+            if let Some(entry) = entry {
+                self.cached_tlb[i] = Some(entry);
+            }
         }
     }
 
@@ -2299,36 +2447,42 @@ impl Block {
             let number = (bits(word, 10, 12) << (12 * bits(word, 22, 1))) as i32;
             let a = self.x_or_sp(n);
             if !flags_wanted {
-                let saved_tlb = (wide && d == n && (d != 31 || !flags) && number < 4096)
-                    .then(|| {
-                        let guest = if n == 31 { REG_SP as u32 } else { n };
-                        self.cached_tlb
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, c)| c.filter(|c| c.guest == guest).map(|c| (i, c)))
-                    })
-                    .flatten();
+                let keep_guest = (wide && d == n && (d != 31 || !flags) && number < 4096)
+                    .then_some(if n == 31 { REG_SP as u32 } else { n });
+                let prev_unsafe = keep_guest.map(|g| (self.used.unsafe_base_writes >> g) & 1);
+                let saved_tlb: [Option<CachedTlb>; TLB_SLOTS] = match keep_guest {
+                    Some(g) => self.cached_tlb.map(|c| c.filter(|c| c.guest == g)),
+                    None => [None; TLB_SLOTS],
+                };
                 let to = if flags { self.result(d) } else { self.result_or_sp(d) };
                 self.add_number(wide, to, a, if subtract { -number } else { number });
-                if let Some((idx, entry)) = saved_tlb {
-                    self.cached_tlb[idx] = Some(entry);
+                if let (Some(g), Some(0)) = (keep_guest, prev_unsafe) {
+                    self.used.unsafe_base_writes &= !(1 << g);
+                }
+                for (i, entry) in saved_tlb.into_iter().enumerate() {
+                    if let Some(entry) = entry {
+                        self.cached_tlb[i] = Some(entry);
+                    }
                 }
             } else if subtract && d == 31 {
                 self.ri(wide, 7, a, number);
             } else {
-                let saved_tlb = (wide && d == n && d != 31 && number < 4096)
-                    .then(|| {
-                        self.cached_tlb
-                            .iter()
-                            .enumerate()
-                            .find_map(|(i, c)| c.filter(|c| c.guest == n).map(|c| (i, c)))
-                    })
-                    .flatten();
+                let keep_guest = (wide && d == n && d != 31 && number < 4096).then_some(n);
+                let prev_unsafe = keep_guest.map(|g| (self.used.unsafe_base_writes >> g) & 1);
+                let saved_tlb: [Option<CachedTlb>; TLB_SLOTS] = match keep_guest {
+                    Some(g) => self.cached_tlb.map(|c| c.filter(|c| c.guest == g)),
+                    None => [None; TLB_SLOTS],
+                };
                 let to = self.result(d);
                 self.mov(true, to, a);
                 self.ri(wide, if subtract { 5 } else { 0 }, to, number);
-                if let Some((idx, entry)) = saved_tlb {
-                    self.cached_tlb[idx] = Some(entry);
+                if let (Some(g), Some(0)) = (keep_guest, prev_unsafe) {
+                    self.used.unsafe_base_writes &= !(1 << g);
+                }
+                for (i, entry) in saved_tlb.into_iter().enumerate() {
+                    if let Some(entry) = entry {
+                        self.cached_tlb[i] = Some(entry);
+                    }
                 }
             }
         } else {
