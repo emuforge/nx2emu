@@ -9,6 +9,30 @@
 // that change nothing are here for both ways (`FrontState::fast_skip_mask`).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Default)]
+struct FastU32Hasher(u64);
+
+impl Hasher for FastU32Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastU32Hasher>>;
+type FastSet<K> = HashSet<K, BuildHasherDefault<FastU32Hasher>>;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -60,7 +84,7 @@ pub(crate) struct Macros {
     pub positions: Vec<u32>,
     /// Cached static effect analysis per macro start (valid for `effects_generation`).
     effects_generation: u64,
-    effects_cache: HashMap<u32, MacroEffects>,
+    effects_cache: FastMap<u32, MacroEffects>,
     /// Direct-indexed per-entry back-offload cache (`entry = (method - 0xe00) >> 1`), valid when
     /// `back_slots_generation == generation`. Eliminates per-call SipHash + binary search.
     back_slots: Box<[BackMacroSlot; STARTS]>,
@@ -68,9 +92,9 @@ pub(crate) struct Macros {
     /// Whether any back-eligible macro has been offloaded (avoids atomic load when false).
     has_any_back_macro: bool,
     /// Macro starts demoted to front-only after escaping their analyzed write set on the back.
-    back_demoted: HashSet<u32>,
+    back_demoted: FastSet<u32>,
     /// Escape flags for back-eligible macros (`start` -> `escaped`).
-    back_escaped: HashMap<u32, Arc<AtomicBool>>,
+    back_escaped: FastMap<u32, Arc<AtomicBool>>,
     /// Counter bumped on the back whenever any back-executed macro escapes its analyzed write set.
     back_escapes: Arc<AtomicU64>,
     back_escapes_seen: u64,
@@ -92,12 +116,12 @@ impl Default for Macros {
             next: 0,
             positions: vec![0; STARTS],
             effects_generation: u64::MAX,
-            effects_cache: HashMap::new(),
+            effects_cache: FastMap::default(),
             back_slots: Box::new(std::array::from_fn(|_| BackMacroSlot::Unanalyzed)),
             back_slots_generation: u64::MAX,
             has_any_back_macro: false,
-            back_demoted: HashSet::new(),
-            back_escaped: HashMap::new(),
+            back_demoted: FastSet::default(),
+            back_escaped: FastMap::default(),
             back_escapes: Arc::new(AtomicU64::new(0)),
             back_escapes_seen: 0,
             back_code_generation: u64::MAX,

@@ -214,23 +214,29 @@ impl BackState {
                     call(&mut self);
                 }
             }
-            let unlanded = self
-                .view
-                .has_unlanded_fences()
-                .unwrap_or_else(|| self.gpu.shared.renderer.has_pending_fences());
-            if unlanded {
-                self.gpu.shared.renderer.release_fences(false);
-                let still_unlanded = self
+            let check_fences =
+                !batch_open || !self.lists.is_empty() || (batches_since_tell & 3) == 0;
+            if check_fences {
+                let unlanded = self
                     .view
                     .has_unlanded_fences()
                     .unwrap_or_else(|| self.gpu.shared.renderer.has_pending_fences());
-                if !still_unlanded {
+                if unlanded {
+                    self.gpu.shared.renderer.release_fences(false);
+                    let still_unlanded = self
+                        .view
+                        .has_unlanded_fences()
+                        .unwrap_or_else(|| self.gpu.shared.renderer.has_pending_fences());
+                    if !still_unlanded {
+                        ring.mark_fences_landed();
+                    }
+                } else {
                     ring.mark_fences_landed();
                 }
-            } else {
-                ring.mark_fences_landed();
             }
-            self.read_lists();
+            if !self.lists.is_empty() {
+                self.read_lists();
+            }
             if batches_since_tell >= 256 {
                 self.tell();
                 batches_since_tell = 0;

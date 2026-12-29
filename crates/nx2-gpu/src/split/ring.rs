@@ -17,18 +17,18 @@ use crate::memory_manager::DAddr;
 use crate::renderer::Dirty;
 
 /// `PublishEvery`: approximate 8-byte ring words that go over together while the back is busy
-/// (matches upstream `GpuSplit::PublishEvery = 64` words: ~32 methods, ~64 state writes, or ~128 CB
-/// words for low compute/list-copy/semaphore latency).
-const PUBLISH_EVERY_WORDS: usize = 64;
+/// (ramps from `AFTER_WAIT_WORDS = 8` up to `256` under sustained bursts to cut per-batch ring
+/// lock, `SeqCst`, and `BackState::run` overhead while keeping idle wakeups at 8 words).
+const PUBLISH_EVERY_WORDS: usize = 256;
 /// `PublishAfterWait`: words published immediately when the back is idle or right after a wait
 /// (matches upstream `GpuSplit::PublishAfterWait = 8`).
 const AFTER_WAIT_WORDS: usize = 8;
 /// Initial entry vector capacity per batch.
-const INITIAL_BATCH_ENTRIES: usize = 32;
+const INITIAL_BATCH_ENTRIES: usize = 64;
 /// Max state writes per batch before publishing.
-const STATE_WRITES_PUBLISH: usize = 128;
+const STATE_WRITES_PUBLISH: usize = 256;
 /// Max CB words per batch before publishing.
-const CB_WORDS_PUBLISH: usize = 128;
+const CB_WORDS_PUBLISH: usize = 256;
 /// Power-of-two number of batch slots in the SPSC ring (2048 slots x 64..256 entries gives
 /// ample burst headroom so `graphics` does not stall in `hand_over` while `draws` catches up,
 /// matching upstream 8 MiB ring).

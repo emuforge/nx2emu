@@ -12,6 +12,7 @@
 #![allow(missing_docs, reason = "the names are those of the C++ file")]
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -43,6 +44,29 @@ pub const fn matches(operation: u32, value: u32, current: u32) -> bool {
     }
 }
 
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastU64Hasher>>;
+type FastHashSet<K> = HashSet<K, BuildHasherDefault<FastU64Hasher>>;
+
 #[derive(Clone, Copy)]
 struct Word {
     value: u32,
@@ -51,9 +75,9 @@ struct Word {
 
 #[derive(Default)]
 struct MirrorShadow {
-    direct_words: HashSet<u64>,
-    direct_gpu_words: HashSet<GPUVAddr>,
-    words: HashMap<u64, Word>,
+    direct_words: FastHashSet<u64>,
+    direct_gpu_words: FastHashSet<GPUVAddr>,
+    words: FastHashMap<u64, Word>,
 }
 
 struct Slot {
@@ -81,13 +105,13 @@ struct Slot {
 /// writes keep getting guest memory writes. Keyed by device word address.
 pub struct Semaphores {
     /// Where regions start.
-    regions: Mutex<HashSet<GPUVAddr>>,
+    regions: Mutex<FastHashSet<GPUVAddr>>,
     shadow: Mutex<MirrorShadow>,
     has_direct_gpu_words: AtomicBool,
     waiters: Mutex<Vec<Slot>>,
     /// Releases that the back of the split gave to the card and that are not in memory yet, by the word's address: the last
     /// value, and how many there are.
-    promises: Mutex<HashMap<DAddr, (u32, u32)>>,
+    promises: Mutex<FastHashMap<DAddr, (u32, u32)>>,
     /// Wakes the thread with the channels.
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// It was woken, and did not look yet.
