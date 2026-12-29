@@ -101,6 +101,25 @@ impl PhysicalMemory {
         found == data
     }
 
+    /// Whether `size` bytes at `address` are all zero. This is the graphics processor's side: it is not tracked.
+    #[must_use]
+    pub fn is_zero(&self, address: PAddr, size: usize) -> bool {
+        let mut all_zero = true;
+        self.each_part(address, size, |page, offset, range| {
+            if !all_zero {
+                return;
+            }
+            if let Some(page) = page {
+                let mut buf = [0u8; PAGE_SIZE as usize];
+                read_page(page, offset, &mut buf[..range.len()]);
+                if buf[..range.len()].iter().any(|&b| b != 0) {
+                    all_zero = false;
+                }
+            }
+        });
+        all_zero
+    }
+
     /// Writes `data` to guest memory only if it differs from what is already there. Returns `true`
     /// if guest memory was modified. This is the graphics processor's side: it is not tracked.
     pub fn copy_in_if_changed(&self, address: PAddr, data: &[u8]) -> bool {

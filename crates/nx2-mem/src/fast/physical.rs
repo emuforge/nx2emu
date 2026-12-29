@@ -85,6 +85,13 @@ impl PhysicalMemory {
         self.0.shared.matches(address.0, data)
     }
 
+    /// Whether `size` bytes at `address` are all zero. This is the graphics processor's side: it is not tracked.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self, address: PAddr, size: usize) -> bool {
+        self.0.shared.is_zero(address.0, size)
+    }
+
     /// Writes `data` to guest memory only if it differs from what is already there. Returns `true`
     /// if guest memory was modified. This is the graphics processor's side: it is not tracked.
     #[inline]

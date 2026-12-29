@@ -650,6 +650,29 @@ impl DeviceRanges {
         }
         true
     }
+
+    /// Whether `size` bytes at `address` are all zero in guest memory.
+    #[must_use]
+    pub fn is_zero(&self, physical: &PhysicalMemory, address: u64, size: u64) -> bool {
+        let mut done = 0;
+        while done < size {
+            let (place, bytes) = self.find(address + done, size - done);
+            match place {
+                Some(place) => {
+                    if !physical.is_zero(place, bytes as usize) {
+                        return false;
+                    }
+                }
+                None => {
+                    if !self.is_unbacked(address + done, bytes) {
+                        return false;
+                    }
+                }
+            }
+            done += bytes;
+        }
+        true
+    }
 }
 
 /// `ReportUnmappedRead`, and the same for a write.

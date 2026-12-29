@@ -310,6 +310,32 @@ impl Shared {
         }
     }
 
+    /// Whether `size` bytes at `offset` are all zero.
+    #[inline]
+    pub fn is_zero(&self, offset: u64, size: usize) -> bool {
+        let at = self.at(offset, size);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `at` has `size` valid bytes of guest memory.
+        return unsafe {
+            let mut buf = [0u8; 4096];
+            let mut done = 0;
+            while done < size {
+                let chunk = (size - done).min(buf.len());
+                aarch64::copy_out(at.add(done), &mut buf[..chunk]);
+                if buf[..chunk].iter().any(|&b| b != 0) {
+                    return false;
+                }
+                done += chunk;
+            }
+            true
+        };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `at` has `size` valid bytes of guest memory.
+        unsafe {
+            is_zero_guest(at, size)
+        }
+    }
+
     /// Writes `data` only if guest memory does not already hold it. Returns `true` if modified.
     #[inline]
     pub fn copy_in_if_changed(&self, offset: u64, data: &[u8]) -> bool {
@@ -1089,6 +1115,231 @@ unsafe fn matches_aligned_avx2(mut g: *const u8, mut h: *const u8, mut rem: usiz
     }
     // SAFETY: `rem < 16` bytes remain readable at `g` and `h`.
     unsafe { matches_small(g, h, rem) }
+}
+
+/// Checks whether up to 15 bytes of guest memory at `at` are all zero.
+///
+/// # Safety
+/// `count < 16` and `count` bytes can be read at `at`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn is_zero_small(mut at: *const u8, mut count: usize) -> bool {
+    if count >= 8 {
+        // SAFETY: `count >= 8`, so 8 bytes are readable at `at`.
+        if unsafe { load_word(at) } != 0 {
+            return false;
+        }
+        // SAFETY: advancing by 8 stays within `count`.
+        unsafe {
+            at = at.add(8);
+        }
+        count -= 8;
+    }
+    if count == 0 {
+        return true;
+    }
+    let mut tmp = [0u8; 8];
+    // SAFETY: `count < 8`, so `tmp` has room and `at` has `count` bytes.
+    unsafe { copy_part(at, tmp.as_mut_ptr(), count) };
+    tmp[..count].iter().all(|&b| b == 0)
+}
+
+/// Checks whether `rem` bytes starting at 16-byte-aligned guest pointer `g` are all zero using AVX2.
+///
+/// # Safety
+/// `g` is 16-byte aligned in guest memory, `rem` bytes are readable at `g`, and the CPU supports AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn is_zero_aligned_avx2(mut g: *const u8, mut rem: usize) -> bool {
+    if (g as usize) & 16 != 0 && rem >= 16 {
+        let nz: u8;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 16`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vptest {a}, {a}",
+                "setne {nz}",
+                a = out(xmm_reg) _,
+                nz = out(reg_byte) nz,
+                g = in(reg) g,
+                options(nostack)
+            );
+            g = g.add(16);
+        }
+        if nz != 0 {
+            return false;
+        }
+        rem -= 16;
+    }
+    while rem >= 128 {
+        let nz: u8;
+        // SAFETY: `g` is 32-byte aligned in guest memory and `rem >= 128`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vmovdqa {b}, [{g} + 32]",
+                "vpor {a}, {a}, {b}",
+                "vmovdqa {c}, [{g} + 64]",
+                "vmovdqa {d}, [{g} + 96]",
+                "vpor {c}, {c}, {d}",
+                "vpor {a}, {a}, {c}",
+                "vptest {a}, {a}",
+                "setne {nz}",
+                a = out(ymm_reg) _,
+                b = out(ymm_reg) _,
+                c = out(ymm_reg) _,
+                d = out(ymm_reg) _,
+                nz = out(reg_byte) nz,
+                g = in(reg) g,
+                options(nostack)
+            );
+            g = g.add(128);
+        }
+        if nz != 0 {
+            // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+            unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
+            return false;
+        }
+        rem -= 128;
+    }
+    while rem >= 32 {
+        let nz: u8;
+        // SAFETY: `g` is 32-byte aligned and `rem >= 32`.
+        unsafe {
+            asm!(
+                "vmovdqa {a}, [{g}]",
+                "vptest {a}, {a}",
+                "setne {nz}",
+                a = out(ymm_reg) _,
+                nz = out(reg_byte) nz,
+                g = in(reg) g,
+                options(nostack)
+            );
+            g = g.add(32);
+        }
+        if nz != 0 {
+            // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+            unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
+            return false;
+        }
+        rem -= 32;
+    }
+    // SAFETY: clear upper YMM state before returning to legacy SSE callers.
+    unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
+    while rem >= 16 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 16`.
+        unsafe {
+            asm!(
+                "pxor {z}, {z}",
+                "movdqa {a}, [{g}]",
+                "pcmpeqb {a}, {z}",
+                "pmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                z = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(16);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 16;
+    }
+    // SAFETY: `rem < 16` bytes remain readable at `g`.
+    unsafe { is_zero_small(g, rem) }
+}
+
+/// Checks whether `len` bytes of guest memory at `at` are all zero using SIMD loads.
+///
+/// # Safety
+/// `at` has `len` valid bytes of guest memory.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn is_zero_guest(at: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if len >= 8 {
+        // SAFETY: `len >= 8`, so 8 bytes are readable at `at`.
+        if unsafe { load_word(at) } != 0 {
+            return false;
+        }
+        if len == 8 {
+            return true;
+        }
+    }
+    if len < 16 {
+        // SAFETY: `len < 16` bytes are readable at `at`.
+        return unsafe { is_zero_small(at, len) };
+    }
+    let head = (at as usize).wrapping_neg() & 15;
+    if head != 0 {
+        // SAFETY: `head < 16 <= len`.
+        if !unsafe { is_zero_small(at, head) } {
+            return false;
+        }
+    }
+    // SAFETY: `head <= len`, and `g` is now 16-byte aligned.
+    let mut g = unsafe { at.add(head) };
+    let mut rem = len - head;
+    if rem >= 128 && has_avx2() {
+        // SAFETY: `g` is 16-byte aligned, `rem` bytes are valid, and AVX2 is supported.
+        return unsafe { is_zero_aligned_avx2(g, rem) };
+    }
+    while rem >= 64 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 64`.
+        unsafe {
+            asm!(
+                "pxor {z}, {z}",
+                "movdqa {a}, [{g}]",
+                "por {a}, [{g} + 16]",
+                "movdqa {b}, [{g} + 32]",
+                "por {b}, [{g} + 48]",
+                "por {a}, {b}",
+                "pcmpeqb {a}, {z}",
+                "pmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                b = out(xmm_reg) _,
+                z = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(64);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 64;
+    }
+    while rem >= 16 {
+        let mask: u32;
+        // SAFETY: `g` is 16-byte aligned and `rem >= 16`.
+        unsafe {
+            asm!(
+                "pxor {z}, {z}",
+                "movdqa {a}, [{g}]",
+                "pcmpeqb {a}, {z}",
+                "pmovmskb {mask:e}, {a}",
+                a = out(xmm_reg) _,
+                z = out(xmm_reg) _,
+                mask = out(reg) mask,
+                g = in(reg) g,
+                options(nostack, preserves_flags)
+            );
+            g = g.add(16);
+        }
+        if mask != 0xffff {
+            return false;
+        }
+        rem -= 16;
+    }
+    // SAFETY: `rem < 16` bytes remain readable at `g`.
+    unsafe { is_zero_small(g, rem) }
 }
 
 /// Compares `data` against guest memory at `at`, and writes `data` only if it differs.
@@ -1967,6 +2218,22 @@ mod tests {
                         src[flip] ^= 0xFF;
                         assert!(shared.copy_in_if_changed(offset, &src));
                     }
+                }
+                shared.fill(offset, size as u64, 0);
+                assert!(
+                    shared.is_zero(offset, size),
+                    "is_zero false on zeroed off={offset} size={size}"
+                );
+                if size > 0 {
+                    for pos in [0, size / 2, size - 1] {
+                        shared.store::<u8>(offset + pos as u64, 1);
+                        assert!(
+                            !shared.is_zero(offset, size),
+                            "is_zero missed non-zero byte off={offset} size={size} pos={pos}"
+                        );
+                        shared.store::<u8>(offset + pos as u64, 0);
+                    }
+                    assert!(shared.is_zero(offset, size));
                 }
             }
         }

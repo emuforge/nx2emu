@@ -5174,9 +5174,26 @@ impl RasterizerVulkan {
                             as u64
                             == size
                     {
-                        self.unlent_stats.lent_clears += 1;
-                        self.unlent_stats.clear_lend_reasons[3] += 1;
-                        return false;
+                        // If no buffer overlaps the render target and its guest memory is already
+                        // all zero, `zero_buffers_under_clear` is an exact no-op, so we can unlend
+                        // the clear without draining `GPURender`.
+                        let mut already_clean_zero = true;
+                        for (device, bytes) in channel
+                            .gpu_memory
+                            .get_submapped_device_range(rt.address(), size as usize)
+                        {
+                            if self.buffer_cache.is_region_registered(device, bytes)
+                                || !self.device_memory.is_range_zero(device, bytes)
+                            {
+                                already_clean_zero = false;
+                                break;
+                            }
+                        }
+                        if !already_clean_zero {
+                            self.unlent_stats.lent_clears += 1;
+                            self.unlent_stats.clear_lend_reasons[3] += 1;
+                            return false;
+                        }
                     }
                 }
             }

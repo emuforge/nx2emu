@@ -210,6 +210,14 @@ impl MaxwellDeviceMemoryManager {
                 && self.memory.ranges.is_unbacked(addr, size as u64)
     }
 
+    /// Whether every byte in `[addr .. addr + size)` currently reads as zero.
+    #[must_use]
+    pub fn is_range_zero(&self, addr: DAddr, size: usize) -> bool {
+        size == 0
+            || addr.checked_add(size as u64).is_some_and(|end| end <= DEVICE_SPACE)
+                && self.memory.ranges.is_zero(&self.memory.physical, addr, size as u64)
+    }
+
     /// Traps the guest's next read of these pages, to learn which GPU writes the CPU reads.
     pub fn arm_read_traps(&self, addr: DAddr, size: usize) {
         let mut done = 0;
