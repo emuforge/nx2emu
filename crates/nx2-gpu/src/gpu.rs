@@ -263,12 +263,29 @@ impl SpaceMap {
 }
 
 /// Packs per-register metadata for `StateBlock` ring entries:
-/// `method (0..12) | watched (bit 12) | in_default_key_mask (bit 13) | d0 (16..24) | d1 (24..32)`.
+/// `method (0..12) | watched (bit 12) | in_key_mask (bit 13) | d0 (16..24) | d1 (24..32)`.
 #[inline]
 pub(crate) const fn pack_state_meta(method: usize, d0: u8, d1: u8) -> u32 {
     let m = (method as u32) & 0xfff;
     let watched = if crate::nx2_render_view::watched(m) { 1u32 << 12 } else { 0 };
     let is_key = if crate::nx2_render_view::in_default_key_mask(m) { 1u32 << 13 } else { 0 };
+    m | watched | is_key | ((d0 as u32) << 16) | ((d1 as u32) << 24)
+}
+
+/// Packs per-register metadata using an explicit renderer `key_mask` (e.g. Vulkan's `vulkan_key_mask`)
+/// so `maxwell_3d_store_state_registers` can take the zero-table-load `note_prepacked_into` path.
+#[inline]
+pub(crate) const fn pack_state_meta_with_key(
+    method: usize,
+    d0: u8,
+    d1: u8,
+    key_mask: &crate::nx2_render_view::KeyMaskArray,
+) -> u32 {
+    let m = (method as u32) & 0xfff;
+    let watched = if crate::nx2_render_view::watched(m) { 1u32 << 12 } else { 0 };
+    let word = method >> 6;
+    let in_key = word < key_mask.len() && ((key_mask[word] >> (method & 63)) & 1) != 0;
+    let is_key = if in_key { 1u32 << 13 } else { 0 };
     m | watched | is_key | ((d0 as u32) << 16) | ((d1 as u32) << 24)
 }
 
@@ -314,6 +331,8 @@ pub struct Shared {
     /// `maxwell_3d_store_state_registers` needs zero `dirty.tables`/`WATCH_MASK`/`key_mask` loads.
     pub(crate) state_pack_meta: Box<[u32; MACRO_REGISTERS_START]>,
     pub(crate) dirty_tables_synced: bool,
+    /// Custom renderer `key_mask` synced into the front's `state_pack_meta` bit 13 (set on back).
+    pub(crate) prepacked_key_mask: Option<crate::nx2_render_view::KeyMaskArray>,
     /// Writes that the renderer's caches were not told of yet, by address space.
     pub(crate) caching: CachingMap,
     /// The channel that the renderer was told of last.
@@ -751,6 +770,7 @@ impl Gpu {
             front_threed_flags: Box::new(split::front_threed_flags_table()),
             state_pack_meta,
             dirty_tables_synced: false,
+            prepacked_key_mask: None,
             caching: CachingMap::default(),
             bound_channel: None,
             busy: false,

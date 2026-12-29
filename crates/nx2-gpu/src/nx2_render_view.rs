@@ -418,6 +418,19 @@ impl Writes {
 
     #[must_use]
     #[inline]
+    pub const fn key_mask(&self) -> KeyMaskArray {
+        self.key_mask
+    }
+
+    /// Marks `self.key_mask` as matching the pre-packed bit 13 of `state_pack_meta`, allowing
+    /// `maxwell_3d_store_state_registers` to use the zero-table-load [`Self::note_prepacked_into`] path.
+    #[inline]
+    pub const fn mark_key_mask_prepacked(&mut self) {
+        self.custom_key_mask = false;
+    }
+
+    #[must_use]
+    #[inline]
     pub const fn has_custom_key_mask(&self) -> bool {
         self.custom_key_mask
     }
@@ -437,8 +450,8 @@ impl Writes {
         }
     }
 
-    /// Zero-table-load fast path for `maxwell_3d_store_state_registers` when `custom_key_mask` is
-    /// false: `watched` and `is_key` are pre-packed (`0` or `1`) in the ring entry metadata.
+    /// Zero-table-load fast path for `maxwell_3d_store_state_registers` when `key_mask` is
+    /// pre-packed in bit 13 of `state_pack_meta`. Skips `self.dirty[word]` RMW on unwatched regs.
     #[inline(always)]
     pub fn note_prepacked_into(
         &mut self,
@@ -448,12 +461,15 @@ impl Writes {
         words_mask: &mut u64,
         key: &mut u64,
     ) {
+        if watched == 0 {
+            return;
+        }
         let word = index >> 6;
         if word >= MASK_WORDS {
             return;
         }
-        self.dirty[word] |= watched << (index & 63);
-        *words_mask |= watched << word;
+        self.dirty[word] |= 1_u64 << (index & 63);
+        *words_mask |= 1_u64 << word;
         *key |= is_key;
     }
 

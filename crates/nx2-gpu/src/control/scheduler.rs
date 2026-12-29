@@ -84,13 +84,37 @@ impl Gpu {
         channel.dma_pusher.suspensions = suspensions;
         if let Some(split) = &mut self.shared.split {
             if !self.shared.dirty_tables_synced {
-                if let Some(Some(tables)) = split.ring.run(move |back| {
+                if let Some(Some((tables, key_mask))) = split.ring.run(move |back| {
                     back.gpu.open(id, space);
-                    back.gpu.channels.get(&id).map(|c| c.engines.maxwell_3d.dirty.tables.clone())
+                    let res = back.gpu.channels.get(&id).map(|c| {
+                        let key_mask = c
+                            .engines
+                            .maxwell_3d
+                            .render_view_writes
+                            .as_deref()
+                            .map(crate::nx2_render_view::Writes::key_mask);
+                        (c.engines.maxwell_3d.dirty.tables.clone(), key_mask)
+                    });
+                    if let Some((_, Some(km))) = &res {
+                        back.gpu.shared.prepacked_key_mask = Some(*km);
+                        if let Some(c) = back.gpu.channels.get_mut(&id)
+                            && let Some(w) = c.engines.maxwell_3d.render_view_writes.as_deref_mut()
+                        {
+                            w.mark_key_mask_prepacked();
+                        }
+                    }
+                    res
                 }) {
                     for i in 0..crate::engines::maxwell_3d::NUM_REGS {
-                        self.shared.state_pack_meta[i] =
-                            crate::gpu::pack_state_meta(i, tables[0][i], tables[1][i]);
+                        self.shared.state_pack_meta[i] = match &key_mask {
+                            Some(km) => crate::gpu::pack_state_meta_with_key(
+                                i,
+                                tables[0][i],
+                                tables[1][i],
+                                km,
+                            ),
+                            None => crate::gpu::pack_state_meta(i, tables[0][i], tables[1][i]),
+                        };
                     }
                     channel.engines.maxwell_3d.dirty.tables = tables;
                     self.shared.dirty_tables_synced = true;

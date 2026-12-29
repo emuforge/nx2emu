@@ -440,6 +440,12 @@ impl Context<'_> {
         let shadow = maxwell_3d.shadow_state.reg_array_fixed_mut();
         let track_shadow =
             matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+        if let Some(rv) = maxwell_3d.render_view_writes.as_deref_mut()
+            && rv.has_custom_key_mask()
+            && self.shared.prepacked_key_mask == Some(rv.key_mask())
+        {
+            rv.mark_key_mask_prepacked();
+        }
         // The upstream reference `StoreStateRegisters` (`maxwell_3d.cpp:990-1065`): the front already filtered
         // unchanged writes and accumulated unique dirty flag bits into `dirty_bits`, so the back
         // stores registers straight through without per-register reads or `flags[]` writes.
