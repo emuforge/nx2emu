@@ -228,6 +228,9 @@ impl Core {
             }
             EXIT_FAULT | EXIT_ATOMIC | EXIT_SOFT_FAULT => {
                 self.counts.faults.fetch_add(1, Relaxed);
+                let bucket =
+                    if (exit & 0xff) == EXIT_SOFT_FAULT { (number as usize).min(4) } else { 0 };
+                self.counts.soft_faults[bucket].fetch_add(1, Relaxed);
                 Back::Fault
             }
             other => unreachable!("generated code does not return {other}"),
@@ -403,5 +406,69 @@ mod tests {
         );
         assert_eq!(ctx.x[1], 0x1122_3344_5566_7788);
         assert_eq!(ctx.x[2], 0x99aa_bbcc_ddee_ff00);
+    }
+
+    #[test]
+    fn jit_cross_page_contiguous_avoids_faults_and_non_contiguous_falls_back() {
+        struct ZeroClock;
+        impl Clock for ZeroClock {
+            fn ticks(&self) -> u64 {
+                0
+            }
+            fn unix_seconds(&self) -> i64 {
+                0
+            }
+        }
+
+        let phys = PhysicalMemory::new(PAGE_SIZE * 6);
+        let space = AddressSpace::new(phys.clone(), 39);
+        let code_va = VAddr(0x1_0000);
+        // Contiguous physical pages: va 0x2_0000..0x2_2000 -> pa 0x1000..0x3000.
+        let contig_va = VAddr(0x2_0000);
+        // Non-contiguous physical pages: va 0x3_0000 -> pa 0x4000, va 0x3_1000 -> pa 0x3000.
+        let split_va = VAddr(0x3_0000);
+        let rw = Permission { read: true, write: true, execute: false };
+        space
+            .map(
+                code_va,
+                PAddr(0),
+                PAGE_SIZE,
+                Permission { read: true, write: false, execute: true },
+            )
+            .unwrap();
+        space.map(contig_va, PAddr(PAGE_SIZE), PAGE_SIZE * 2, rw).unwrap();
+        space.map(split_va, PAddr(PAGE_SIZE * 4), PAGE_SIZE, rw).unwrap();
+        space.map(VAddr(split_va.0 + PAGE_SIZE), PAddr(PAGE_SIZE * 3), PAGE_SIZE, rw).unwrap();
+
+        // STP X1, X2, [X0]; LDP X3, X4, [X0]; SVC #0
+        phys.write(PAddr(0), 0xa900_0801_u32);
+        phys.write(PAddr(4), 0xa940_1003_u32);
+        phys.write(PAddr(8), 0xd400_0001_u32);
+
+        let jit = Jit::new(Options::default()).expect("x86-64 linux jit supported");
+        let counts = jit.counts();
+        let mut core = jit.core(&space, Arc::new(ZeroClock));
+
+        // 1. Contiguous cross-4K-page STP + LDP at 0x2_0ff8 must incur ZERO soft faults.
+        let mut ctx = ThreadContext { pc: code_va.0, ..ThreadContext::default() };
+        ctx.x[0] = contig_va.0 + PAGE_SIZE - 8;
+        ctx.x[1] = 0xdead_beef_cafe_babe;
+        ctx.x[2] = 0x0123_4567_89ab_cdef;
+        assert_eq!(core.run(&mut ctx, 20), Exit::Svc(0));
+        assert_eq!(ctx.x[3], 0xdead_beef_cafe_babe);
+        assert_eq!(ctx.x[4], 0x0123_4567_89ab_cdef);
+        assert_eq!(counts.faults(), 0, "contiguous cross-page access should not fault");
+
+        // 2. Non-contiguous cross-4K-page STP + LDP at 0x3_0ff8 must fall back cleanly.
+        ctx.pc = code_va.0;
+        ctx.x[0] = split_va.0 + PAGE_SIZE - 8;
+        ctx.x[1] = 0x1111_2222_3333_4444;
+        ctx.x[2] = 0x5555_6666_7777_8888;
+        ctx.x[3] = 0;
+        ctx.x[4] = 0;
+        assert_eq!(core.run(&mut ctx, 20), Exit::Svc(0));
+        assert_eq!(ctx.x[3], 0x1111_2222_3333_4444);
+        assert_eq!(ctx.x[4], 0x5555_6666_7777_8888);
+        assert_eq!(counts.faults(), 2, "non-contiguous cross-page STP + LDP must fault");
     }
 }

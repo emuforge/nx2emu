@@ -95,6 +95,7 @@ impl Jit {
                 .collect(),
             instructions: AtomicU64::new(0),
             faults: AtomicU64::new(0),
+            soft_faults: std::array::from_fn(|_| AtomicU64::new(0)),
             checked: AtomicU64::new(0),
             blocks: Arc::default(),
         };
@@ -175,6 +176,8 @@ pub struct Counts {
     interpreted: Box<[AtomicU64]>,
     instructions: AtomicU64,
     faults: AtomicU64,
+    /// Breakdown of soft/hard faults: `[0=hw_or_atomic, 1=range_tbi, 2=cross_page, 3=read_perm, 4=write_perm]`.
+    soft_faults: [AtomicU64; 5],
     checked: AtomicU64,
     blocks: Arc<AtomicU64>,
 }
@@ -227,9 +230,14 @@ impl fmt::Display for Counts {
         let sum: u64 = interpreted.iter().map(|(_, count)| count).sum();
         writeln!(
             f,
-            "{} blocks, {} faults, {} checked",
+            "{} blocks, {} faults (hw/at={}, range={}, cross={}, rd_perm={}, wr_perm={}), {} checked",
             self.blocks(),
             self.faults(),
+            self.soft_faults[0].load(Relaxed),
+            self.soft_faults[1].load(Relaxed),
+            self.soft_faults[2].load(Relaxed),
+            self.soft_faults[3].load(Relaxed),
+            self.soft_faults[4].load(Relaxed),
             self.checked()
         )?;
         let all = self.instructions();

@@ -524,7 +524,11 @@ struct TlbRefill {
 
 /// A software-TLB miss stub placed in the cold `far` section of a block.
 struct SoftMiss {
-    from: Vec<i64>,
+    from_range: i64,
+    from_cross: Option<i64>,
+    from_perm: i64,
+    rejoin: i64,
+    is_write: bool,
     held: Registers,
     flags: Flags,
     pc: u64,
@@ -1098,12 +1102,12 @@ impl Block {
                     Address { base: refill.ea_base, index: None, offset: refill.offset },
                 );
             }
-            let mut far_from = Vec::with_capacity(3);
+            let mut from_cross: Option<i64> = None;
             self.mov(true, RDX, RCX);
             self.shift(true, 5, RDX, 12);
             self.ri(true, 7, RDX, 1 << (ADDRESS_BITS - 12));
             self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE miss
-            far_from.push(self.code.len());
+            let from_range = self.code.len() as i64;
             if refill.span > 1 {
                 self.lea(
                     false,
@@ -1113,7 +1117,7 @@ impl Block {
                 self.rr(false, 0x33, RAX, RCX);
                 self.code.extend([0xa9, 0x00, 0x10, 0x00, 0x00]); // TEST EAX, 0x1000
                 self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNZ miss
-                far_from.push(self.code.len());
+                from_cross = Some(self.code.len() as i64);
             }
             self.rm(0, true, 0x8b, RAX, Self::table(WORD_FAST_TABLE), false);
             self.rm(
@@ -1124,17 +1128,17 @@ impl Block {
                 Address { base: RAX, index: Some((RDX, 3)), offset: 0 },
                 false,
             );
-            if refill.is_write {
+            let from_perm = if refill.is_write {
                 self.opcode(0, true, 0x0fba, 0, 0, RAX, false);
                 self.byte(0xe0 | RAX);
                 self.byte(nx2_mem::TABLE_FAST_WRITE_BIT as u8);
                 self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JNC miss
-                far_from.push(self.code.len());
+                self.code.len() as i64
             } else {
                 self.rr(true, 0x85, RAX, RAX);
                 self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS miss
-                far_from.push(self.code.len());
-            }
+                self.code.len() as i64
+            };
             self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false);
             if refill.update_slot {
                 self.shift(true, 4, RDX, 12); // SHL RDX, 12 -> vbase = ea & !0xfff
@@ -1159,24 +1163,67 @@ impl Block {
             self.rr(true, 0x0b, RCX, RAX);
             self.byte(0xe9); // JMP rejoin
             self.distance(refill.rejoin);
-            let miss_here = self.code.len();
-            for f in far_from {
-                let d = (miss_here - f) as i32;
-                self.asm.code[f - 4..f].copy_from_slice(&d.to_le_bytes());
+            let perm_reason = if refill.is_write { 4u64 } else { 3u64 };
+            let mut jmp_common = Vec::with_capacity(2);
+            let patch_far = |code: &mut Vec<u8>, from: i64| {
+                let f = from as usize;
+                let d = (code.len() - f) as i32;
+                code[f - 4..f].copy_from_slice(&d.to_le_bytes());
+            };
+            patch_far(&mut self.asm.code, from_range);
+            self.number(RAX, EXIT_SOFT_FAULT | (1 << 8));
+            self.code.extend([0xe9, 0, 0, 0, 0]);
+            jmp_common.push(self.code.len());
+            if let Some(fc) = from_cross {
+                patch_far(&mut self.asm.code, fc);
+                self.emit_cross_page_fast_path(refill.is_write, refill.rejoin);
+                self.number(RAX, EXIT_SOFT_FAULT | (2 << 8));
+                self.code.extend([0xe9, 0, 0, 0, 0]);
+                jmp_common.push(self.code.len());
+            }
+            patch_far(&mut self.asm.code, from_perm);
+            self.number(RAX, EXIT_SOFT_FAULT | (perm_reason << 8));
+            let common_here = self.code.len();
+            for j in jmp_common {
+                let d = (common_here - j) as i32;
+                self.asm.code[j - 4..j].copy_from_slice(&d.to_le_bytes());
             }
             (self.held, self.flags) = (refill.held, refill.flags);
             self.flush();
             self.give_back(refill.left);
-            self.leave(refill.pc, EXIT_SOFT_FAULT);
+            self.number(RCX, refill.pc);
+            self.store_pc(RCX);
+            self.byte(0xe9); // JMP back
+            self.distance(self.around.back);
         }
         for miss in std::mem::take(&mut self.soft_misses) {
-            for from in miss.from {
-                self.arrive(from);
+            let perm_reason = if miss.is_write { 4u64 } else { 3u64 };
+            let mut jmp_common = Vec::with_capacity(2);
+            self.arrive(miss.from_range);
+            self.number(RAX, EXIT_SOFT_FAULT | (1 << 8));
+            self.code.extend([0xe9, 0, 0, 0, 0]);
+            jmp_common.push(self.code.len());
+            if let Some(fc) = miss.from_cross {
+                self.arrive(fc);
+                self.emit_cross_page_fast_path(miss.is_write, miss.rejoin);
+                self.number(RAX, EXIT_SOFT_FAULT | (2 << 8));
+                self.code.extend([0xe9, 0, 0, 0, 0]);
+                jmp_common.push(self.code.len());
+            }
+            self.arrive(miss.from_perm);
+            self.number(RAX, EXIT_SOFT_FAULT | (perm_reason << 8));
+            let common_here = self.code.len();
+            for j in jmp_common {
+                let d = (common_here - j) as i32;
+                self.asm.code[j - 4..j].copy_from_slice(&d.to_le_bytes());
             }
             (self.held, self.flags) = (miss.held, miss.flags);
             self.flush();
             self.give_back(miss.left);
-            self.leave(miss.pc, EXIT_SOFT_FAULT);
+            self.number(RCX, miss.pc);
+            self.store_pc(RCX);
+            self.byte(0xe9); // JMP back
+            self.distance(self.around.back);
         }
         self.arrive(late);
         self.give_back(self.length);
@@ -1327,6 +1374,57 @@ impl Block {
     ///
     /// Clobbers `RAX`, `RCX`, `RDX`, and host flags (flushes live guest flags first).
     /// `ea_base` may be any `POOL` register or `RDX` (never `RAX` or `RCX`).
+    /// Cold fast path for accesses crossing a 4 KiB page boundary (`RCX = ea`, `RDX = ea >> 12`):
+    /// if both `page` and `page + 1` are in-bounds, allow fast read/write, and map to contiguous
+    /// physical pages (`paddr1 == paddr0 + 4096`), computes `RCX = paddr0 | (ea & 0xfff)` and
+    /// jumps straight back to `rejoin` without exiting to the interpreter. Otherwise falls through
+    /// to the `EXIT_SOFT_FAULT` miss tail.
+    fn emit_cross_page_fast_path(&mut self, is_write: bool, rejoin: i64) {
+        let mut misses = Vec::with_capacity(4);
+        // Ensure `page + 1 < (1 << (ADDRESS_BITS - 12))`.
+        self.ri(true, 7, RDX, (1 << (ADDRESS_BITS - 12)) - 1); // CMP RDX, max_page - 1
+        self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE fallthrough
+        misses.push(self.code.len());
+        self.rm(0, true, 0x8b, RAX, Self::table(WORD_FAST_TABLE), false);
+        self.lea(true, RDX, Address { base: RAX, index: Some((RDX, 3)), offset: 0 });
+        self.rm(0, true, 0x8b, RAX, Address { base: RDX, index: None, offset: 0 }, false); // entry0
+        self.rm(0, true, 0x8b, RDX, Address { base: RDX, index: None, offset: 8 }, false); // entry1
+        if is_write {
+            self.opcode(0, true, 0x0fba, 0, 0, RAX, false); // BT RAX, 62
+            self.byte(0xe0 | RAX);
+            self.byte(nx2_mem::TABLE_FAST_WRITE_BIT as u8);
+            self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JNC fallthrough
+            misses.push(self.code.len());
+            self.opcode(0, true, 0x0fba, 0, 0, RDX, false); // BT RDX, 62
+            self.byte(0xe0 | RDX);
+            self.byte(nx2_mem::TABLE_FAST_WRITE_BIT as u8);
+            self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JNC fallthrough
+            misses.push(self.code.len());
+        } else {
+            self.rr(true, 0x85, RAX, RAX); // TEST RAX, RAX (SF = bit 63)
+            self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS fallthrough
+            misses.push(self.code.len());
+            self.rr(true, 0x85, RDX, RDX); // TEST RDX, RDX (SF = bit 63)
+            self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS fallthrough
+            misses.push(self.code.len());
+        }
+        self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false); // paddr0
+        self.rm(0, true, 0x23, RDX, Self::table(WORD_PADDR_MASK), false); // paddr1
+        self.rr(true, 0x2b, RDX, RAX); // SUB RDX, RAX (paddr1 - paddr0)
+        self.ri(true, 7, RDX, 0x1000); // CMP RDX, 0x1000
+        self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNE fallthrough
+        misses.push(self.code.len());
+        self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff
+        self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
+        self.byte(0xe9); // JMP rejoin
+        self.distance(rejoin);
+        let miss_here = self.code.len();
+        for m in misses {
+            let d = (miss_here - m) as i32;
+            self.asm.code[m - 4..m].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+
     #[inline]
     fn clear_tlb(&mut self) {
         self.cached_tlb = [None; TLB_SLOTS];
@@ -1384,7 +1482,6 @@ impl Block {
             });
             return Address { base: RSI, index: Some((RCX, 0)), offset: 0 };
         }
-        let mut local_from = Vec::with_capacity(3);
         // 1. Compute 64-bit guest EA into RCX without modifying flags or ea_base.
         if offset == 0 {
             self.mov(true, RCX, ea_base);
@@ -1396,30 +1493,32 @@ impl Block {
         self.shift(true, 5, RDX, 12); // SHR RDX, 12
         self.ri(true, 7, RDX, 1 << (ADDRESS_BITS - 12)); // CMP RDX, 1 << 27
         self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JAE miss
-        local_from.push(self.here());
+        let from_range = self.here();
         // 3. Reject accesses crossing a 4 KiB page boundary.
-        if span > 1 {
+        let from_cross = if span > 1 {
             self.lea(false, RAX, Address { base: RCX, index: None, offset: (span - 1) as i32 });
             self.rr(false, 0x33, RAX, RCX); // XOR EAX, ECX
             self.code.extend([0xa9, 0x00, 0x10, 0x00, 0x00]); // TEST EAX, 0x1000
             self.code.extend([0x0f, 0x85, 0, 0, 0, 0]); // JNZ miss
-            local_from.push(self.here());
-        }
+            Some(self.here())
+        } else {
+            None
+        };
         // 4. Load entry = fast_table[page_index].
         self.rm(0, true, 0x8b, RAX, Self::table(WORD_FAST_TABLE), false);
         self.rm(0, true, 0x8b, RAX, Address { base: RAX, index: Some((RDX, 3)), offset: 0 }, false);
         // 5. Verify exact 4 KiB fast permission bit (bit 63 = read, bit 62 = write).
-        if is_write {
+        let from_perm = if is_write {
             self.opcode(0, true, 0x0fba, 0, 0, RAX, false); // BT RAX, 62
             self.byte(0xe0 | RAX);
             self.byte(nx2_mem::TABLE_FAST_WRITE_BIT as u8);
             self.code.extend([0x0f, 0x83, 0, 0, 0, 0]); // JNC miss
-            local_from.push(self.here());
+            self.here()
         } else {
             self.rr(true, 0x85, RAX, RAX); // TEST RAX, RAX (SF = bit 63)
             self.code.extend([0x0f, 0x89, 0, 0, 0, 0]); // JNS miss
-            local_from.push(self.here());
-        }
+            self.here()
+        };
         // 6. Merge paddr[39:12] from RAX with ea[11:0] from RCX -> 40-bit guest physical offset in RCX.
         self.rm(0, true, 0x23, RAX, Self::table(WORD_PADDR_MASK), false); // AND RAX, PADDR_MASK
         if atomic_from.is_none()
@@ -1443,11 +1542,20 @@ impl Block {
         }
         self.ri(false, 4, RCX, 0xfff); // AND ECX, 0xfff (zero-extends to 64-bit)
         self.rr(true, 0x0b, RCX, RAX); // OR RCX, RAX
+        let rejoin = self.here();
         if let Some(atomic_from) = atomic_from {
-            atomic_from.extend(local_from);
+            atomic_from.push(from_range);
+            if let Some(fc) = from_cross {
+                atomic_from.push(fc);
+            }
+            atomic_from.push(from_perm);
         } else {
             self.soft_misses.push(SoftMiss {
-                from: local_from,
+                from_range,
+                from_cross,
+                from_perm,
+                rejoin,
+                is_write,
                 held,
                 flags,
                 pc: self.pc,
