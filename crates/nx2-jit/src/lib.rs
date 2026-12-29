@@ -35,10 +35,10 @@ use nx2_mem::AddressSpace;
 use nx2_types::Clock;
 
 /// Room for generated code. When it is full, it starts again.
-const CODE_SIZE: usize = 512 << 20;
+const CODE_SIZE: usize = 1024 << 20;
 
 /// Few blocks run more often than this, and they have nearly all of the runs.
-const OFTEN: u32 = 1024;
+const OFTEN: u32 = 4096;
 
 /// How cores are made.
 #[derive(Clone, Copy, Debug)]
