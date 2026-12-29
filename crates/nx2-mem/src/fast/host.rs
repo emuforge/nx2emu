@@ -310,6 +310,27 @@ impl Shared {
         }
     }
 
+    /// Writes `data` only if guest memory does not already hold it. Returns `true` if modified.
+    #[inline]
+    pub fn copy_in_if_changed(&self, offset: u64, data: &[u8]) -> bool {
+        let at = self.at(offset, data.len());
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: `at` has as many bytes as `data`.
+        return unsafe {
+            if aarch64::matches_guest(at, data) {
+                false
+            } else {
+                aarch64::copy_in(at, data);
+                true
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `at` has as many bytes as `data`.
+        unsafe {
+            copy_in_if_changed(at, data)
+        }
+    }
+
     pub fn fill(&self, offset: u64, size: u64, byte: u8) {
         let len = usize::try_from(size).expect("a size of the host");
         let at = self.at(offset, len);
@@ -1070,6 +1091,123 @@ unsafe fn matches_aligned_avx2(mut g: *const u8, mut h: *const u8, mut rem: usiz
     unsafe { matches_small(g, h, rem) }
 }
 
+/// Compares `data` against guest memory at `at`, and writes `data` only if it differs.
+/// Returns `true` if guest memory was modified, `false` if it already held `data`.
+///
+/// # Safety
+/// `at` has as many bytes of guest memory as `data`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_in_if_changed(at: *mut u8, data: &[u8]) -> bool {
+    let len = data.len();
+    let from = data.as_ptr();
+    match len {
+        0 => false,
+        4 if (at as usize) & 3 == 0 => {
+            // SAFETY: `at` is 4-byte aligned in guest memory and `from` has 4 bytes.
+            unsafe {
+                let h = from.cast::<u32>().read_unaligned();
+                let g: u32;
+                asm!(
+                    "mov {g:e}, [{at}]",
+                    g = out(reg) g,
+                    at = in(reg) at,
+                    options(nostack, preserves_flags)
+                );
+                if g == h {
+                    return false;
+                }
+                asm!(
+                    "mov [{at}], {h:e}",
+                    at = in(reg) at,
+                    h = in(reg) h,
+                    options(nostack, preserves_flags)
+                );
+            }
+            true
+        }
+        8 if (at as usize) & 7 == 0 => {
+            // SAFETY: `at` is 8-byte aligned in guest memory and `from` has 8 bytes.
+            unsafe {
+                let h = from.cast::<u64>().read_unaligned();
+                let g = load_word(at);
+                if g == h {
+                    return false;
+                }
+                store_word(at, h);
+            }
+            true
+        }
+        12 if (at as usize) & 3 == 0 => {
+            // SAFETY: `at` is 4-byte aligned with 12 bytes in guest memory and `from` has 12 bytes.
+            unsafe {
+                let h0 = from.cast::<u32>().read_unaligned();
+                let h1 = from.add(4).cast::<u32>().read_unaligned();
+                let h2 = from.add(8).cast::<u32>().read_unaligned();
+                let (g0, g1, g2): (u32, u32, u32);
+                asm!(
+                    "mov {g0:e}, [{at}]",
+                    "mov {g1:e}, [{at} + 4]",
+                    "mov {g2:e}, [{at} + 8]",
+                    g0 = out(reg) g0,
+                    g1 = out(reg) g1,
+                    g2 = out(reg) g2,
+                    at = in(reg) at,
+                    options(nostack, preserves_flags)
+                );
+                if g0 == h0 && g1 == h1 && g2 == h2 {
+                    return false;
+                }
+                asm!(
+                    "mov [{at}], {h0:e}",
+                    "mov [{at} + 4], {h1:e}",
+                    "mov [{at} + 8], {h2:e}",
+                    at = in(reg) at,
+                    h0 = in(reg) h0,
+                    h1 = in(reg) h1,
+                    h2 = in(reg) h2,
+                    options(nostack, preserves_flags)
+                );
+            }
+            true
+        }
+        16 if (at as usize) & 15 == 0 => {
+            // SAFETY: `at` is 16-byte aligned in guest memory and `from` has 16 bytes.
+            // Aligned 16-byte SSE2 loads/stores preserve 8-byte atomicity on x86-64 WB memory.
+            let mask: u32;
+            unsafe {
+                asm!(
+                    "movdqa {g}, [{at}]",
+                    "movdqu {h}, [{from}]",
+                    "pcmpeqb {g}, {h}",
+                    "pmovmskb {mask:e}, {g}",
+                    "cmp {mask:e}, 0xffff",
+                    "je 2f",
+                    "movdqa [{at}], {h}",
+                    "2:",
+                    g = out(xmm_reg) _,
+                    h = out(xmm_reg) _,
+                    mask = out(reg) mask,
+                    at = in(reg) at,
+                    from = in(reg) from,
+                    options(nostack)
+                );
+            }
+            mask != 0xffff
+        }
+        _ => {
+            // SAFETY: caller's guarantee.
+            if unsafe { matches_guest(at, data) } {
+                false
+            } else {
+                // SAFETY: caller's guarantee.
+                unsafe { copy_in(at, data) };
+                true
+            }
+        }
+    }
+}
+
 /// Compares `data` against guest memory at `at` using SIMD loads from guest memory.
 ///
 /// # Safety
@@ -1082,6 +1220,19 @@ unsafe fn matches_guest(at: *const u8, data: &[u8]) -> bool {
         return true;
     }
     let h_base = data.as_ptr();
+    if len == 4 && (at as usize) & 3 == 0 {
+        // SAFETY: `at` is 4-byte aligned in guest memory and `h_base` has 4 bytes.
+        unsafe {
+            let g: u32;
+            asm!(
+                "mov {g:e}, [{at}]",
+                g = out(reg) g,
+                at = in(reg) at,
+                options(nostack, preserves_flags)
+            );
+            return g == h_base.cast::<u32>().read_unaligned();
+        }
+    }
     if len >= 8 {
         // Fast first-word reject before aligning for SIMD.
         // SAFETY: `len >= 8`, so 8 bytes are readable at `at`.
@@ -1786,6 +1937,10 @@ mod tests {
                 }
                 shared.copy_in(offset, &src);
                 assert!(shared.matches(offset, &src), "match failed off={offset} size={size}");
+                assert!(
+                    !shared.copy_in_if_changed(offset, &src),
+                    "copy_in_if_changed reported change on identical data off={offset} size={size}"
+                );
                 let mut dst = vec![0xA5u8; size];
                 shared.copy_out(offset, &mut dst);
                 assert_eq!(dst, src, "copy_out mismatch off={offset} size={size}");
@@ -1796,7 +1951,21 @@ mod tests {
                             !shared.matches(offset, &src),
                             "mismatch missed off={offset} size={size} flip={flip}"
                         );
+                        assert!(
+                            shared.copy_in_if_changed(offset, &src),
+                            "copy_in_if_changed missed change off={offset} size={size} flip={flip}"
+                        );
+                        assert!(
+                            !shared.copy_in_if_changed(offset, &src),
+                            "copy_in_if_changed repeat change off={offset} size={size} flip={flip}"
+                        );
+                        shared.copy_out(offset, &mut dst);
+                        assert_eq!(
+                            dst, src,
+                            "copy_in_if_changed wrote wrong bytes off={offset} size={size} flip={flip}"
+                        );
                         src[flip] ^= 0xFF;
+                        assert!(shared.copy_in_if_changed(offset, &src));
                     }
                 }
             }

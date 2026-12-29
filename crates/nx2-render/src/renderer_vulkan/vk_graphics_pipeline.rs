@@ -2594,9 +2594,10 @@ impl GraphicsBackSpec {
                                     if buffer_cache.deferred_direct_pages.mark_added(dev_addr, len)
                                     {
                                         let page_start = dev_addr & !DEVICE_PAGEMASK;
-                                        let page_end =
-                                            dev_addr.saturating_add(len).saturating_add(DEVICE_PAGEMASK)
-                                                & !DEVICE_PAGEMASK;
+                                        let page_end = dev_addr
+                                            .saturating_add(len)
+                                            .saturating_add(DEVICE_PAGEMASK)
+                                            & !DEVICE_PAGEMASK;
                                         nx2_gpu::nx2_fast_draw::note_deferred_direct(
                                             page_start,
                                             page_end - page_start,
@@ -2882,7 +2883,7 @@ pub struct PreparedBinding {
 
 type SlotRanges = [[(u32, u32); MAX_CONST_BUFFERS]; NUM_STAGES];
 
-const RENDER_IMAGE_CACHE_BUCKETS: usize = 32;
+const RENDER_IMAGE_CACHE_BUCKETS: usize = 128;
 const RENDER_IMAGE_CACHE_WAYS: usize = 2;
 
 #[derive(Default)]
@@ -2909,11 +2910,18 @@ struct RenderImageCacheEntry {
     rescaling: [u32; NUM_TEXTURE_AND_IMAGE_SCALING_WORDS],
 }
 
-#[derive(Default)]
 struct RenderImageCache {
-    buckets: [[RenderImageCacheEntry; RENDER_IMAGE_CACHE_WAYS]; RENDER_IMAGE_CACHE_BUCKETS],
+    buckets: Box<[[RenderImageCacheEntry; RENDER_IMAGE_CACHE_WAYS]]>,
     tick: u64,
     misses: u32,
+}
+
+impl Default for RenderImageCache {
+    fn default() -> Self {
+        let mut buckets = Vec::with_capacity(RENDER_IMAGE_CACHE_BUCKETS);
+        buckets.resize_with(RENDER_IMAGE_CACHE_BUCKETS, Default::default);
+        Self { buckets: buckets.into_boxed_slice(), tick: 0, misses: 0 }
+    }
 }
 
 /// One recorded `u32` or `u64` read from an inline constant-buffer slice during deferred
@@ -2926,20 +2934,41 @@ struct DeferredInlineRead {
     value: u64,
 }
 
-/// Per-pipeline memoization for deferred texture-handle evaluation when all reads come exclusively
-/// from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Validates only the specific
-/// inline offsets actually read by `eval_deferred_handles_with`, so changing non-handle constants
-/// (such as matrices or colors) in the same constant buffer still hits the cache.
+/// Constant-buffer binding check recorded in [`DeferredHandleCacheEntry`].
+#[derive(Clone, Copy, Default)]
+struct DeferredCbufCheck {
+    stage: u8,
+    slot: u8,
+    enabled: bool,
+    /// Inline slice index (`>= 0`) when relative address matching is valid for this cbuf,
+    /// or `-1` when exact `ci.address` matching is required.
+    slice_idx: i8,
+    size: u32,
+    /// When `slice_idx >= 0`, holds `slice.gpu_begin.wrapping_sub(cbuf_base)`.
+    /// Otherwise holds the exact `ci.address`.
+    addr_or_slice_off: u64,
+}
+
 #[derive(Default)]
-struct DeferredHandleCache {
+struct DeferredHandleCacheEntry {
     valid: bool,
+    relative_slices: bool,
     slice_count: u8,
     slices: [(u64, u32); 8],
     cbuf_count: u8,
-    cbufs: [(u8, u8, bool, u64, u32); 8],
+    cbufs: [DeferredCbufCheck; 8],
     read_count: u8,
     reads: [DeferredInlineRead; 16],
     handles: Vec<u32>,
+}
+
+/// Per-pipeline 2-slot MRU memoization for deferred texture-handle evaluation when all reads come
+/// exclusively from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Validates only the
+/// specific inline offsets actually read by `eval_deferred_handles_with`, and supports ring-buffer
+/// address shifts when every enabled cbuf maps uniquely to a disjoint inline slice.
+#[derive(Default)]
+struct DeferredHandleCache {
+    slots: [DeferredHandleCacheEntry; 2],
 }
 
 pub struct GraphicsPipeline {
@@ -5904,24 +5933,73 @@ impl GraphicsPipeline {
                 }
             }
             let mut deferred_cache_hit = false;
-            if has_inline
-                && self.deferred_handle_cache.valid
-                && self.deferred_handle_cache.slice_count as usize == inline_slices.len()
-                && let Some(resolver) = render_uniforms.as_deref()
-            {
-                let dc = &self.deferred_handle_cache;
-                let cbufs_ok =
-                    dc.cbufs[..dc.cbuf_count as usize].iter().all(|&(st, sl, en, addr, sz)| {
-                        let ci = &context.channel.maxwell3d.state.shader_stages[st as usize]
-                            .const_buffers[sl as usize];
-                        ci.enabled == en && ci.address == addr && ci.size == sz
-                    });
-                if cbufs_ok {
-                    let slices_ok = inline_slices
-                        .iter()
-                        .enumerate()
-                        .all(|(i, s)| dc.slices[i] == (s.gpu_begin, s.size));
-                    if slices_ok {
+            if has_inline && let Some(resolver) = render_uniforms.as_deref() {
+                let mut hit_slot_idx = None;
+                let mut disjoint_checked: Option<bool> = None;
+                for slot_idx in 0..self.deferred_handle_cache.slots.len() {
+                    let dc = &self.deferred_handle_cache.slots[slot_idx];
+                    if !dc.valid || dc.slice_count as usize != inline_slices.len() {
+                        continue;
+                    }
+                    let slices_and_cbufs_ok = if dc.relative_slices {
+                        let sizes_ok =
+                            inline_slices.iter().enumerate().all(|(i, s)| dc.slices[i].1 == s.size);
+                        if !sizes_ok {
+                            false
+                        } else {
+                            let is_disjoint = *disjoint_checked.get_or_insert_with(|| {
+                                for i in 0..inline_slices.len() {
+                                    let a_beg = inline_slices[i].gpu_begin;
+                                    let a_end = a_beg + u64::from(inline_slices[i].size);
+                                    for s_b in &inline_slices[i + 1..] {
+                                        let b_beg = s_b.gpu_begin;
+                                        let b_end = b_beg + u64::from(s_b.size);
+                                        if a_beg < b_end && b_beg < a_end {
+                                            return false;
+                                        }
+                                    }
+                                }
+                                true
+                            });
+                            is_disjoint
+                                && dc.cbufs[..dc.cbuf_count as usize].iter().all(|c| {
+                                    let ci = &context.channel.maxwell3d.state.shader_stages
+                                        [c.stage as usize]
+                                        .const_buffers[c.slot as usize];
+                                    if ci.enabled != c.enabled || ci.size != c.size {
+                                        return false;
+                                    }
+                                    if c.slice_idx >= 0 {
+                                        let s = &inline_slices[c.slice_idx as usize];
+                                        if c.enabled {
+                                            ci.address != 0
+                                                && s.gpu_begin.wrapping_sub(ci.address)
+                                                    == c.addr_or_slice_off
+                                        } else {
+                                            s.gpu_begin
+                                                == ROOT_TABLE_INLINE_BASE
+                                                    .wrapping_add(c.addr_or_slice_off)
+                                        }
+                                    } else {
+                                        ci.address == c.addr_or_slice_off
+                                    }
+                                })
+                        }
+                    } else {
+                        inline_slices
+                            .iter()
+                            .enumerate()
+                            .all(|(i, s)| dc.slices[i] == (s.gpu_begin, s.size))
+                            && dc.cbufs[..dc.cbuf_count as usize].iter().all(|c| {
+                                let ci = &context.channel.maxwell3d.state.shader_stages
+                                    [c.stage as usize]
+                                    .const_buffers[c.slot as usize];
+                                ci.enabled == c.enabled
+                                    && ci.address == c.addr_or_slice_off
+                                    && ci.size == c.size
+                            })
+                    };
+                    if slices_and_cbufs_ok {
                         let reads_ok = dc.reads[..dc.read_count as usize].iter().all(|r| {
                             let s = &inline_slices[r.slice_idx as usize];
                             let bytes = resolver.inline_slice(s.ring_offset, s.size);
@@ -5949,11 +6027,18 @@ impl GraphicsPipeline {
                         if reads_ok {
                             half.handles.clear();
                             half.handles.extend_from_slice(&dc.handles);
-                            deferred_cache_hit = true;
-                            if nx2_gpu::perf_counters::enabled() {
-                                nx2_gpu::perf_counters::RENDER_MISC.def_handles_cache_hit.inc();
-                            }
+                            hit_slot_idx = Some(slot_idx);
+                            break;
                         }
+                    }
+                }
+                if let Some(slot_idx) = hit_slot_idx {
+                    if slot_idx != 0 {
+                        self.deferred_handle_cache.slots.swap(0, slot_idx);
+                    }
+                    deferred_cache_hit = true;
+                    if nx2_gpu::perf_counters::enabled() {
+                        nx2_gpu::perf_counters::RENDER_MISC.def_handles_cache_hit.inc();
                     }
                 }
             }
@@ -5999,7 +6084,6 @@ impl GraphicsPipeline {
                         &read_u64,
                         &mut half.handles,
                     );
-                    self.deferred_handle_cache.valid = false;
                 } else {
                     let read_gpu_mem = Cell::new(false);
                     let page_cache_ready = Cell::new(false);
@@ -6125,9 +6209,26 @@ impl GraphicsPipeline {
                         && !resolver_ptr.is_null()
                         && inline_slices.len() <= 8
                     {
-                        let mut cbuf_list = [(0u8, 0u8, false, 0u64, 0u32); 8];
+                        let mut cbuf_list = [DeferredCbufCheck::default(); 8];
                         let mut cbuf_count = 0usize;
                         let mut fits = true;
+                        let mut can_relative = !self.back_spec.back_has_indirect_reads;
+                        if can_relative && inline_slices.len() > 1 {
+                            'disjoint: for i in 0..inline_slices.len() {
+                                let a_beg = inline_slices[i].gpu_begin;
+                                let a_end = a_beg + u64::from(inline_slices[i].size);
+                                for s_b in &inline_slices[i + 1..] {
+                                    let b_beg = s_b.gpu_begin;
+                                    let b_end = b_beg + u64::from(s_b.size);
+                                    if a_beg < b_end && b_beg < a_end {
+                                        can_relative = false;
+                                        break 'disjoint;
+                                    }
+                                }
+                            }
+                        }
+                        let root_table_size =
+                            size_of_val(&context.channel.maxwell3d.root_tables.tables) as u32;
                         let mut stages = self.back_spec.handle_cbuf_stages_mask;
                         while stages != 0 {
                             let stage = stages.trailing_zeros() as usize;
@@ -6143,8 +6244,52 @@ impl GraphicsPipeline {
                                 }
                                 let ci = &context.channel.maxwell3d.state.shader_stages[stage]
                                     .const_buffers[slot];
-                                cbuf_list[cbuf_count] =
-                                    (stage as u8, slot as u8, ci.enabled, ci.address, ci.size);
+                                let mut slice_idx = -1i8;
+                                let mut addr_or_slice_off = ci.address;
+                                if can_relative {
+                                    let (base_addr, base_size) =
+                                        if ci.enabled && ci.address != 0 && ci.size != 0 {
+                                            (ci.address, ci.size)
+                                        } else if !ci.enabled && slot == 17 {
+                                            (ROOT_TABLE_INLINE_BASE, root_table_size)
+                                        } else {
+                                            (0, 0)
+                                        };
+                                    if base_addr != 0 && base_size != 0 {
+                                        let base_end =
+                                            base_addr.saturating_add(u64::from(base_size));
+                                        let mut found: Option<(usize, u64)> = None;
+                                        let mut ambiguous = false;
+                                        for (si, s) in inline_slices.iter().enumerate() {
+                                            let s_end = s.gpu_begin + u64::from(s.size);
+                                            if s.gpu_begin < base_end && base_addr < s_end {
+                                                if found.is_none()
+                                                    && s.gpu_begin >= base_addr
+                                                    && s_end <= base_end
+                                                {
+                                                    found = Some((si, s.gpu_begin - base_addr));
+                                                } else {
+                                                    ambiguous = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if !ambiguous && let Some((si, off)) = found {
+                                            slice_idx = si as i8;
+                                            addr_or_slice_off = off;
+                                        } else {
+                                            can_relative = false;
+                                        }
+                                    }
+                                }
+                                cbuf_list[cbuf_count] = DeferredCbufCheck {
+                                    stage: stage as u8,
+                                    slot: slot as u8,
+                                    enabled: ci.enabled,
+                                    slice_idx,
+                                    size: ci.size,
+                                    addr_or_slice_off,
+                                };
                                 cbuf_count += 1;
                             }
                             if !fits {
@@ -6152,7 +6297,18 @@ impl GraphicsPipeline {
                             }
                         }
                         if fits {
-                            let dc = &mut self.deferred_handle_cache;
+                            if !can_relative {
+                                for c in &mut cbuf_list[..cbuf_count] {
+                                    let ci = &context.channel.maxwell3d.state.shader_stages
+                                        [c.stage as usize]
+                                        .const_buffers[c.slot as usize];
+                                    c.slice_idx = -1;
+                                    c.addr_or_slice_off = ci.address;
+                                }
+                            }
+                            self.deferred_handle_cache.slots.swap(0, 1);
+                            let dc = &mut self.deferred_handle_cache.slots[0];
+                            dc.relative_slices = can_relative;
                             dc.slice_count = inline_slices.len() as u8;
                             for (i, s) in inline_slices.iter().enumerate() {
                                 dc.slices[i] = (s.gpu_begin, s.size);
@@ -6167,11 +6323,7 @@ impl GraphicsPipeline {
                             dc.handles.clear();
                             dc.handles.extend_from_slice(&half.handles);
                             dc.valid = true;
-                        } else {
-                            self.deferred_handle_cache.valid = false;
                         }
-                    } else {
-                        self.deferred_handle_cache.valid = false;
                     }
                 }
             }
@@ -6438,10 +6590,11 @@ impl GraphicsPipeline {
         }
 
         let should_capture = can_cache_images
-            && self
-                .render_image_cache
-                .as_deref()
-                .is_none_or(|cache| cache.misses < 8 || (cache.misses & 15) == 0);
+            && self.render_image_cache.as_deref().is_none_or(|cache| {
+                cache.misses < 8
+                    || (cache.misses & 15) == 0
+                    || cache.buckets[cache_bucket].iter().any(|e| !e.valid)
+            });
         if can_cache_images && let Some(cache) = self.render_image_cache.as_deref_mut() {
             cache.misses = cache.misses.wrapping_add(1);
         }

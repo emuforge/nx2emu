@@ -372,6 +372,33 @@ impl Context<'_> {
                 crate::perf_counters::DRAWS.gpu_wr_hit.inc();
             }
         }
+        if !may_be_gpu
+            && let Some(place) = place
+            && is_range_cached(renderer)
+            && !nx2_fast_draw::maybe_overlaps_deferred_direct(device, size as u64)
+        {
+            let changed = memory.physical.copy_in_if_changed(place, data);
+            let skip_delta =
+                !changed && (!full_fast_draw || nx2_fast_draw::handle_memory_unchanged());
+            if !skip_delta {
+                if full_fast_draw {
+                    nx2_fast_draw::note_constant_and_device_data_with(
+                        true,
+                        begin,
+                        begin + size as u64,
+                        device,
+                        device + size as u64,
+                    );
+                } else {
+                    nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
+                }
+            }
+            if changed {
+                let caching = self.shared.caching.get_or_default(number);
+                caching.record_constant_buffer_write(device, size);
+            }
+            return true;
+        }
         let cached_unchanged = !may_be_gpu
             && is_range_cached(renderer)
             && match place {

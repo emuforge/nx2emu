@@ -85,6 +85,13 @@ impl PhysicalMemory {
         self.0.shared.matches(address.0, data)
     }
 
+    /// Writes `data` to guest memory only if it differs from what is already there. Returns `true`
+    /// if guest memory was modified. This is the graphics processor's side: it is not tracked.
+    #[inline]
+    pub fn copy_in_if_changed(&self, address: PAddr, data: &[u8]) -> bool {
+        self.0.shared.copy_in_if_changed(address.0, data)
+    }
+
     /// Direct host pointer into guest main memory for `[address .. address + size]`, or `None` if
     /// out of bounds.
     ///

@@ -101,6 +101,17 @@ impl PhysicalMemory {
         found == data
     }
 
+    /// Writes `data` to guest memory only if it differs from what is already there. Returns `true`
+    /// if guest memory was modified. This is the graphics processor's side: it is not tracked.
+    pub fn copy_in_if_changed(&self, address: PAddr, data: &[u8]) -> bool {
+        if self.matches(address, data) {
+            false
+        } else {
+            self.copy_in(address, data);
+            true
+        }
+    }
+
     /// Reads one value.
     #[must_use]
     pub fn read<T: Pod>(&self, address: PAddr) -> T {
