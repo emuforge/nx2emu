@@ -312,7 +312,8 @@ def print_prof_summary(prof, windows):
         pp = r.get("prep_page", 0)
         print(
             f"  GPURender misc: def_handles={dh} (inline={pct(r.get('def_h_inline',0), dh)}, "
-            f"same_prev={pct(r.get('def_h_same_prev',0), dh)}) | "
+            f"same_prev={pct(r.get('def_h_same_prev',0), dh)}, "
+            f"cache_hit={pct(r.get('def_h_hit',0), dh)}) | "
             f"prep_page={pp} (rebuilds={r.get('prep_rebuilds',0)}) | "
             f"ubo_res={r.get('ubo_res_draws',0)} draws/{r.get('ubo_res_entries',0)} entries"
         )

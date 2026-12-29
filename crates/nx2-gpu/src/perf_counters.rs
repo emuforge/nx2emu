@@ -145,6 +145,8 @@ pub struct RenderMiscCounters {
     pub def_handles_inline: Counter,
     /// Deferred-handle draws whose resolved handles matched the previous draw on the same pipeline.
     pub def_handles_same_prev: Counter,
+    /// Deferred-handle draws served directly from `DeferredHandleCache` without re-evaluating.
+    pub def_handles_cache_hit: Counter,
     /// Calls to `RenderUniformResolver::prepare_gpu_page_cache`.
     pub prep_page_calls: Counter,
     /// Calls where `prepare_gpu_page_cache` actually cleared/rebuilt the page cache.
@@ -183,6 +185,7 @@ impl RenderMiscCounters {
             def_handles_calls: Counter::new(),
             def_handles_inline: Counter::new(),
             def_handles_same_prev: Counter::new(),
+            def_handles_cache_hit: Counter::new(),
             prep_page_calls: Counter::new(),
             prep_page_rebuilds: Counter::new(),
             ubo_res_draws: Counter::new(),
@@ -496,6 +499,7 @@ fn flush_inner(elapsed_ms: u64) {
     let rm_dh = RENDER_MISC.def_handles_calls.take();
     let rm_dhi = RENDER_MISC.def_handles_inline.take();
     let rm_dhs = RENDER_MISC.def_handles_same_prev.take();
+    let rm_dhc = RENDER_MISC.def_handles_cache_hit.take();
     let rm_pp = RENDER_MISC.prep_page_calls.take();
     let rm_ppr = RENDER_MISC.prep_page_rebuilds.take();
     let rm_urd = RENDER_MISC.ubo_res_draws.take();
@@ -571,7 +575,7 @@ fn flush_inner(elapsed_ms: u64) {
     );
     eprintln!(
         "[NX2_PROF epoch_ms={epoch_ms} up_ms={elapsed_ms}] render_misc \
-         def_h={rm_dh} def_h_inline={rm_dhi} def_h_same_prev={rm_dhs} \
+         def_h={rm_dh} def_h_inline={rm_dhi} def_h_same_prev={rm_dhs} def_h_hit={rm_dhc} \
          prep_page={rm_pp} prep_rebuilds={rm_ppr} \
          ubo_res_draws={rm_urd} ubo_res_entries={rm_ure} \
          dyn_calls={rm_ds} dyn_skip={rm_ds_skip} dyn_mesh={rm_ds_mesh} dyn_topo={rm_ds_topo} \
