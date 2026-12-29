@@ -680,7 +680,16 @@ impl Memory {
 
     /// One word, or `None` where nothing is mapped.
     #[must_use]
+    #[inline]
     pub fn word(&self, space: &Space, at: GpuVa) -> Option<u32> {
+        if self.device.is_none()
+            && let Some(found) = space.find(at)
+            && let Some(target) = found.target
+            && found.left >= 4
+            && target.saturating_add(4) <= self.physical.size()
+        {
+            return Some(self.physical.read::<u32>(PAddr(target)));
+        }
         let mut word = [0; 4];
         self.read(space, at, &mut word).then(|| u32::from_le_bytes(word))
     }

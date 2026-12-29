@@ -169,6 +169,9 @@ impl PendingReports {
     }
 
     pub fn note_report_landed(&self, addr: DAddr) -> bool {
+        if self.pending_total.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.overflowed {
             let mut found = None;

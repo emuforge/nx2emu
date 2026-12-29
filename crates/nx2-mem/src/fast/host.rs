@@ -457,22 +457,72 @@ fn parts(at: *const u8, size: usize) -> (usize, usize) {
     (head, (size - head) / 8)
 }
 
-/// Copies less than eight bytes. The half word that is aligned when they start or end at a whole word is not torn.
+/// Copies less than eight bytes where `guest_align_ptr` is the guest-memory side whose alignment
+/// must be preserved so no aligned 4- or 8-byte guest word is torn.
 ///
 /// # Safety
 /// `count` bytes can be read at `from` and written at `to`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
-    if count == 4 {
-        // SAFETY: the caller's.
+unsafe fn copy_part_aligned(
+    mut from: *const u8,
+    mut to: *mut u8,
+    mut count: usize,
+    mut guest_addr: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    if count >= 4 && guest_addr & 3 == 0 {
+        // SAFETY: `count >= 4` and the guest address is 4-byte aligned, so a 32-bit move never
+        // crosses an 8-byte guest word boundary.
         unsafe {
             asm!("mov {v:e}, [{from}]", "mov [{to}], {v:e}", v = out(reg) _, from = in(reg) from, to = in(reg) to, options(nostack, preserves_flags));
+            from = from.add(4);
+            to = to.add(4);
         }
-        return;
+        guest_addr += 4;
+        count -= 4;
+        if count == 0 {
+            return;
+        }
+    }
+    if count >= 2 && guest_addr & 1 == 0 {
+        // SAFETY: `count >= 2` and the guest address is 2-byte aligned.
+        unsafe {
+            asm!("mov {v:x}, [{from}]", "mov [{to}], {v:x}", v = out(reg) _, from = in(reg) from, to = in(reg) to, options(nostack, preserves_flags));
+            from = from.add(2);
+            to = to.add(2);
+        }
+        count -= 2;
+        if count == 0 {
+            return;
+        }
     }
     // SAFETY: the caller's.
     unsafe { copy_bytes(from, to, count) }
+}
+
+/// Copies less than eight bytes out of guest memory.
+///
+/// # Safety
+/// `count` bytes can be read at `from` (guest) and written at `to` (host).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_part(from: *const u8, to: *mut u8, count: usize) {
+    // SAFETY: caller's guarantee.
+    unsafe { copy_part_aligned(from, to, count, from as usize) }
+}
+
+/// Copies less than eight bytes into guest memory.
+///
+/// # Safety
+/// `count` bytes can be read at `from` (host) and written at `to` (guest).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn copy_part_to_guest(from: *const u8, to: *mut u8, count: usize) {
+    // SAFETY: caller's guarantee.
+    unsafe { copy_part_aligned(from, to, count, to as usize) }
 }
 
 /// Fast zero-prologue AVX2 copy when `from` is 32-byte aligned and `len` is a non-zero multiple
@@ -623,6 +673,74 @@ unsafe fn copy_aligned32_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut
     unsafe { asm!("vzeroupper", options(nostack, preserves_flags)) };
 }
 
+/// Copies `< 32` bytes out of guest memory without AVX2/SSE loop setup overhead.
+///
+/// # Safety
+/// `at` and `to` each have `len` valid bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_out_small(at: *const u8, to: *mut u8, len: usize) {
+    let (head, words) = parts(at, len);
+    // SAFETY: `head + 8 * words <= len`, and `at.add(head)` is 8-byte aligned.
+    unsafe {
+        if head != 0 {
+            copy_part(at, to, head);
+        }
+        let mut from_w = at.add(head);
+        let mut to_w = to.add(head);
+        for _ in 0..words {
+            asm!(
+                "mov {v}, [{from}]",
+                "mov [{to}], {v}",
+                v = out(reg) _,
+                from = in(reg) from_w,
+                to = in(reg) to_w,
+                options(nostack, preserves_flags)
+            );
+            from_w = from_w.add(8);
+            to_w = to_w.add(8);
+        }
+        let done = head + 8 * words;
+        if done < len {
+            copy_part(at.add(done), to.add(done), len - done);
+        }
+    }
+}
+
+/// Copies `< 32` bytes into guest memory without AVX2/SSE loop setup overhead.
+///
+/// # Safety
+/// `from` and `at` each have `len` valid bytes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_in_small(from: *const u8, at: *mut u8, len: usize) {
+    let (head, words) = parts(at, len);
+    // SAFETY: `head + 8 * words <= len`, and `at.add(head)` is 8-byte aligned.
+    unsafe {
+        if head != 0 {
+            copy_part_to_guest(from, at, head);
+        }
+        let mut from_w = from.add(head);
+        let mut to_w = at.add(head);
+        for _ in 0..words {
+            asm!(
+                "mov {v}, [{from}]",
+                "mov [{to}], {v}",
+                v = out(reg) _,
+                from = in(reg) from_w,
+                to = in(reg) to_w,
+                options(nostack, preserves_flags)
+            );
+            from_w = from_w.add(8);
+            to_w = to_w.add(8);
+        }
+        let done = head + 8 * words;
+        if done < len {
+            copy_part_to_guest(from.add(done), at.add(done), len - done);
+        }
+    }
+}
+
 /// Copies words that are aligned in guest memory, so that none of them is torn, and what is around them.
 ///
 /// # Safety
@@ -631,8 +749,38 @@ unsafe fn copy_aligned32_to_guest_avx2(mut from: *const u8, mut to: *mut u8, mut
 #[inline]
 unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
     let len = out.len();
-    if len >= 32 && has_avx2() {
-        let to = out.as_mut_ptr();
+    let to = out.as_mut_ptr();
+    match len {
+        0 => return,
+        4 if (at as usize) & 3 == 0 => {
+            // SAFETY: `at` is 4-byte aligned and `out` has 4 bytes.
+            unsafe {
+                asm!("mov {v:e}, [{at}]", "mov [{to}], {v:e}", v = out(reg) _, at = in(reg) at, to = in(reg) to, options(nostack, preserves_flags));
+            }
+            return;
+        }
+        8 if (at as usize) & 7 == 0 => {
+            // SAFETY: `at` is 8-byte aligned and `out` has 8 bytes.
+            unsafe {
+                asm!("mov {v}, [{at}]", "mov [{to}], {v}", v = out(reg) _, at = in(reg) at, to = in(reg) to, options(nostack, preserves_flags));
+            }
+            return;
+        }
+        16 if (at as usize) & 15 == 0 => {
+            // SAFETY: `at` is 16-byte aligned and `out` has 16 bytes.
+            unsafe {
+                asm!("movdqa {a}, [{at}]", "movdqu [{to}], {a}", a = out(xmm_reg) _, at = in(reg) at, to = in(reg) to, options(nostack, preserves_flags));
+            }
+            return;
+        }
+        _ if len < 32 => {
+            // SAFETY: `at` and `to` each have `len` bytes.
+            unsafe { copy_out_small(at, to, len) };
+            return;
+        }
+        _ => {}
+    }
+    if has_avx2() {
         if ((at as usize) | len) & 31 == 0 {
             // SAFETY: `at` is 32-byte aligned, `len` is a multiple of 32, and AVX2 is supported.
             unsafe { copy_aligned32_from_guest_avx2(at, to, len) };
@@ -646,11 +794,11 @@ unsafe fn copy_out(at: *const u8, out: &mut [u8]) {
             // aligned and `body` is a positive multiple of 32 bytes.
             unsafe {
                 if align_head != 0 {
-                    copy_out_general(at, &mut out[..align_head]);
+                    copy_out_small(at, to, align_head);
                 }
                 copy_aligned32_from_guest_avx2(at.add(align_head), to.add(align_head), body);
                 if tail_off < len {
-                    copy_out_general(at.add(tail_off), &mut out[tail_off..]);
+                    copy_out_small(at.add(tail_off), to.add(tail_off), len - tail_off);
                 }
             }
             return;
@@ -685,8 +833,38 @@ unsafe fn copy_out_general(at: *const u8, out: &mut [u8]) {
 #[inline]
 unsafe fn copy_in(at: *mut u8, data: &[u8]) {
     let len = data.len();
-    if len >= 32 && has_avx2() {
-        let from = data.as_ptr();
+    let from = data.as_ptr();
+    match len {
+        0 => return,
+        4 if (at as usize) & 3 == 0 => {
+            // SAFETY: `at` is 4-byte aligned and `data` has 4 bytes.
+            unsafe {
+                asm!("mov {v:e}, [{from}]", "mov [{at}], {v:e}", v = out(reg) _, from = in(reg) from, at = in(reg) at, options(nostack, preserves_flags));
+            }
+            return;
+        }
+        8 if (at as usize) & 7 == 0 => {
+            // SAFETY: `at` is 8-byte aligned and `data` has 8 bytes.
+            unsafe {
+                asm!("mov {v}, [{from}]", "mov [{at}], {v}", v = out(reg) _, from = in(reg) from, at = in(reg) at, options(nostack, preserves_flags));
+            }
+            return;
+        }
+        16 if (at as usize) & 15 == 0 => {
+            // SAFETY: `at` is 16-byte aligned and `data` has 16 bytes.
+            unsafe {
+                asm!("movdqu {a}, [{from}]", "movdqa [{at}], {a}", a = out(xmm_reg) _, from = in(reg) from, at = in(reg) at, options(nostack, preserves_flags));
+            }
+            return;
+        }
+        _ if len < 32 => {
+            // SAFETY: `from` and `at` each have `len` bytes.
+            unsafe { copy_in_small(from, at, len) };
+            return;
+        }
+        _ => {}
+    }
+    if has_avx2() {
         if ((at as usize) | len) & 31 == 0 {
             // SAFETY: `at` is 32-byte aligned, `len` is a multiple of 32, and AVX2 is supported.
             unsafe { copy_aligned32_to_guest_avx2(from, at, len) };
@@ -700,11 +878,11 @@ unsafe fn copy_in(at: *mut u8, data: &[u8]) {
             // aligned and `body` is a positive multiple of 32 bytes.
             unsafe {
                 if align_head != 0 {
-                    copy_in_general(at, &data[..align_head]);
+                    copy_in_small(from, at, align_head);
                 }
                 copy_aligned32_to_guest_avx2(from.add(align_head), at.add(align_head), body);
                 if tail_off < len {
-                    copy_in_general(at.add(tail_off), &data[tail_off..]);
+                    copy_in_small(from.add(tail_off), at.add(tail_off), len - tail_off);
                 }
             }
             return;
@@ -724,10 +902,10 @@ unsafe fn copy_in_general(at: *mut u8, data: &[u8]) {
     let from = data.as_ptr();
     // SAFETY: the three parts are inside of both, one after another. The direction flag is clear.
     unsafe {
-        copy_part(from, at, head);
+        copy_part_to_guest(from, at, head);
         copy_words_to_guest(from.add(head), at.add(head), words);
         let done = head + 8 * words;
-        copy_part(from.add(done), at.add(done), data.len() - done);
+        copy_part_to_guest(from.add(done), at.add(done), data.len() - done);
     }
 }
 

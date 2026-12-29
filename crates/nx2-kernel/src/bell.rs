@@ -12,29 +12,52 @@ use crate::ipc::{EventId, Signal};
 /// Wakes one core. A ring before the wait counts too, so none is lost and nobody needs the kernel's lock to ring.
 #[derive(Default)]
 pub struct Bell {
-    rung: Mutex<bool>,
+    rung: AtomicBool,
+    sleeping: AtomicBool,
+    lock: Mutex<()>,
     changed: Condvar,
 }
 
 impl Bell {
+    #[inline]
     pub fn ring(&self) {
-        *self.rung.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_one();
+        self.rung.store(true, Ordering::SeqCst);
+        if self.sleeping.load(Ordering::SeqCst) {
+            let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            self.changed.notify_one();
+        }
     }
 
     /// Whether there was a ring since the last wait.
     #[cfg(test)]
     pub fn rung(&self) -> bool {
-        *self.rung.lock().unwrap()
+        self.rung.load(Ordering::Acquire)
     }
 
     /// Waits for a ring, and takes it.
     pub fn wait(&self, time: Duration) {
-        let mut rung = self.rung.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*rung {
-            rung = self.changed.wait_timeout(rung, time).unwrap_or_else(PoisonError::into_inner).0;
+        if self.rung.swap(false, Ordering::AcqRel) {
+            return;
         }
-        *rung = false;
+        if time.is_zero() {
+            return;
+        }
+        for _ in 0..64 {
+            std::hint::spin_loop();
+            if self.rung.swap(false, Ordering::AcqRel) {
+                return;
+            }
+        }
+        let guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sleeping.store(true, Ordering::SeqCst);
+        if !self.rung.swap(false, Ordering::SeqCst) {
+            let _guard =
+                self.changed.wait_timeout(guard, time).unwrap_or_else(PoisonError::into_inner).0;
+            self.sleeping.store(false, Ordering::Release);
+            self.rung.store(false, Ordering::Release);
+        } else {
+            self.sleeping.store(false, Ordering::Release);
+        }
     }
 }
 
