@@ -27,7 +27,7 @@ use crate::query_cache::query_base::{HostQueryBase, IsQuery, QueryBase, QueryFla
 use crate::query_cache::query_cache_::{GuestStreamer, StubStreamer};
 use crate::query_cache::query_cache_base::{LookupData, QueryCacheBase};
 use crate::query_cache::query_stream::{SimpleStreamer, StreamerInterface, StreamerState};
-use crate::query_cache::samples_query_resolve::resolve_samples_query_ranges;
+use crate::query_cache::samples_query_resolve::resolve_samples_query_index_ranges;
 use crate::query_cache::types::QueryType;
 use crate::rasterizer_interface::{Gpu, Operation, OperationList};
 use crate::renderer_vulkan::vk_buffer_cache::{self, BufferCacheRuntime};
@@ -614,6 +614,7 @@ pub struct SamplesStreamer {
     sync_values_stash_count: usize,
     resolve_buffers: Vec<usize>,
     scan_ranges: Vec<QueryScanRange>,
+    presync_ranges: Vec<(std::ops::Range<usize>, HostQueryBase, usize, bool, bool)>,
 
     // syncing queue
     pending_sync: Vec<usize>,
@@ -671,6 +672,7 @@ impl SamplesStreamer {
             sync_values_stash_count: 0,
             resolve_buffers: Vec::new(),
             scan_ranges: Vec::new(),
+            presync_ranges: Vec::new(),
             pending_sync: Vec::new(),
             reset_boundaries: Vec::new(),
             pending_flush_queries: Vec::new(),
@@ -1052,20 +1054,21 @@ impl StreamerInterface for SamplesStreamer {
 
         let mut next_copy: Option<QueryCopyRange> = None;
         self.scan_ranges.clear();
-        // The callbacks change the streamer that they read from, so the ranges are listed first and then gone through in the
-        // same order.
-        let mut ranges: Vec<(Vec<usize>, HostQueryBase, usize, bool, bool)> = Vec::new();
-        resolve_samples_query_ranges(
+        // The callbacks change the streamer that they read from, so index ranges into
+        // `self.pending_sync` are collected into a reusable scratch Vec without per-range copies.
+        let mut ranges = std::mem::take(&mut self.presync_ranges);
+        ranges.clear();
+        resolve_samples_query_index_ranges(
             &self.pending_sync,
             &self.reset_boundaries,
             self.has_current_query.then(|| self.base.slot_queries[self.current_query_id]),
             self.has_gpu_carry,
             |query_id| self.base.slot_queries[query_id],
-            |reports, coverage, packed_offset, read_carry, scan| {
-                ranges.push((reports.to_vec(), *coverage, packed_offset, read_carry, scan));
+            |report_range, coverage, packed_offset, read_carry, scan| {
+                ranges.push((report_range, *coverage, packed_offset, read_carry, scan));
             },
         );
-        for (reports, coverage, packed_offset, read_carry, scan) in ranges {
+        for &(ref report_range, coverage, packed_offset, read_carry, scan) in &ranges {
             let mut copy_offset = packed_offset * SamplesQueryBank::QUERY_SIZE;
             self.bank_pool.for_each_bank_of(&coverage, |bank, start, count| {
                 let pool = bank.get_inner_pool();
@@ -1102,7 +1105,7 @@ impl StreamerInterface for SamplesStreamer {
                 });
             }
             let sync_values = &mut self.sync_values_stash[usize::from(scan)];
-            for report_id in reports {
+            for &report_id in &self.pending_sync[report_range.clone()] {
                 let query = &mut self.base.slot_queries[report_id];
                 if query.flags.has(QueryFlagBits::IS_REWRITTEN | QueryFlagBits::IS_INVALIDATED) {
                     continue;
@@ -1115,6 +1118,7 @@ impl StreamerInterface for SamplesStreamer {
                 });
             }
         }
+        self.presync_ranges = ranges;
         if let Some(done) = next_copy {
             Self::copy_range(context.scheduler, wait_on_last, resolve_buffer, done);
         }

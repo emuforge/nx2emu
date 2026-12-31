@@ -1809,18 +1809,24 @@ impl Scheduler {
         Arc::clone(&self.flush_pending)
     }
 
+    #[inline]
+    fn fence_flush_interval_us() -> i64 {
+        const DEFAULT_FENCE_FLUSH_US: i64 = 100;
+        static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
+            std::env::var("NX2EMU_FENCE_FLUSH_US")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(DEFAULT_FENCE_FLUSH_US)
+        });
+        *INTERVAL_US
+    }
+
     /// On the split GPU thread, a fence or a command list copy submits only if the last
     /// submission is older than a window; otherwise it goes with the next one. True when the flush
     /// was deferred.
     pub fn defer_flush(&mut self) -> bool {
         self.join_recorders();
-        static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
-            std::env::var("NX2EMU_FENCE_FLUSH_US")
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(500)
-        });
-        let interval_us = *INTERVAL_US;
+        let interval_us = Self::fence_flush_interval_us();
         if interval_us <= 0 || !self.split_active {
             return false;
         }
@@ -1850,13 +1856,7 @@ impl Scheduler {
         if !self.flush_pending.load(Ordering::Acquire) {
             return None;
         }
-        static INTERVAL_US: LazyLock<i64> = LazyLock::new(|| {
-            std::env::var("NX2EMU_FENCE_FLUSH_US")
-                .ok()
-                .and_then(|value| value.parse::<i64>().ok())
-                .unwrap_or(500)
-        });
-        let interval_us = *INTERVAL_US;
+        let interval_us = Self::fence_flush_interval_us();
         if interval_us <= 0 {
             return Some(Duration::ZERO);
         }
