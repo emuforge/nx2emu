@@ -62,6 +62,10 @@ fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
     let result = match arguments[..] {
+        ["--help"] | ["-h"] | ["help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
         ["mount", file] => mount(Path::new(file)),
         ["boot", file, ref options @ ..] => boot(Path::new(file), options),
         ["replay", file, ref options @ ..] => run_replay(Path::new(file), options),
