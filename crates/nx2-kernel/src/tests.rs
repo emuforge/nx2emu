@@ -393,7 +393,32 @@ fn a_crash_says_what_and_where() {
     let mut program = Program::new();
     program.set(1, 0x1a80a).set(2, RESULTS).store(1, 2);
     let why = crash(program.call(0x26, &[2, RESULTS, 4]));
-    assert_eq!(why, format!("break (2, {RESULTS:#x}, 0x4, result 0x1a80a)"));
+    assert!(
+        why.starts_with(&format!(
+            "break (2, {RESULTS:#x}, 0x4, result 0x1a80a), thread 1 at rtld+"
+        )),
+        "{why}"
+    );
+    // Break dumps registers, HOS result decode, payload bytes/text, backtrace, modules, and threads.
+    let mut program = Program::new();
+    program.set(1, u64::from_le_bytes(*b"boom!\0\0\0")).set(2, RESULTS).store(1, 2);
+    program.call(0x26, &[0, RESULTS, 8]).svc(7);
+    let mut test = Test::new(&program, true);
+    assert!(matches!(test.run(), Some(Stopped::Crashed(why)) if why.starts_with("panic (0,")));
+    let dump = test
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|line| line.starts_with("=== guest break:"))
+        .cloned()
+        .expect("break dump logged");
+    assert!(dump.contains("thread t1"), "{dump}");
+    assert!(dump.contains("registers:"), "{dump}");
+    assert!(dump.contains("backtrace (fp chain):"), "{dump}");
+    assert!(dump.contains("payload text: \"boom!\""), "{dump}");
+    assert!(dump.contains("modules:"), "{dump}");
+    assert!(dump.contains("threads:"), "{dump}");
     // One that only tells something goes on.
     results::<1>(Program::new().call(0x26, &[0x8000_0003, 0, 0]));
 }

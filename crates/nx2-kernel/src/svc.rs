@@ -279,12 +279,19 @@ impl Machine {
                 one(known.map(|()| crate::process::PROCESS_NUMBER))
             }
             0x25 => one(self.process.thread(word(1), id).map(|id| self.threads.get(id).number)),
-            0x26 => done(self.break_(x)),
+            0x26 => done(self.break_(core, id, x)),
             0x27 => done(self.debug_string(VAddr(x[0]), x[1])),
             0x28 => {
                 let code = word(0);
                 if code != 0 {
-                    self.stop(Stopped::Crashed(format!("ReturnFromException ({code:#x})")));
+                    let summary = format!("ReturnFromException ({code:#x})");
+                    let dump = self.describe_break(core, id, &summary, None);
+                    if self.config.trace.is_some() {
+                        self.log(&dump);
+                    } else {
+                        eprintln!("{dump}");
+                    }
+                    self.stop(Stopped::Crashed(summary));
                 }
                 None
             }
@@ -433,7 +440,7 @@ impl Machine {
     }
 
     /// `Break`. The high bit says that it only tells something, as when a module is loaded.
-    fn break_(&mut self, x: &[u64; 31]) -> Result<()> {
+    fn break_(&mut self, core: usize, id: ThreadId, x: &[u64; 31]) -> Result<()> {
         let reason = x[0] as u32;
         if reason & 0x8000_0000 == 0 {
             let name = match reason {
@@ -446,10 +453,22 @@ impl Machine {
             // Four bytes are a result code.
             let code = (x[2] == 4).then(|| self.process.memory.space.read::<u32>(VAddr(x[1])));
             let code = code.and_then(std::result::Result::ok);
-            let code = code.map_or_else(String::new, |code| format!(", result {code:#x}"));
+            let code_str = code.map_or_else(String::new, |code| format!(", result {code:#x}"));
+            let summary = format!("{name} ({reason}, {:#x}, {:#x}{code_str})", x[1], x[2]);
+            let dump = self.describe_break(core, id, &summary, Some((x[1], x[2])));
+            if self.config.trace.is_some() {
+                self.log(&dump);
+            } else {
+                eprintln!("{dump}");
+            }
+            let thread = self.threads.get(id);
+            let number = thread.number;
+            let (pc, link) =
+                thread.context.as_ref().map_or((0, 0), |ctx| (ctx.pc.wrapping_sub(4), ctx.x[30]));
+            let pc = self.place_with_pac(pc).unwrap_or_else(|| self.process.place(pc));
+            let link = self.place_with_pac(link).unwrap_or_else(|| self.process.place(link));
             self.stop(Stopped::Crashed(format!(
-                "{name} ({reason}, {:#x}, {:#x}{code})",
-                x[1], x[2]
+                "{summary}, thread {number} at {pc}, called from {link}"
             )));
         }
         Ok(())
