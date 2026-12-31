@@ -583,8 +583,8 @@ impl Context<'_> {
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
         if track_shadow {
-            let regs_cb =
-                &mut maxwell_3d.regs.reg_array_fixed_mut()[CONST_BUFFER_DATA..CONST_BUFFER_DATA + 16];
+            let regs_cb = &mut maxwell_3d.regs.reg_array_fixed_mut()
+                [CONST_BUFFER_DATA..CONST_BUFFER_DATA + 16];
             let shadow_cb = &mut maxwell_3d.shadow_state.reg_array_fixed_mut()
                 [CONST_BUFFER_DATA..CONST_BUFFER_DATA + 16];
             let mut mask = slot_mask;

@@ -191,16 +191,19 @@ hardware pass timestamps are needed, as frame tracing disables unlent `GPURender
 ### Scripted A/B benchmarking (`tools/bench-control.py`)
 
 For repeatable, unattended A/B comparisons on standalone `nx2emu`, `tools/bench-control.py` drives
-the app via `--control-socket`, waits for a settled window, and optionally captures Linux `perf`
-profiles (including JIT block symbols via `NX2EMU_JIT_PERFMAP=1`), reference screenshots
-(`--ref-screenshot`), and live `gpu_accuracy` toggle checks (`--verify-accuracy`):
+the app via `--control-socket`, waits for a settled window, warns if an A/B binary basename
+differs from `nx2emu` (which would split driver shader caches), and optionally captures Linux `perf`
+profiles (demangled via `c++filt` and including JIT block symbols via `NX2EMU_JIT_PERFMAP=1`),
+reference screenshots (`--ref-screenshot`), live `gpu_accuracy` toggle checks (`--verify-accuracy`),
+and guest PC disassembly (`--jit-dump-pc`):
 
 ```text
-python3 tools/bench-control.py --ab /path/to/baseline target/release/nx2emu \
+python3 tools/bench-control.py --ab /path/to/baseline/nx2emu target/release/nx2emu \
   --rom path/to/game.nx --rounds 2 --no-gpu-profile
 ```
 
-Set `NX2EMU_JIT_DUMP_PC=0x...` to disassemble a single guest PC's compiled x86-64 trace to stderr.
+Set `NX2EMU_JIT_DUMP_PC=0x...` (or pass `--jit-dump-pc 0x...`) to disassemble a single guest PC's
+compiled x86-64 trace to stderr.
 
 ## The lab (`nx2emu-lab`)
 

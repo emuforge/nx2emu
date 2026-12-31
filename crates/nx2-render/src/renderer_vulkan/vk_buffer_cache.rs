@@ -2796,8 +2796,8 @@ impl Runtime<'_> {
         bindings: &mut HostBindings,
     ) {
         let len = bindings.len;
-        let mut buffer_handles =
-            [vk::Buffer::null(); crate::buffer_cache::buffer_cache_base::NUM_VERTEX_BUFFERS as usize];
+        let mut buffer_handles = [vk::Buffer::null();
+            crate::buffer_cache::buffer_cache_base::NUM_VERTEX_BUFFERS as usize];
         for i in 0..len {
             let buffer = &slot_buffers[bindings.buffers[i]];
             let mut handle = buffer.handle();
@@ -2891,8 +2891,8 @@ impl Runtime<'_> {
             return;
         }
         let len = bindings.len;
-        let mut buffer_handles =
-            [vk::Buffer::null(); crate::buffer_cache::buffer_cache_base::NUM_VERTEX_BUFFERS as usize];
+        let mut buffer_handles = [vk::Buffer::null();
+            crate::buffer_cache::buffer_cache_base::NUM_VERTEX_BUFFERS as usize];
         for i in 0..len {
             let mut handle = slot_buffers[bindings.buffers[i]].handle();
             if handle == vk::Buffer::null() {

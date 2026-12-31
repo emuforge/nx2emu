@@ -10351,8 +10351,7 @@ impl RasterizerVulkan {
             }
             return Some(false);
         }
-        if !self.device.is_ext_conditional_rendering()
-            || crate::query_cache::frame_trace::enabled()
+        if !self.device.is_ext_conditional_rendering() || crate::query_cache::frame_trace::enabled()
         {
             self.host_conditional_may_be_set = true;
             return None;
@@ -10432,11 +10431,7 @@ impl RasterizerVulkan {
         self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
         let (vk_buf, vk_off) = {
             let Self {
-                buffer_cache,
-                buffer_cache_runtime,
-                memory_allocator,
-                unlend_capture,
-                ..
+                buffer_cache, buffer_cache_runtime, memory_allocator, unlend_capture, ..
             } = self;
             let mut back_runtime = vk_buffer_cache::Runtime {
                 this: buffer_cache_runtime,
@@ -10532,10 +10527,10 @@ impl RasterizerVulkan {
         }
         let src_cpu = channel.gpu_memory.gpu_to_cpu_address(src_addr)?;
         let dst_cpu = channel.gpu_memory.gpu_to_cpu_address(dst_addr)?;
-        let src_size = (u64::from(src.pitch.max(src.width * 4)) * u64::from(src.height))
-            .max(DEVICE_PAGESIZE);
-        let dst_size = (u64::from(dst.pitch.max(dst.width * 4)) * u64::from(dst.height))
-            .max(DEVICE_PAGESIZE);
+        let src_size =
+            (u64::from(src.pitch.max(src.width * 4)) * u64::from(src.height)).max(DEVICE_PAGESIZE);
+        let dst_size =
+            (u64::from(dst.pitch.max(dst.width * 4)) * u64::from(dst.height)).max(DEVICE_PAGESIZE);
         let mut config = *copy_config;
         if !config.must_accelerate {
             // `get_blit_images` accelerates a `!must_accelerate` copy only when at least one side

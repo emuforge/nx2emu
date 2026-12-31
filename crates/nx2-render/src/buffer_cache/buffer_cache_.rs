@@ -2198,10 +2198,7 @@ impl BufferCache {
     /// Captures all currently enabled graphics storage buffer bindings into `out` when every
     /// binding is resolved (`buffer_id.is_valid()`) and single-range (`known_single_range`).
     /// Returns `true` if the snapshot is complete and safe for cross-pipeline restore.
-    pub fn capture_graphics_storage_buffers(
-        &self,
-        out: &mut Vec<(u8, u8, bool, Binding)>,
-    ) -> bool {
+    pub fn capture_graphics_storage_buffers(&self, out: &mut Vec<(u8, u8, bool, Binding)>) -> bool {
         out.clear();
         if GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate {
             return false;

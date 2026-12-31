@@ -133,10 +133,7 @@ impl Default for UniformStreamReuse {
             cached_entry_mode: 0,
             bytes: bytes(),
         };
-        Self {
-            slots: std::array::from_fn(|_| std::array::from_fn(slot)),
-            scratch: bytes(),
-        }
+        Self { slots: std::array::from_fn(|_| std::array::from_fn(slot)), scratch: bytes() }
     }
 }
 

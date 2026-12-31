@@ -5920,7 +5920,6 @@ impl GraphicsPipeline {
 
     /// Fast-path `configure_render_targets` for a `RenderImageCache` hit, memoizing whether the
     /// cached view set aliases the active render targets for `(render_targets_serial, removal_serial)`.
-    #[expect(clippy::too_many_arguments)]
     fn configure_render_targets_cached(
         &mut self,
         context: &mut ConfigureContext<'_, '_>,
@@ -5973,8 +5972,9 @@ impl GraphicsPipeline {
             hit.samples_any_rt = samples_any;
             hit.feedback_rt_serial = rt_serial;
         }
-        let mesh_reads_target =
-            self.hoists_mesh_dispatches() && context.scheduler.has_hoist_slot() && hit.samples_any_rt;
+        let mesh_reads_target = self.hoists_mesh_dispatches()
+            && context.scheduler.has_hoist_slot()
+            && hit.samples_any_rt;
         let mut resolved_depth_feedback = false;
         if self.depth_feedback == DepthFeedback::None {
             context.texture_cache_runtime.end_depth_feedback();
@@ -6226,7 +6226,8 @@ impl GraphicsPipeline {
                                     |(cidx, c)| {
                                         let ci = &context.channel.maxwell3d.state.shader_stages
                                             [c.stage as usize]
-                                            .const_buffers[c.slot as usize];
+                                            .const_buffers
+                                            [c.slot as usize];
                                         if ci.enabled != c.enabled || ci.size != c.size {
                                             return false;
                                         }
@@ -6291,11 +6292,8 @@ impl GraphicsPipeline {
                                         .wrapping_add(r.addr_or_rel)
                                 };
                                 if r.is_u64 {
-                                    resolver.read_gpu_u64_prepared(
-                                        gpu_mem,
-                                        device_memory,
-                                        gpu_addr,
-                                    ) == r.value
+                                    resolver.read_gpu_u64_prepared(gpu_mem, device_memory, gpu_addr)
+                                        == r.value
                                 } else {
                                     u64::from(resolver.read_gpu_u32_prepared(
                                         gpu_mem,
@@ -6621,7 +6619,8 @@ impl GraphicsPipeline {
                                     }
                                     let b_ci = &context.channel.maxwell3d.state.shader_stages
                                         [cbuf_list[j].stage as usize]
-                                        .const_buffers[cbuf_list[j].slot as usize];
+                                        .const_buffers
+                                        [cbuf_list[j].slot as usize];
                                     let b_beg = b_ci.address;
                                     let b_end = b_beg.saturating_add(u64::from(b_ci.size));
                                     if a_beg < b_end && b_beg < a_end {
