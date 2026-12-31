@@ -438,6 +438,7 @@ pub struct ComputePipeline {
     num_descriptor_entries: usize,
     written_images: Vec<ImageViewId>,
     wait_logged: bool,
+    wait_timed_out: bool,
     sampled_images: Vec<SampledImage>,
     uniform_buffer_sizes: ComputeUniformBufferSizes,
     descriptor_buffer_layout: DescriptorBufferLayout,
@@ -762,6 +763,7 @@ impl ComputePipeline {
             num_descriptor_entries,
             written_images: Vec::new(),
             wait_logged: false,
+            wait_timed_out: false,
             sampled_images: Vec::new(),
             uniform_buffer_sizes,
             descriptor_buffer_layout,
@@ -847,6 +849,17 @@ impl ComputePipeline {
     /// True the first time it is called, so a dispatch's wait for this build is logged once
     pub fn first_wait_for_build(&mut self) -> bool {
         !std::mem::replace(&mut self.wait_logged, true)
+    }
+
+    /// True once a capped bounded wait already timed out for this compute pipeline.
+    #[must_use]
+    pub const fn wait_timed_out(&self) -> bool {
+        self.wait_timed_out
+    }
+
+    /// Marks that a capped bounded wait timed out for this compute pipeline.
+    pub const fn mark_wait_timed_out(&mut self) {
+        self.wait_timed_out = true;
     }
 
     /// Storage images written by the last configured dispatch

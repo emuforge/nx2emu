@@ -935,6 +935,17 @@ pub(super) enum ModifiedRanges {
     Many(Vec<(u64, u64)>),
 }
 
+/// Entry in `TextureCache::rt_history` tracking a render or depth target written during a draw.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RtHistoryEntry {
+    pub image_id: ImageId,
+    pub gpu_addr: GPUVAddr,
+    pub format: PixelFormat,
+    pub width: u32,
+    pub height: u32,
+    pub first_written_frame: u64,
+}
+
 pub struct TextureCache {
     // ChannelSetupCaches
     pub(super) current_channel_id: usize,
@@ -1102,6 +1113,10 @@ pub struct TextureCache {
     /// True while a draw binds its render targets (UpdateRenderTargets(false)): only these writes
     /// set first_written_frame, not blits, copies or DMA.
     pub(super) drawing_render_targets: bool,
+    /// Thread-safe render-target and depth-target history table queried without lending.
+    pub(super) rt_history: std::sync::Mutex<Vec<RtHistoryEntry>>,
+    /// Published frame tick paired with `rt_history` for lock-free history checks.
+    pub(super) rt_history_frame_tick: std::sync::atomic::AtomicU64,
     pub(super) is_rescaling: bool,
     /// The bound depth target is wider than tall by padding only (see FindDepthBuffer).
     pub(super) depth_target_padded: bool,

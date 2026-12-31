@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ash::vk;
+
 use crate::shader_environment::log::{log_error, log_info};
 use crate::vulkan_common::vulkan_wrapper::{self as vkw, VkResult};
 
@@ -28,7 +30,11 @@ use crate::vulkan_common::vulkan_wrapper::{self as vkw, VkResult};
 pub enum GplPart {
     PreRasterization = 0,
     Fragment = 1,
+    VertexInput = 2,
+    FragmentOutput = 3,
 }
+
+const NUM_PARTS: usize = 4;
 
 /// A cached shader library (its VkPipelineLayout lives in the shared PipelineLayoutCache).
 #[derive(Default)]
@@ -56,7 +62,7 @@ macro_rules! key_scalars {
         })*
     };
 }
-key_scalars!(u16, u32, u64, i32, f32);
+key_scalars!(u8, u16, u32, u64, i32, f32);
 
 impl KeyScalar for [u64; 2] {
     fn write(self, data: &mut Vec<u8>) {
@@ -79,6 +85,7 @@ impl GplKeyWriter {
 #[derive(Default)]
 struct EntryState {
     done: bool,
+    device_lost: bool,
     library: Option<Arc<GplLibrary>>,
 }
 
@@ -91,12 +98,12 @@ struct Entry {
 pub struct GraphicsPipelineLibraryCache {
     entries: Mutex<HashMap<Vec<u8>, Arc<Entry>>>,
 
-    built: [AtomicU32; 2],
-    failed: [AtomicU32; 2],
-    hits: [AtomicU32; 2],
-    waited: [AtomicU32; 2],
-    build_ns: [AtomicU64; 2],
-    build_max_ns: [AtomicU64; 2],
+    built: [AtomicU32; NUM_PARTS],
+    failed: [AtomicU32; NUM_PARTS],
+    hits: [AtomicU32; NUM_PARTS],
+    waited: [AtomicU32; NUM_PARTS],
+    build_ns: [AtomicU64; NUM_PARTS],
+    build_max_ns: [AtomicU64; NUM_PARTS],
     link_count: AtomicU32,
     link_ns: AtomicU64,
     link_max_ns: AtomicU64,
@@ -106,7 +113,8 @@ pub struct GraphicsPipelineLibraryCache {
     window: Mutex<Instant>,
 }
 
-const PART_NAMES: [&str; 2] = ["pre-rasterization", "fragment"];
+const PART_NAMES: [&str; NUM_PARTS] =
+    ["pre-rasterization", "fragment", "vertex-input", "fragment-output"];
 
 fn ms(ns: u64) -> f64 {
     ns as f64 / 1_000_000.0
@@ -135,20 +143,23 @@ impl Default for GraphicsPipelineLibraryCache {
 
 impl GraphicsPipelineLibraryCache {
     /// The library for `key`: built with `build` on this thread when nobody has built it yet,
-    /// waited for when another thread is building it. None when its build failed (a failed key
-    /// is not retried). `name` (a shader hash) is only for the log.
+    /// waited for when another thread is building it.
+    ///
+    /// Ordinary build failures return `Ok(None)` and are cached; transient host/device OOM
+    /// failures notify current waiters with `Ok(None)` and remove the entry so subsequent requests
+    /// retry. `VK_ERROR_DEVICE_LOST` is propagated to the owner, waiters, and subsequent callers.
     pub fn get_or_create(
         &self,
         part: GplPart,
         key: Vec<u8>,
         build: impl FnOnce() -> VkResult<GplLibrary>,
         name: u64,
-    ) -> Option<Arc<GplLibrary>> {
+    ) -> VkResult<Option<Arc<GplLibrary>>> {
         let index = part as usize;
         let (entry, owner) = {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
             let mut owner = false;
-            let entry = entries.entry(key).or_insert_with(|| {
+            let entry = entries.entry(key.clone()).or_insert_with(|| {
                 owner = true;
                 Arc::default()
             });
@@ -162,13 +173,26 @@ impl GraphicsPipelineLibraryCache {
                     state = entry.condition.wait(state).unwrap_or_else(PoisonError::into_inner);
                 }
             }
+            if state.device_lost {
+                return Err(vk::Result::ERROR_DEVICE_LOST);
+            }
             self.hits[index].fetch_add(1, Ordering::Relaxed);
-            return state.library.clone();
+            return Ok(state.library.clone());
         }
         let begin = Instant::now();
+        let mut retryable_failure = false;
+        let mut device_lost = false;
         let library = match catch_unwind(AssertUnwindSafe(build)) {
             Ok(Ok(library)) => library.pipeline.is_some().then(|| Arc::new(library)),
             Ok(Err(error)) => {
+                if error == vk::Result::ERROR_DEVICE_LOST {
+                    device_lost = true;
+                } else if matches!(
+                    error,
+                    vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                ) {
+                    retryable_failure = true;
+                }
                 log_error!("GPL {} library {name:016x} failed: {error}", PART_NAMES[index]);
                 None
             }
@@ -192,14 +216,24 @@ impl GraphicsPipelineLibraryCache {
             }
         } else {
             self.failed[index].fetch_add(1, Ordering::Relaxed);
+            if retryable_failure {
+                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                if entries.get(&key).is_some_and(|existing| Arc::ptr_eq(existing, &entry)) {
+                    entries.remove(&key);
+                }
+            }
         }
         {
             let mut state = entry.mutex.lock().unwrap_or_else(PoisonError::into_inner);
             state.library.clone_from(&library);
+            state.device_lost = device_lost;
             state.done = true;
         }
         entry.condition.notify_all();
-        library
+        if device_lost {
+            return Err(vk::Result::ERROR_DEVICE_LOST);
+        }
+        Ok(library)
     }
 
     pub fn record_link(&self, time: Duration) {
@@ -225,40 +259,54 @@ impl GraphicsPipelineLibraryCache {
         }
         let take = |counter: &AtomicU32| counter.swap(0, Ordering::Relaxed);
         let take_ns = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
-        let [pre_built, frag_built] = self.built.each_ref().map(take);
-        let [pre_hits, frag_hits] = self.hits.each_ref().map(take);
+        let [pre_built, frag_built, vi_built, fo_built] = self.built.each_ref().map(take);
+        let [pre_hits, frag_hits, vi_hits, fo_hits] = self.hits.each_ref().map(take);
         let fast_links = take(&self.link_count);
-        let [pre_failed, frag_failed] = self.failed.each_ref().map(take);
+        let [pre_failed, frag_failed, vi_failed, fo_failed] = self.failed.each_ref().map(take);
         let fallback_count = take(&self.fallbacks);
         let counts = [
             pre_built,
             frag_built,
+            vi_built,
+            fo_built,
             pre_hits,
             frag_hits,
+            vi_hits,
+            fo_hits,
             fast_links,
             pre_failed,
             frag_failed,
+            vi_failed,
+            fo_failed,
             fallback_count,
         ];
-        if counts == [0; 8] {
+        if counts == [0; 14] {
             return;
         }
-        let [pre_waited, frag_waited] = self.waited.each_ref().map(take);
-        let [pre_ns, frag_ns] = self.build_ns.each_ref().map(take_ns);
-        let [pre_max, frag_max] = self.build_max_ns.each_ref().map(take_ns);
+        let [pre_waited, frag_waited, vi_waited, fo_waited] = self.waited.each_ref().map(take);
+        let [pre_ns, frag_ns, vi_ns, fo_ns] = self.build_ns.each_ref().map(take_ns);
+        let [pre_max, frag_max, vi_max, fo_max] = self.build_max_ns.each_ref().map(take_ns);
         let fast_ns = take_ns(&self.link_ns);
         let fast_max = take_ns(&self.link_max_ns);
         let mean = if fast_links == 0 { 0.0 } else { ms(fast_ns) / f64::from(fast_links) };
         log_info!(
             "GPL in the last 10 s: libraries built pre-raster {pre_built} ({:.0} ms, max {:.1} \
-             ms), fragment {frag_built} ({:.0} ms, max {:.1} ms); cache hits pre-raster {pre_hits} \
-             (waited {pre_waited}), fragment {frag_hits} (waited {frag_waited}); failed \
-             {pre_failed}/{frag_failed}; fast links {fast_links} (mean {mean:.3} ms, max {:.3} \
-             ms); monolithic fallbacks {fallback_count}; {} libraries cached",
+             ms), fragment {frag_built} ({:.0} ms, max {:.1} ms), vertex-input {vi_built} ({:.0} \
+             ms, max {:.1} ms), fragment-output {fo_built} ({:.0} ms, max {:.1} ms); cache hits \
+             pre-raster {pre_hits} (waited {pre_waited}), fragment {frag_hits} (waited \
+             {frag_waited}), vertex-input {vi_hits} (waited {vi_waited}), fragment-output \
+             {fo_hits} (waited {fo_waited}); failed \
+             {pre_failed}/{frag_failed}/{vi_failed}/{fo_failed}; fast links {fast_links} (mean \
+             {mean:.3} ms, max {:.3} ms); monolithic fallbacks {fallback_count}; {} libraries \
+             cached",
             ms(pre_ns),
             ms(pre_max),
             ms(frag_ns),
             ms(frag_max),
+            ms(vi_ns),
+            ms(vi_max),
+            ms(fo_ns),
+            ms(fo_max),
             ms(fast_max),
             self.total_libraries.load(Ordering::Relaxed)
         );

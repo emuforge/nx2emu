@@ -372,18 +372,18 @@ impl LookupCaches<'_> {
         }
     }
 
-    /// `TextureCache::ColorTargetWrittenBeforeThisFrame`
+    /// `TextureCache::ColorTargetWrittenBeforeThisFrameFromRegs` (zero-lend `rt_history` lookup).
     pub fn color_target_written_before_this_frame(
-        &mut self,
+        &self,
         maxwell3d: &Maxwell3D,
         index: u32,
     ) -> bool {
-        let mut caches = lookup_caches!(self);
-        self.texture_cache.color_target_written_before_this_frame(
-            &mut lookup_runtime!(self, Some(&mut caches)),
-            maxwell3d,
-            index,
-        )
+        self.texture_cache.color_target_written_before_this_frame_from_regs(&maxwell3d.regs, index)
+    }
+
+    /// `TextureCache::DepthTargetWrittenBeforeThisFrameFromRegs` (zero-lend `rt_history` lookup).
+    pub fn depth_target_written_before_this_frame(&self, maxwell3d: &Maxwell3D) -> bool {
+        self.texture_cache.depth_target_written_before_this_frame_from_regs(&maxwell3d.regs)
     }
 }
 

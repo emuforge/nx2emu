@@ -938,6 +938,8 @@ impl TextureCache {
             active_rt_layer_override: -1,
             clear_layer_count: 1,
             drawing_render_targets: false,
+            rt_history: std::sync::Mutex::new(Vec::new()),
+            rt_history_frame_tick: std::sync::atomic::AtomicU64::new(0),
             is_rescaling: false,
             depth_target_padded: false,
             render_target_clip: RenderTargetClip::default(),
@@ -2103,6 +2105,7 @@ impl TextureCache {
 
         runtime.tick_frame();
         self.frame_tick += 1;
+        self.rt_history_frame_tick.store(self.frame_tick, Ordering::Release);
 
         if IMPLEMENTS_ASYNC_DOWNLOADS {
             for mut buffer in self.async_buffers_death_ring.drain(..) {
@@ -3585,6 +3588,143 @@ impl TextureCache {
         image.first_written_frame != 0 && image.first_written_frame < self.frame_tick + 1
     }
 
+    /// Records or updates `image_id` in the lock-free-queryable `rt_history` table.
+    pub(super) fn record_rt_history(&mut self, image_id: ImageId) {
+        let (gpu_addr, format, width, height, first_written_frame) = {
+            let image = &mut self.slot_images[image_id];
+            image.in_rt_history = true;
+            (
+                image.gpu_addr,
+                image.info.format,
+                image.info.size.width,
+                image.info.size.height,
+                image.first_written_frame,
+            )
+        };
+        let mut history = self.rt_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in history.iter_mut() {
+            if entry.image_id == image_id {
+                entry.gpu_addr = gpu_addr;
+                entry.format = format;
+                entry.width = width;
+                entry.height = height;
+                entry.first_written_frame = first_written_frame;
+                return;
+            }
+        }
+        history.push(super::texture_cache_base::RtHistoryEntry {
+            image_id,
+            gpu_addr,
+            format,
+            width,
+            height,
+            first_written_frame,
+        });
+    }
+
+    /// Removes `image_id` from `rt_history` if present.
+    pub(super) fn clear_rt_history(&mut self, image_id: ImageId) {
+        let image = &mut self.slot_images[image_id];
+        if !image.in_rt_history {
+            return;
+        }
+        image.in_rt_history = false;
+        let mut history = self.rt_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.retain(|entry| entry.image_id != image_id);
+    }
+
+    /// Zero-lend variant of [`Self::color_target_written_before_this_frame`] reading Maxwell3D
+    /// registers directly against `rt_history` without touching GPU page tables or lending.
+    #[must_use]
+    pub fn color_target_written_before_this_frame_from_regs(
+        &self,
+        regs: &nx2_gpu::engines::maxwell_3d::regs::Regs,
+        index: u32,
+    ) -> bool {
+        let index = index as usize;
+        if index >= regs.rt.len() {
+            return false;
+        }
+        let rt = &regs.rt[index];
+        let gpu_addr = rt.address();
+        if gpu_addr == 0
+            || rt.format == nx2_gpu::formats::RenderTargetFormat::NONE
+            || rt.width == 0
+            || rt.height == 0
+            || crate::surface::try_pixel_format_from_render_target_format(rt.format).is_none()
+        {
+            return false;
+        }
+        if rt.tile_mode.is_pitch_linear() != 0 && rt.tile_mode.dim_control().0 != 1 {
+            return false;
+        }
+        let mut info = ImageInfo::from_render_target(rt, regs.anti_alias_samples_mode);
+        if Self::use_padded_target_widths() {
+            let clip = &regs.surface_clip;
+            info.size.width = padded_target_width(&info, clip.x() + clip.width());
+        }
+        if info.format == PixelFormat::Invalid {
+            return false;
+        }
+        let tick = self.rt_history_frame_tick.load(Ordering::Acquire);
+        let history = self.rt_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.iter().any(|entry| {
+            entry.gpu_addr == gpu_addr
+                && entry.format == info.format
+                && entry.width == info.size.width
+                && entry.height == info.size.height
+                && entry.first_written_frame != 0
+                && entry.first_written_frame < tick + 1
+        })
+    }
+
+    /// Zero-lend check of whether the bound depth target was first written in an earlier frame,
+    /// allowing depth-only shadow/prepass draws to skip while a cold pipeline builds.
+    #[must_use]
+    pub fn depth_target_written_before_this_frame_from_regs(
+        &self,
+        regs: &nx2_gpu::engines::maxwell_3d::regs::Regs,
+    ) -> bool {
+        if regs.zeta_enable == 0 {
+            return false;
+        }
+        let gpu_addr = regs.zeta.address();
+        if gpu_addr == 0 || regs.zeta_size.width == 0 || regs.zeta_size.height == 0 {
+            return false;
+        }
+        if regs.zeta.tile_mode.is_pitch_linear() != 0 && regs.zeta.tile_mode.dim_control().0 != 1 {
+            return false;
+        }
+        if regs.zeta.tile_mode.is_pitch_linear() == 0
+            && regs.zeta.tile_mode.dim_control().0 == 0
+            && regs.zeta_size.dim_control().0 != 1
+        {
+            return false;
+        }
+        let mut info =
+            ImageInfo::from_zeta(&regs.zeta, &regs.zeta_size, regs.anti_alias_samples_mode);
+        let padded = is_padded_square(&info);
+        let clip_right = regs.surface_clip.x() + regs.surface_clip.width();
+        if padded && clip_right <= info.size.height {
+            info.size.width = info.size.height;
+        } else if !padded && Self::use_padded_target_widths() {
+            info.size.width = padded_target_width(&info, clip_right);
+        }
+        if info.format == PixelFormat::Invalid {
+            return false;
+        }
+        let tick = self.rt_history_frame_tick.load(Ordering::Acquire);
+        let history = self.rt_history.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        history.iter().any(|entry| {
+            entry.gpu_addr == gpu_addr
+                && entry.format == info.format
+                && entry.width == info.size.width
+                && entry.height == info.size.height
+                && entry.first_written_frame != 0
+                && entry.first_written_frame < tick + 1
+        })
+    }
+
     /// Find or create an image view from a guest descriptor
     fn visit_image_view(
         &mut self,
@@ -3740,6 +3880,7 @@ impl TextureCache {
 
     /// An image the guest CPU wrote [cpu_addr, cpu_addr + size) of takes it from guest memory on its next use.
     fn mark_image_written(&mut self, image_id: ImageId, cpu_addr: DAddr, size: u64) {
+        self.clear_rt_history(image_id);
         nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
         let image = &mut self.slot_images[image_id];
         let replaces_whole = Self::has_guest_range(image)
@@ -4265,6 +4406,7 @@ impl TextureCache {
             }
         }
         for id in deleted_images {
+            self.clear_rt_history(id);
             let image = &mut self.slot_images[id];
             image.gpu_written = false;
             image.cpu_replaced_layers.clear();
@@ -5191,6 +5333,7 @@ impl TextureCache {
         let image = &mut self.slot_images[image_id];
         if (image.flags & ImageFlagBits::SparseTiles).any() {
             self.refresh_sparse_tiles(runtime, image_id);
+            self.clear_rt_history(image_id);
             return;
         }
 
@@ -7972,6 +8115,7 @@ impl TextureCache {
         image_id: ImageId,
         immediate_delete: bool,
     ) {
+        self.clear_rt_history(image_id);
         self.untrack_gpu_modified_image(image_id);
         self.image_structure_serial += 1;
         self.images_deleted += 1;
@@ -8603,9 +8747,19 @@ impl TextureCache {
             self.finish_async_overlap_downloads(runtime, true);
         }
         if invalidate {
-            let image = &mut self.slot_images[image_id];
-            image.flags &= !(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
-            let needs_track = (image.flags & ImageFlagBits::Tracked).none();
+            let clear_history = {
+                let image = &mut self.slot_images[image_id];
+                let was_cpu_modified = (image.flags & ImageFlagBits::CpuModified).any();
+                if was_cpu_modified {
+                    image.first_written_frame = 0;
+                }
+                image.flags &= !(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
+                was_cpu_modified
+            };
+            if clear_history {
+                self.clear_rt_history(image_id);
+            }
+            let needs_track = (self.slot_images[image_id].flags & ImageFlagBits::Tracked).none();
             self.untrack_gpu_modified_image(image_id);
             if needs_track {
                 self.track_image(image_id);
@@ -8627,6 +8781,7 @@ impl TextureCache {
                 if self.back_sparse_tiles_whole(runtime, image_id) {
                     self.slot_images[image_id].dirty_ranges.clear();
                     self.refresh_sparse_tiles(runtime, image_id);
+                    self.clear_rt_history(image_id);
                 } else {
                     log_error!(
                         "Sparse tiled image {:#x}: out of memory backing it whole, the GPU \
@@ -8656,13 +8811,22 @@ impl TextureCache {
                     image.guest_size_bytes,
                 );
                 image.flags |= ImageFlagBits::CpuModified | ImageFlagBits::Remapped;
+                self.clear_rt_history(image_id);
                 note_sampling_change();
                 nx2_fast_draw::break_(nx2_fast_draw::Reason::Invalidation, 0);
             }
             self.mark_modification(image_id);
-            let image = &mut self.slot_images[image_id];
-            if self.drawing_render_targets && image.first_written_frame == 0 {
-                image.first_written_frame = self.frame_tick + 1;
+            let record_history = {
+                let image = &mut self.slot_images[image_id];
+                if self.drawing_render_targets && image.first_written_frame == 0 {
+                    image.first_written_frame = self.frame_tick + 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if record_history {
+                self.record_rt_history(image_id);
             }
         }
         self.touch_image(image_id);

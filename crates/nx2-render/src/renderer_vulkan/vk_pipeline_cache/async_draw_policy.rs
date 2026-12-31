@@ -105,6 +105,11 @@ pub const fn decide_native_pending(
     NativeDrawAction::WaitTimed
 }
 
+/// Maximum time spent waiting on a single cold/unbuilt pipeline during a Bounded wait.
+/// Fast GPL links and tiny shaders finish well within 0.5 ms, while capping a single
+/// cold miss at 0.5 ms prevents bursts of new shaders from stalling the GPU thread.
+pub const MAX_SINGLE_PIPELINE_WAIT_US: i64 = 500;
+
 /// Waits for a pending pipeline at most what is left of this frame's wait budget, and takes the
 /// time spent from it.
 /// - `budget_left_us`: microseconds left of this frame's wait budget.
@@ -126,4 +131,46 @@ pub fn wait_within_budget(
     *budget_left_us -= spent;
     *used_us += spent;
     built
+}
+
+/// Like [`wait_within_budget`], but also caps a single pipeline wait at `max_single_wait_us`.
+pub fn wait_within_capped_budget(
+    budget_left_us: &mut i64,
+    used_us: &mut i64,
+    max_single_wait_us: i64,
+    wait_for: impl FnOnce(Duration) -> bool,
+) -> bool {
+    if *budget_left_us <= 0 || max_single_wait_us <= 0 {
+        return false;
+    }
+    let timeout_us = (*budget_left_us).min(max_single_wait_us);
+    let begin = Instant::now();
+    let built = wait_for(Duration::from_micros(timeout_us as u64));
+    let spent = begin.elapsed().as_nanos().div_ceil(1000) as i64;
+    *budget_left_us -= spent;
+    *used_us += spent;
+    built
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_within_capped_budget_limits_single_wait_timeout() {
+        let mut budget = 4000;
+        let mut used = 0;
+        let mut seen = Duration::ZERO;
+        let built = wait_within_capped_budget(
+            &mut budget,
+            &mut used,
+            MAX_SINGLE_PIPELINE_WAIT_US,
+            |timeout| {
+                seen = timeout;
+                false
+            },
+        );
+        assert!(!built);
+        assert_eq!(seen, Duration::from_micros(MAX_SINGLE_PIPELINE_WAIT_US as u64));
+    }
 }

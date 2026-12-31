@@ -862,9 +862,8 @@ struct BuildState {
 /// What the build made, set once
 #[derive(Default)]
 struct BuiltPipelines {
-    /// They live as long as the pipeline linked from them.
-    _interface_libraries: [vkw::Pipeline; 2],
-    _shader_libraries: [Option<Arc<GplLibrary>>; 2],
+    /// Cached libraries linked into `pipeline`: `[VertexInput, PreRasterization, Fragment, FragmentOutput]`.
+    _gpl_libraries: [Option<Arc<GplLibrary>>; 4],
     pipeline: vkw::Pipeline,
     // Mesh emulation (MeshEmulationSetup).
     _mesh_vertex_module: vkw::ShaderModule,
@@ -908,6 +907,7 @@ struct Shared {
 
     state: Mutex<BuildState>,
     built: OnceLock<BuiltPipelines>,
+    wait_timed_out: AtomicBool,
 }
 
 /// The build counts as complete once its task is released, run or not: one dropped before it
@@ -1366,7 +1366,10 @@ impl Shared {
         if !vertex_binding_divisors.is_empty() {
             vertex_input_ci = vertex_input_ci.push_next(&mut input_divisor_ci);
         }
-        let has_tess_stages = spv_modules[1].is_some() || spv_modules[2].is_some();
+        let is_mesh = self.is_mesh_pipeline();
+        let has_tess_stages = !is_mesh
+            && mesh_emulation.is_none()
+            && (spv_modules[1].is_some() || spv_modules[2].is_some());
         let mut input_assembly_topology =
             maxwell_to_vk::primitive_topology(device, state.topology());
         if input_assembly_topology == vk::PrimitiveTopology::PATCH_LIST {
@@ -1508,13 +1511,14 @@ impl Shared {
             .logic_op_enable(dynamic.logic_op_enable() != 0)
             .logic_op(vk::LogicOp::from_raw(dynamic.logic_op().cast_signed()))
             .attachments(&cb_attachments);
-        let is_mesh = self.is_mesh_pipeline();
         let dynamic_states = self.dynamic_states();
         let dynamic_state_ci =
             vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let subgroup_size_ci = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
             .required_subgroup_size(GUEST_WARP_SIZE);
         let mut shader_stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = Vec::new();
+        let mut stage_spirv_hashes: Vec<[u64; 2]> = Vec::new();
+        let mut stage_shader_names: Vec<u64> = Vec::new();
         for (stage, info) in self.stage_infos.iter().enumerate() {
             if spv_modules[stage].is_null() {
                 continue;
@@ -1551,6 +1555,8 @@ impl Shared {
                 shader_stage.p_next = (&raw const subgroup_size_ci).cast();
             }
             shader_stages.push(shader_stage);
+            stage_spirv_hashes.push(build_state.spirv_hashes[stage]);
+            stage_shader_names.push(key.unique_hashes[stage + 1]);
         }
         // Mesh emulation draws a plain point, line or triangle list without vertex attributes.
         let emulation_vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
@@ -1601,19 +1607,36 @@ impl Shared {
         }
         let logical = device.get_logical();
         let cache = **self.pipeline_cache;
+        let gpl_vertex_fragment = !is_mesh
+            && matches!(
+                &*shader_stages,
+                [vertex, fragment]
+                    if vertex.stage == vk::ShaderStageFlags::VERTEX
+                        && fragment.stage == vk::ShaderStageFlags::FRAGMENT
+            );
+        let gpl_mesh_fragment = is_mesh
+            && mesh_emulation.is_none()
+            && (matches!(
+                &*shader_stages,
+                [mesh, fragment]
+                    if mesh.stage == vk::ShaderStageFlags::MESH_EXT
+                        && fragment.stage == vk::ShaderStageFlags::FRAGMENT
+            ) || matches!(
+                &*shader_stages,
+                [task, mesh, fragment]
+                    if task.stage == vk::ShaderStageFlags::TASK_EXT
+                        && mesh.stage == vk::ShaderStageFlags::MESH_EXT
+                        && fragment.stage == vk::ShaderStageFlags::FRAGMENT
+            ));
         if let Some(fragment_workers) = fragment_workers
             && self.binaries.is_none()
-            && !is_mesh
             && mesh_emulation.is_none()
             && state.xfb_enabled() == 0
             && (rasterization_ci.rasterizer_discard_enable == vk::FALSE
                 || state.extended_dynamic_state_2() != 0)
-            && let [vertex, fragment] = &*shader_stages
-            && vertex.stage == vk::ShaderStageFlags::VERTEX
-            && fragment.stage == vk::ShaderStageFlags::FRAGMENT
+            && (gpl_vertex_fragment || gpl_mesh_fragment)
         {
-            let hashes = &build_state.spirv_hashes;
-            // SAFETY: what the info points to lives in this function, with a vertex and a fragment stage.
+            // SAFETY: what the info points to lives in this function, with matching stage slices.
             let linked = unsafe {
                 build_fast_linked_graphics_pipeline(
                     logical,
@@ -1621,14 +1644,14 @@ impl Shared {
                     &pipeline_ci,
                     fragment_workers,
                     self.library_cache.as_deref(),
-                    [hashes[0], hashes[NUM_STAGES - 1]],
-                    [key.unique_hashes[1], key.unique_hashes[5]],
+                    &stage_spirv_hashes,
+                    &stage_shader_names,
+                    is_mesh,
                 )
             };
             match linked {
                 Ok(linked) => {
-                    built._interface_libraries = linked.interface_libraries;
-                    built._shader_libraries = linked.shader_libraries;
+                    built._gpl_libraries = linked.libraries;
                     built.pipeline = linked.pipeline;
                 }
                 Err(vk::Result::ERROR_DEVICE_LOST) => return Err(vk::Result::ERROR_DEVICE_LOST),
@@ -3515,6 +3538,7 @@ impl GraphicsPipeline {
             distribution_allocator: Mutex::new(None),
             state: Mutex::new(BuildState { spirv: stages, ..Default::default() }),
             built: OnceLock::new(),
+            wait_timed_out: AtomicBool::new(false),
             stage_infos,
         });
 
@@ -4078,6 +4102,18 @@ impl GraphicsPipeline {
     #[must_use]
     pub fn wait_built(&self, timeout: Duration) -> bool {
         self.build.wait_for(timeout)
+    }
+
+    /// True once a single capped bounded wait has already timed out for this pipeline.
+    #[must_use]
+    pub fn wait_timed_out(&self) -> bool {
+        self.shared.wait_timed_out.load(Ordering::Relaxed)
+    }
+
+    /// Marks that a single capped bounded wait timed out for this pipeline so later draws skip
+    /// immediately instead of re-burning the frame budget.
+    pub fn mark_wait_timed_out(&self) {
+        self.shared.wait_timed_out.store(true, Ordering::Relaxed);
     }
 
     #[must_use]

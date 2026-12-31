@@ -172,6 +172,8 @@ pub struct ImageBase {
     pub load_tick: u64,
     /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
     pub first_written_frame: u64,
+    /// True while this image has an active entry in `TextureCache::rt_history`.
+    pub in_rt_history: bool,
     pub xenoblade_gob_view: bool,
     /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
     /// memory keeps it: those bytes stay in this image's GOB order.
@@ -256,6 +258,7 @@ impl ImageBase {
             newest_alias_tick: 0,
             load_tick: 0,
             first_written_frame: 0,
+            in_rt_history: false,
             xenoblade_gob_view: false,
             gpu_written: false,
             storage_written_levels: 0,

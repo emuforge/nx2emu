@@ -50,8 +50,9 @@ use nx2_gpu::engines::maxwell_3d::regs::{
 use nx2_gpu::formats::{DepthFormat, RenderTargetFormat};
 
 use self::async_draw_policy::{
-    NativeDrawAction, NativePendingMode, can_discard_pending_draw, color_writes_have_history,
-    decide_native_pending, native_mesh_allows_skip, wait_within_budget,
+    MAX_SINGLE_PIPELINE_WAIT_US, NativeDrawAction, NativePendingMode, can_discard_pending_draw,
+    color_writes_have_history, decide_native_pending, native_mesh_allows_skip,
+    wait_within_capped_budget,
 };
 use self::evicted_pointer_slots::EvictedPointerSlots;
 use self::mesh_vertex_input::{MeshVertexInputs, can_seed_mesh_vertex_input};
@@ -938,6 +939,7 @@ struct AsyncRuntimeBuild {
     keep_pointers: evicted_pointer_slots::Slots,
     snapshot_bytes: usize,
     evicted: bool,
+    wait_timed_out: bool,
     /// What the job has and leaves. In C++ it writes into the entry.
     result: Arc<Mutex<AsyncResult>>,
 }
@@ -3708,20 +3710,30 @@ impl PipelineCache {
         let jobs = Arc::clone(&self.shared.shader_jobs);
         let mesh_draw = maxwell3d.regs.is_mesh_enabled();
         let mut synchronous_retry = self.synchronous_runtime_retries.remove(&key.hash_value());
-        if let Some(job) = self.async_runtime_builds.get(&key).map(|entry| entry.job.clone()) {
+        if let Some((job, already_timed_out)) = self
+            .async_runtime_builds
+            .get(&key)
+            .map(|entry| (entry.job.clone(), entry.wait_timed_out))
+        {
             if !job.ready() {
                 let action = self.evaluate_pending_draw_action(caches, maxwell3d, None);
                 let mut ready = false;
-                if action != NativeDrawAction::Skip {
+                if action != NativeDrawAction::Skip
+                    && !(action == NativeDrawAction::WaitTimed && already_timed_out)
+                {
                     let begin = Instant::now();
                     ready = true;
                     if action == NativeDrawAction::WaitTimed {
-                        ready = wait_within_budget(
+                        ready = wait_within_capped_budget(
                             &mut self.native_wait_budget_us,
                             &mut self.native_wait_used_us,
+                            MAX_SINGLE_PIPELINE_WAIT_US,
                             |timeout| jobs.wait_for(&job, timeout),
                         );
                         self.log_bounded_waits();
+                        if !ready && let Some(entry) = self.async_runtime_builds.get_mut(&key) {
+                            entry.wait_timed_out = true;
+                        }
                     } else {
                         jobs.run_or_wait(&job);
                     }
@@ -3796,10 +3808,13 @@ impl PipelineCache {
                     )
                 };
                 if async_result == AsyncSubmitResult::DeferredQueueFull
-                    && pending_action == NativeDrawAction::Skip
+                    && matches!(
+                        pending_action,
+                        NativeDrawAction::Skip | NativeDrawAction::WaitTimed
+                    )
                 {
-                    // Frame budget is already exhausted and async queue is saturated: defer without
-                    // stalling the GPU thread, preserving eviction/pointer metadata for the retry.
+                    // Async queue is saturated on a skippable draw: defer without stalling the GPU
+                    // thread, preserving eviction/pointer metadata for the retry.
                     if let Some(keep) = &keep {
                         self.evicted_pointer_slots.remember(hash, keep);
                     }
@@ -3817,14 +3832,18 @@ impl PipelineCache {
                     }
                     let job = self.async_runtime_builds[&key].job.clone();
                     let begin = Instant::now();
-                    let ready = wait_within_budget(
+                    let ready = wait_within_capped_budget(
                         &mut self.native_wait_budget_us,
                         &mut self.native_wait_used_us,
+                        MAX_SINGLE_PIPELINE_WAIT_US,
                         |timeout| jobs.wait_for(&job, timeout),
                     );
                     self.log_bounded_waits();
                     if let Some(entry) = self.async_runtime_builds.get_mut(&key) {
                         entry.translate_wait += begin.elapsed();
+                        if !ready {
+                            entry.wait_timed_out = true;
+                        }
                     }
                     if !ready {
                         log_skipped_pipeline_lookup(mesh_draw);
@@ -4126,45 +4145,66 @@ impl PipelineCache {
         }
         let mode = Self::native_mode();
         let regs = &maxwell3d.regs;
-        if regs.is_mesh_enabled() && mode != NativePendingMode::Wait {
-            let Some(pipeline) = pipeline else {
-                // Before translation we do not know whether the mesh pipeline is emulated or writes
-                // storage, so keep non-forced mesh draws on the synchronous path.
-                return NativeDrawAction::Wait;
-            };
-            let emulated_mesh = pipeline.is_emulated_mesh();
-            let writes_storage = pipeline.writes_storage();
-            let counts_samples = regs.zpass_pixel_count_enable != 0;
-            if !native_mesh_allows_skip(emulated_mesh, writes_storage, counts_samples) {
-                static LOGGED: AtomicU32 = AtomicU32::new(0);
-                if !emulated_mesh && LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
-                    log_info!(
-                        "Mesh pipeline {:016x} is still building and {}: its draw waits",
-                        pipeline.key().hash_value(),
-                        if writes_storage { "writes storage" } else { "the Z-pass counter is on" }
-                    );
-                }
-                return NativeDrawAction::Wait;
-            }
-        }
-        // A native draw counts as depth-tested only when every render target it writes color into
-        // was first written in an earlier frame, which the title redraws every frame: some titles
-        // bake terrain once with depth-tested draws, and a bound depth buffer alone doesn't test.
         let writes_color = |rt_index: u32| {
             let color_mask = if regs.color_mask_common != 0 { 0 } else { rt_index as usize };
             regs.rt.get(rt_index as usize).is_some_and(|rt| {
                 rt.format != RenderTargetFormat::NONE && regs.color_mask[color_mask].raw != 0
             })
         };
-        let depth_tested = mode != NativePendingMode::Wait
-            && regs.zeta_enable != 0
-            && regs.depth_test_enable != 0
-            && color_writes_have_history(
-                regs.rt_control.count().min(regs.rt.len() as u32),
+        let rt_count = regs.rt_control.count().min(regs.rt.len() as u32);
+        let writes_any_color = (0..rt_count).any(|i| writes_color(regs.rt_control.map(i as usize)));
+        if regs.is_mesh_enabled() && mode != NativePendingMode::Wait {
+            match pipeline {
+                None => {
+                    if !self.shared.device.is_ext_mesh_shader_supported() {
+                        return NativeDrawAction::Wait;
+                    }
+                }
+                Some(pipeline) => {
+                    let emulated_mesh = pipeline.is_emulated_mesh();
+                    let writes_storage = pipeline.writes_storage();
+                    // Visible scene meshes and depth-writing shadow/prepass meshes follow the
+                    // same skip policy as vertex draws; pure occlusion probes write neither color
+                    // nor depth and continue waiting.
+                    let counts_samples = regs.zpass_pixel_count_enable != 0
+                        && !writes_any_color
+                        && regs.depth_write_enabled == 0;
+                    if !native_mesh_allows_skip(emulated_mesh, writes_storage, counts_samples) {
+                        static LOGGED: AtomicU32 = AtomicU32::new(0);
+                        if !emulated_mesh && LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+                            log_info!(
+                                "Mesh pipeline {:016x} is still building and {}: its draw waits",
+                                pipeline.key().hash_value(),
+                                if writes_storage {
+                                    "writes storage"
+                                } else {
+                                    "the Z-pass counter is on"
+                                }
+                            );
+                        }
+                        return NativeDrawAction::Wait;
+                    }
+                }
+            }
+        }
+        // A native draw counts as depth-tested only when every render target it writes color into
+        // (or its depth target for a depth-only shadow/prepass draw) was first written in an
+        // earlier frame, which the title redraws every frame.
+        let has_target_history = if writes_any_color {
+            color_writes_have_history(
+                rt_count,
                 |index| regs.rt_control.map(index as usize),
                 writes_color,
                 |rt_index| caches.color_target_written_before_this_frame(maxwell3d, rt_index),
-            );
+            )
+        } else {
+            regs.depth_write_enabled != 0
+                && caches.depth_target_written_before_this_frame(maxwell3d)
+        };
+        let depth_tested = mode != NativePendingMode::Wait
+            && regs.zeta_enable != 0
+            && regs.depth_test_enable != 0
+            && has_target_history;
         // Native draws are judged by the heuristic only when a mode other than Wait is chosen.
         let element_count = maxwell3d.draw_manager.draw_state.draw_element_count;
         let can_discard = can_discard_pending_draw(
@@ -4200,15 +4240,19 @@ impl PipelineCache {
             }
             NativeDrawAction::Skip => {}
             NativeDrawAction::WaitTimed => {
-                let built = wait_within_budget(
-                    &mut self.native_wait_budget_us,
-                    &mut self.native_wait_used_us,
-                    |timeout| pipeline.wait_built(timeout),
-                );
-                self.log_bounded_waits();
-                if built {
-                    self.register_unlent_graphics(key, pointer);
-                    return Some(pointer);
+                if !pipeline.wait_timed_out() {
+                    let built = wait_within_capped_budget(
+                        &mut self.native_wait_budget_us,
+                        &mut self.native_wait_used_us,
+                        MAX_SINGLE_PIPELINE_WAIT_US,
+                        |timeout| pipeline.wait_built(timeout),
+                    );
+                    self.log_bounded_waits();
+                    if built {
+                        self.register_unlent_graphics(key, pointer);
+                        return Some(pointer);
+                    }
+                    pipeline.mark_wait_timed_out();
                 }
             }
         }
@@ -4240,14 +4284,18 @@ impl PipelineCache {
                 return false;
             }
             NativeDrawAction::WaitTimed => {
-                let built = wait_within_budget(
-                    &mut self.native_wait_budget_us,
-                    &mut self.native_wait_used_us,
-                    |timeout| pipeline.wait_built(timeout),
-                );
-                self.log_bounded_waits();
-                if built {
-                    return false;
+                if !pipeline.wait_timed_out() {
+                    let built = wait_within_capped_budget(
+                        &mut self.native_wait_budget_us,
+                        &mut self.native_wait_used_us,
+                        MAX_SINGLE_PIPELINE_WAIT_US,
+                        |timeout| pipeline.wait_built(timeout),
+                    );
+                    self.log_bounded_waits();
+                    if built {
+                        return false;
+                    }
+                    pipeline.mark_wait_timed_out();
                 }
             }
             NativeDrawAction::Skip => {}
@@ -5696,6 +5744,7 @@ impl PipelineCache {
                 keep_pointers: keep_pointers.cloned().unwrap_or_default(),
                 snapshot_bytes,
                 evicted,
+                wait_timed_out: false,
                 result,
             },
         );
