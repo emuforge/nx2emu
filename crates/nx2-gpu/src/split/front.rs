@@ -762,21 +762,23 @@ impl Context<'_> {
         // Fast path for `INDEX_BUFFER_FIRST` (`0x5f7`), `INDEX_BUFFER_COUNT` (`0x5f8`),
         // `CLEAR_REPORT_VALUE` (`0x54c`), `RENDER_ENABLE_MODE` (`0x556`), and
         // `REPORT_SEMAPHORE_QUERY` (`0x6c3`) — together >96% of remaining executable 3D calls —
-        // avoiding `front_threed_slow` and its 40-arm match in non-Replay mode.
-        if !method_back_owned
-            && matches!(
-                method,
-                INDEX_BUFFER_FIRST
-                    | INDEX_BUFFER_COUNT
-                    | reg_index::CLEAR_REPORT_VALUE
-                    | maxwell_3d::RENDER_ENABLE_MODE
-                    | REPORT_SEMAPHORE_QUERY
-            )
-        {
+        // avoiding `front_threed_slow` and its 40-arm match in non-Replay mode (including clearing
+        // stale `back_owned` status inline when a prior back macro touched the register).
+        if matches!(
+            method,
+            INDEX_BUFFER_FIRST
+                | INDEX_BUFFER_COUNT
+                | reg_index::CLEAR_REPORT_VALUE
+                | maxwell_3d::RENDER_ENABLE_MODE
+                | REPORT_SEMAPHORE_QUERY
+        ) {
             let control = self.channel.engines.maxwell_3d.shadow_state.shadow_ram_control;
             if control != ShadowRamControl::Replay {
                 let tracked =
                     matches!(control, ShadowRamControl::Track | ShadowRamControl::TrackWithFilter);
+                if method_back_owned {
+                    self.channel.front.update_back_owned(method, Some(0), tracked.then_some(0));
+                }
                 let maxwell_3d = &mut self.channel.engines.maxwell_3d;
                 if tracked {
                     maxwell_3d.shadow_state.reg_array_fixed_mut()[method] = argument;

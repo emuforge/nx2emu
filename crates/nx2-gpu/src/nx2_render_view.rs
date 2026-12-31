@@ -28,9 +28,9 @@ pub type KeyMaskArray = [u64; MASK_WORDS];
 
 const NUM_VERTEX_ARRAYS: usize = 32;
 
-/// The words a draw reads, one bit per register: all but the constant buffer data words and the
-/// write offset they advance, the firmware and shadow scratch (written all the time, read by no
-/// draw).
+/// The words a draw reads, one bit per register: excludes back-only/unread control registers
+/// (constant buffer setup/data/binds, semaphore reports, upload/DMA/syncpoint triggers, falcon,
+/// shadow scratch, draw-range words sent via `Packet::draw`, and unread unknown register `0x3e0`).
 pub const WATCH_MASK: KeyMaskArray = {
     let mut mask = [u64::MAX; MASK_WORDS];
     const fn unwatch(mask: &mut KeyMaskArray, first: usize, count: usize) {
@@ -40,8 +40,19 @@ pub const WATCH_MASK: KeyMaskArray = {
             i += 1;
         }
     }
-    unwatch(&mut mask, reg_index::CONST_BUFFER + 3, 1);
+    unwatch(&mut mask, reg_index::UPLOAD, 14);
+    unwatch(&mut mask, reg_index::SYNC_INFO, 1);
+    unwatch(&mut mask, 0x3e0, 1);
+    unwatch(&mut mask, reg_index::VERTEX_BUFFER, size_of::<VertexBuffer>() / size_of::<u32>());
+    unwatch(&mut mask, reg_index::CLEAR_REPORT_VALUE, 1);
+    unwatch(&mut mask, reg_index::REPORT_SEMAPHORE, 4);
+    unwatch(&mut mask, reg_index::CONST_BUFFER, 4);
     unwatch(&mut mask, maxwell_3d::CONST_BUFFER_DATA, NUM_CB_DATA);
+    unwatch(&mut mask, 0x904, 1);
+    unwatch(&mut mask, 0x90c, 1);
+    unwatch(&mut mask, 0x914, 1);
+    unwatch(&mut mask, 0x91c, 1);
+    unwatch(&mut mask, 0x924, 1);
     unwatch(&mut mask, reg_index::FALCON, 32);
     unwatch(&mut mask, reg_index::SHADOW_SCRATCH, 0x100);
     mask

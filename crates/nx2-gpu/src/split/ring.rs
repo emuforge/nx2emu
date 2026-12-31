@@ -109,6 +109,10 @@ pub(crate) enum Entry {
     NoteOwedListWord { device: DAddr, value: u32 },
     /// Zero-alloc inline `renderer.nx2_release_list_slot(slot)`.
     ReleaseListSlot(u32),
+    /// Zero-alloc inline `context.signal_sync_point(id)`.
+    SignalSyncPoint(u32),
+    /// Zero-alloc inline `context.wait_for_idle()`.
+    WaitForIdle,
     /// General deferred closure (rare control-plane operations), indexed into [`Batch::calls`].
     Call(u32),
 }
@@ -391,6 +395,16 @@ impl<T> Front<T> {
     /// Zero-alloc list slot release.
     pub fn release_list_slot(&mut self, slot: u32) {
         self.push(Entry::ReleaseListSlot(slot));
+    }
+
+    /// Zero-alloc syncpoint increment.
+    pub fn signal_sync_point(&mut self, id: u32) {
+        self.push(Entry::SignalSyncPoint(id));
+    }
+
+    /// Zero-alloc wait-for-idle.
+    pub fn wait_for_idle(&mut self) {
+        self.push(Entry::WaitForIdle);
     }
 
     /// Holds automatic batch publishing while true (`GpuSplit::PublishHold`).
@@ -1072,7 +1086,9 @@ mod tests {
                         | Entry::FastDrawBreak
                         | Entry::FastDrawSync
                         | Entry::NoteOwedListWord { .. }
-                        | Entry::ReleaseListSlot(_) => {}
+                        | Entry::ReleaseListSlot(_)
+                        | Entry::SignalSyncPoint(_)
+                        | Entry::WaitForIdle => {}
                         Entry::Call(idx) => {
                             if let Some(f) = batch.calls[idx as usize].take() {
                                 f(&mut seen);

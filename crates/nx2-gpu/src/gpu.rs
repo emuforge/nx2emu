@@ -1029,7 +1029,8 @@ impl Context<'_> {
     /// `WaitForIdle`.
     pub(crate) fn wait_for_idle(&mut self) {
         if let Some(split) = &mut self.shared.split {
-            return split.defer(|context| context.wait_for_idle());
+            split.ring.wait_for_idle();
+            return;
         }
         (self.shared.busy, self.shared.sent) = (true, false);
         self.shared.renderer.wait_for_idle();
@@ -1043,7 +1044,7 @@ impl Context<'_> {
     /// `SignalSyncPoint`: the syncpoint goes up once the work before is done.
     pub(crate) fn signal_sync_point(&mut self, id: u32) {
         if let Some(split) = &mut self.shared.split {
-            split.defer(move |context| context.signal_sync_point(id));
+            split.ring.signal_sync_point(id);
             let pos = split.ring.position();
             split.writes.note_syncpoint_increment(id, pos);
             return;

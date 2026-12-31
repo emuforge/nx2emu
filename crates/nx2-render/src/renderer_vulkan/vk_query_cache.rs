@@ -2158,6 +2158,71 @@ impl QueryCacheRuntime {
         self.set_hcr(context, was_running, setup);
     }
 
+    /// Executes host conditional rendering strictly on `"GPURender"` using a buffer handle and
+    /// offset already resolved and synchronized on `"draws"`, without touching `BufferCache`.
+    pub fn begin_host_conditional_rendering_pre_resolved(
+        &mut self,
+        context: &mut QueryContext<'_>,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        is_equal: bool,
+        compare_to_zero: bool,
+        direct: bool,
+    ) {
+        if direct {
+            self.hcr_buffer = buffer;
+            self.hcr_offset = offset;
+            if self.is_host_conditional_rendering_set()
+                && self.hcr_setup.buffer == self.hcr_buffer
+                && self.hcr_setup.offset == self.hcr_offset
+            {
+                return;
+            }
+            let was_running = self.segments.hcr_is_running();
+            if was_running {
+                self.pause_host_conditional_rendering(context);
+            }
+            let setup = HcrSetup {
+                buffer: self.hcr_buffer,
+                offset: self.hcr_offset,
+                flags: if is_equal {
+                    vk::ConditionalRenderingFlagsEXT::INVERTED
+                } else {
+                    vk::ConditionalRenderingFlagsEXT::empty()
+                },
+            };
+            self.set_hcr(context, was_running, setup);
+            return;
+        }
+        let was_running = self.segments.hcr_is_running();
+        if was_running {
+            self.pause_host_conditional_rendering(context);
+        }
+        let resolve_buffer = *self.hcr_resolve_buffer;
+        self.conditional_resolve_pass
+            .as_mut()
+            .expect("the device has conditional rendering")
+            .resolve(
+                context.scheduler,
+                context.descriptor_pool,
+                context.compute_pass_descriptor_queue,
+                resolve_buffer,
+                buffer,
+                offset as u32,
+                compare_to_zero,
+            );
+        let setup = HcrSetup {
+            buffer: resolve_buffer,
+            offset: 0,
+            flags: if is_equal {
+                vk::ConditionalRenderingFlagsEXT::empty()
+            } else {
+                vk::ConditionalRenderingFlagsEXT::INVERTED
+            },
+        };
+        self.set_hcr(context, was_running, setup);
+    }
+
     fn trace_conditional_rendering(
         &self,
         context: &QueryContext<'_>,

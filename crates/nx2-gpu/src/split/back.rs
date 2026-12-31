@@ -294,6 +294,12 @@ impl BackState {
                 Entry::ReleaseListSlot(slot) => {
                     self.gpu.shared.renderer.nx2_release_list_slot(slot);
                 }
+                Entry::SignalSyncPoint(id) => {
+                    self.context(|context| context.signal_sync_point(id));
+                }
+                Entry::WaitForIdle => {
+                    self.context(|context| context.wait_for_idle());
+                }
                 Entry::Channel(id) => {
                     self.current = id;
                     self.context(|context| context.bind_channel());
@@ -368,6 +374,14 @@ impl BackState {
                             }
                             Entry::ReleaseListSlot(slot) => {
                                 context.shared.renderer.nx2_release_list_slot(slot);
+                                1
+                            }
+                            Entry::SignalSyncPoint(id) => {
+                                context.signal_sync_point(id);
+                                1
+                            }
+                            Entry::WaitForIdle => {
+                                context.wait_for_idle();
                                 1
                             }
                             Entry::Multi { class, method, count, pending } => {
@@ -667,7 +681,9 @@ impl Context<'_> {
             | Entry::FastDrawBreak
             | Entry::FastDrawSync
             | Entry::NoteOwedListWord { .. }
-            | Entry::ReleaseListSlot(_) => {}
+            | Entry::ReleaseListSlot(_)
+            | Entry::SignalSyncPoint(_)
+            | Entry::WaitForIdle => {}
         }
     }
 

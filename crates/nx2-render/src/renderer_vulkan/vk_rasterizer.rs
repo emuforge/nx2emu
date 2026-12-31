@@ -1760,7 +1760,19 @@ enum RenderPacketKind {
     SurfaceCopy,
     DmaCopyTexture,
     TickFrameRender,
+    BeginConditionalRendering,
     EndConditionalRendering,
+}
+
+#[derive(Default)]
+struct PostedConditionalRendering {
+    commands: CommandArena,
+    stamp: u64,
+    buffer: vk::Buffer,
+    offset: vk::DeviceSize,
+    is_equal: bool,
+    compare_to_zero: bool,
+    direct: bool,
 }
 
 struct PostedDmaCopyTexture {
@@ -1941,6 +1953,7 @@ struct RenderSlot {
     surface_copy: Option<PostedSurfaceCopy>,
     dma_copy_texture: Option<PostedDmaCopyTexture>,
     query_report: PostedQueryReport,
+    conditional_rendering: PostedConditionalRendering,
     fence_op: Option<Operation>,
 }
 
@@ -3631,6 +3644,21 @@ impl RasterizerVulkan {
                 }
             }
             RenderPacketKind::TickFrameRender => self.tick_frame_render(),
+            RenderPacketKind::BeginConditionalRendering => {
+                let cr = &mut slot.conditional_rendering;
+                self.scheduler.play_collected_arena(&cr.commands, cr.stamp, 0);
+                let (buffer, offset, is_equal, compare_to_zero, direct) =
+                    (cr.buffer, cr.offset, cr.is_equal, cr.compare_to_zero, cr.direct);
+                let (_, runtime, mut context) = self.query_parts_render(None);
+                runtime.begin_host_conditional_rendering_pre_resolved(
+                    &mut context,
+                    buffer,
+                    offset,
+                    is_equal,
+                    compare_to_zero,
+                    direct,
+                );
+            }
             RenderPacketKind::EndConditionalRendering => {
                 queries_render!(self, None, end_host_conditional_rendering());
             }
@@ -10252,9 +10280,9 @@ impl RasterizerVulkan {
     }
 
     /// The upstream reference `RasterizerVulkan::AccelerateConditionalRendering` (`vk_rasterizer.cpp:6736-6762`):
-    /// static render enable (`override != UseRenderEnable` or `True`/`False`) is decided from
-    /// `GPUBack`'s registers without draining `GPURender`, posting `EndConditionalRendering` only
-    /// when a dynamic conditional render may be active.
+    /// Unlends static render-enable (`True`/`False`/override) and dynamic hardware conditional
+    /// rendering (`Conditional`, plus non-query-cache `IfEqual`/`IfNotEqual`) without draining
+    /// `"GPURender"`.
     pub fn try_unlend_conditional_rendering(
         &mut self,
         channel: &mut ChannelInfo<'_>,
@@ -10286,8 +10314,138 @@ impl RasterizerVulkan {
             }
             return Some(false);
         }
+        if !self.device.is_ext_conditional_rendering()
+            || crate::query_cache::frame_trace::enabled()
+        {
+            self.host_conditional_may_be_set = true;
+            return None;
+        }
+        let gpu_addr = regs.render_enable.address();
+        let Some(cpu_addr_1) = channel.gpu_memory.gpu_to_cpu_address(gpu_addr) else {
+            self.host_conditional_may_be_set = true;
+            return None;
+        };
+        let (target_addr, target_size, is_equal, compare_to_zero, direct) = match mode {
+            ComparisonMode::Conditional => (cpu_addr_1, 8u32, true, true, false),
+            ComparisonMode::IfEqual | ComparisonMode::IfNotEqual => {
+                let Some(cpu_addr_2) = channel.gpu_memory.gpu_to_cpu_address(gpu_addr + 16) else {
+                    self.host_conditional_may_be_set = true;
+                    return None;
+                };
+                // Only fast-path IfEqual/IfNotEqual when neither address touches QueryCache so
+                // `is_in_qc` and `qc_dirty` are guaranteed false without touching `cached_queries`.
+                if self.query_cache.page_filter.any(cpu_addr_1, 8)
+                    || self.query_cache.page_filter.any(cpu_addr_2, 8)
+                {
+                    self.host_conditional_may_be_set = true;
+                    return None;
+                }
+                if !self.note_cpu_writes_unlent() || !self.try_unlend_flush_caching(channel) {
+                    self.host_conditional_may_be_set = true;
+                    return None;
+                }
+                let in_bc_1 = self.buffer_cache.is_region_gpu_modified(cpu_addr_1, 8);
+                let in_bc_2 = self.buffer_cache.is_region_gpu_modified(cpu_addr_2, 8);
+                if !in_bc_1 && !in_bc_2 {
+                    if self.host_conditional_may_be_set {
+                        self.host_conditional_may_be_set = false;
+                        if !self.render_flush_active.load(Ordering::Relaxed) {
+                            self.render_flush_active.store(true, Ordering::Release);
+                        }
+                        self.unlend_sequence += 1;
+                        let seq = self.unlend_sequence;
+                        let host = self.render_follower.as_mut().expect("render_follower checked");
+                        host.sender.emplace(seq, |slot| {
+                            slot.kind = RenderPacketKind::EndConditionalRendering;
+                        });
+                    }
+                    return Some(false);
+                }
+                let driver_id = self.device.get_driver_id();
+                if matches!(
+                    driver_id,
+                    vk::DriverId::QUALCOMM_PROPRIETARY
+                        | vk::DriverId::ARM_PROPRIETARY
+                        | vk::DriverId::MESA_TURNIP
+                        | vk::DriverId::MOLTENVK
+                ) {
+                    self.host_conditional_may_be_set = true;
+                    return None;
+                }
+                let equal_check = mode == ComparisonMode::IfEqual;
+                if !in_bc_1 && self.device_memory.read_u64(cpu_addr_1) == 0 {
+                    (cpu_addr_2, 8u32, equal_check, false, true)
+                } else if !in_bc_2 && self.device_memory.read_u64(cpu_addr_2) == 0 {
+                    (cpu_addr_1, 8u32, equal_check, false, true)
+                } else {
+                    (cpu_addr_1, 24u32, equal_check, false, false)
+                }
+            }
+            _ => {
+                self.host_conditional_may_be_set = true;
+                return None;
+            }
+        };
+        if mode == ComparisonMode::Conditional
+            && (!self.note_cpu_writes_unlent() || !self.try_unlend_flush_caching(channel))
+        {
+            self.host_conditional_may_be_set = true;
+            return None;
+        }
+        self.buffer_cache_runtime.arena().begin_collect(CommandArena::default());
+        let (vk_buf, vk_off) = {
+            let Self {
+                buffer_cache,
+                buffer_cache_runtime,
+                memory_allocator,
+                unlend_capture,
+                ..
+            } = self;
+            let mut back_runtime = vk_buffer_cache::Runtime {
+                this: buffer_cache_runtime,
+                memory_allocator,
+                scheduler: None,
+                state_tracker: None,
+                staging_pool: None,
+                guest_descriptor_queue: unlend_capture,
+                compute_pass_descriptor_queue: None,
+                descriptor_pool: None,
+            };
+            let (buffer_id, offset) = buffer_cache.obtain_cpu_buffer(
+                &mut back_runtime,
+                target_addr,
+                target_size,
+                ObtainBufferSynchronize::FullSynchronize,
+                ObtainBufferOperation::DoNothing,
+            );
+            (buffer_cache.get_buffer(buffer_id).handle(), u64::from(offset))
+        };
+        let (commands, stamp) = self.buffer_cache_runtime.arena().close_collect();
+        if self.query_pre_resolved_active && self.buffer_cache.query_watched_buffer_deleted() {
+            self.drain_render_follower();
+        }
+        self.buffer_cache.watch_query_buffer(vk_buf);
+        self.query_pre_resolved_active = true;
         self.host_conditional_may_be_set = true;
-        None
+        if !self.render_flush_active.load(Ordering::Relaxed) {
+            self.render_flush_active.store(true, Ordering::Release);
+        }
+        self.unlend_sequence += 1;
+        let seq = self.unlend_sequence;
+        let host = self.render_follower.as_mut().expect("render_follower checked");
+        host.sender.emplace(seq, |slot| {
+            slot.kind = RenderPacketKind::BeginConditionalRendering;
+            slot.conditional_rendering = PostedConditionalRendering {
+                commands,
+                stamp,
+                buffer: vk_buf,
+                offset: vk_off,
+                is_equal,
+                compare_to_zero,
+                direct,
+            };
+        });
+        Some(true)
     }
 
     pub fn accelerate_conditional_rendering(&mut self, channel: &mut ChannelInfo<'_>) -> bool {
