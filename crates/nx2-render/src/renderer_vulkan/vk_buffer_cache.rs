@@ -1317,6 +1317,14 @@ impl RenderUniformResolver {
             self.reuse[channel_id].get_or_insert_with(|| Box::new(UniformStreamReuse::default()));
         let pool = &mut self.pool;
         let cur_tick = self.master_semaphore.current_tick();
+        let host_serial = device_memory.translation_generation();
+        let entry_mode = if use_bindless_bda {
+            3u8
+        } else if use_descriptor_buffer {
+            2u8
+        } else {
+            1u8
+        };
         let ring = &self.ring;
         let large_slots = &mut self.large_slots;
         let large_scratch = &mut self.large_scratch;
@@ -1343,16 +1351,27 @@ impl RenderUniformResolver {
                     if slot_size_compatible(slot, u_size, bound_size)
                         && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
                     {
-                        Self::rebind_ref(
-                            pool,
-                            cur_tick,
-                            &mut slot.tick,
-                            target,
-                            &slot.ref_,
-                            bound_size,
-                            use_descriptor_buffer,
-                            use_bindless_bda,
-                        );
+                        if slot.tick != cur_tick {
+                            if slot.ref_.stream_epoch0 != 0 {
+                                pool.touch_stream_range_with_tick(
+                                    u64::from(slot.ref_.offset),
+                                    slot.ref_.alloc_size as usize,
+                                    cur_tick,
+                                );
+                            }
+                            slot.tick = cur_tick;
+                        }
+                        if slot.cached_entry_mode == entry_mode && slot.bound_size == bound_size {
+                            *target = slot.cached_entry;
+                        } else {
+                            Self::write_entry(
+                                target,
+                                &slot.ref_,
+                                bound_size,
+                                use_descriptor_buffer,
+                                use_bindless_bda,
+                            );
+                        }
                         continue;
                     }
                     // Safe fallback if the previous allocation rotated out: snapshot into CPU
@@ -1397,6 +1416,8 @@ impl RenderUniformResolver {
                     slot.device_addr = real_addr;
                     slot.size = u_size;
                     slot.bound_size = bound_size;
+                    slot.cached_entry = *target;
+                    slot.cached_entry_mode = entry_mode;
                     continue;
                 }
             }
@@ -1467,6 +1488,8 @@ impl RenderUniformResolver {
                     slot.device_addr = u.device_addr;
                     slot.size = u_size;
                     slot.bound_size = bound_size;
+                    slot.cached_entry = *target;
+                    slot.cached_entry_mode = entry_mode;
                     continue;
                 }
                 if slot_size_compatible(slot, u_size, bound_size)
@@ -1535,6 +1558,8 @@ impl RenderUniformResolver {
                 slot.device_addr = u.device_addr;
                 slot.size = u_size;
                 slot.bound_size = bound_size;
+                slot.cached_entry = *target;
+                slot.cached_entry_mode = entry_mode;
                 continue;
             }
             // Non-inline small uniform (`BindSmallUniformReusing`, the upstream reference `vk_buffer_cache.cpp:992`).
@@ -1546,12 +1571,14 @@ impl RenderUniformResolver {
                 && slot_idx < REUSE_NUM_SLOTS
             {
                 let slot = &mut reuse.slots[stage][slot_idx];
-                let direct_ptr = crate::buffer_cache::uniform_stream_reuse::resolve_direct_ptr(
-                    slot,
-                    device_memory,
-                    u.device_addr,
-                    u_size,
-                );
+                let direct_ptr =
+                    crate::buffer_cache::uniform_stream_reuse::resolve_direct_ptr_with_serial(
+                        slot,
+                        device_memory,
+                        u.device_addr,
+                        u_size,
+                        host_serial,
+                    );
                 let src_ptr = if !direct_ptr.is_null() {
                     direct_ptr
                 } else {
@@ -1591,6 +1618,8 @@ impl RenderUniformResolver {
                     slot.device_addr = u.device_addr;
                     slot.size = u_size;
                     slot.bound_size = bound_size;
+                    slot.cached_entry = *target;
+                    slot.cached_entry_mode = entry_mode;
                     continue;
                 }
                 if slot_size_compatible(slot, u_size, bound_size)
@@ -1657,6 +1686,8 @@ impl RenderUniformResolver {
                 slot.device_addr = u.device_addr;
                 slot.size = u_size;
                 slot.bound_size = bound_size;
+                slot.cached_entry = *target;
+                slot.cached_entry_mode = entry_mode;
                 continue;
             }
             // Non-inline large fallback (uses direct guest-RAM pointer when contiguous, matching

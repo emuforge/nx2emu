@@ -8325,8 +8325,7 @@ impl GraphicsPipeline {
             let render_area = binding.render_area;
             if pipeline_handle == vk::Pipeline::null() {
                 if bind_pipeline {
-                    let worker = scheduler.worker_state();
-                    scheduler.record(move |_cmdbuf| {
+                    scheduler.record_with_worker(move |_cmdbuf, worker| {
                         worker.set_graphics_pipeline_missing(true);
                     });
                 }
@@ -8345,8 +8344,7 @@ impl GraphicsPipeline {
             let is_rescaling = binding.is_rescaling;
             let bindless_bda = binding.bindless_bda;
             if bind_pipeline {
-                let worker = scheduler.worker_state();
-                scheduler.record(move |cmdbuf| {
+                scheduler.record_with_worker(move |cmdbuf, worker| {
                     worker.set_graphics_pipeline_missing(false);
                     cmdbuf.bind_pipeline(vk::PipelineBindPoint::GRAPHICS, pipeline_handle);
                     if update_rescaling_words {
@@ -8536,14 +8534,13 @@ impl GraphicsPipeline {
         if is_built && !self.failed() {
             let pipeline = shared.pipeline();
             if bind_pipeline {
-                let worker = scheduler.worker_state();
                 if pipeline == vk::Pipeline::null() {
-                    scheduler.record(move |_cmdbuf| {
+                    scheduler.record_with_worker(move |_cmdbuf, worker| {
                         worker.set_graphics_pipeline_missing(true);
                     });
                     return;
                 }
-                scheduler.record(move |cmdbuf| {
+                scheduler.record_with_worker(move |cmdbuf, worker| {
                     let descriptor_data = descriptor_data;
                     if let Some(binding_info) = &binding_info {
                         cmdbuf.bind_descriptor_buffers_ext(&[binding_info.0]);
@@ -8617,9 +8614,8 @@ impl GraphicsPipeline {
             }
             return;
         }
-        let worker = scheduler.worker_state();
         let build = Arc::clone(&self.build);
-        scheduler.record(move |cmdbuf| {
+        scheduler.record_with_worker(move |cmdbuf, worker| {
             // The whole wrapper, which may go to another thread
             let descriptor_data = descriptor_data;
             if let Some(binding_info) = &binding_info {

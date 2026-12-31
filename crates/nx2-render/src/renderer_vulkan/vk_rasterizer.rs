@@ -78,7 +78,7 @@ use crate::renderer_vulkan::vk_graphics_pipeline::{
 use crate::renderer_vulkan::vk_pipeline_cache::PipelineCache;
 use crate::renderer_vulkan::vk_query_cache::{QueryCache, QueryCacheRuntime, QueryContext};
 use crate::renderer_vulkan::vk_render_pass_cache::RenderPassCache;
-use crate::renderer_vulkan::vk_scheduler::{Scheduler, WorkerState};
+use crate::renderer_vulkan::vk_scheduler::Scheduler;
 use crate::renderer_vulkan::vk_staging_buffer_pool::{StagingBufferPool, StagingBufferRef};
 use crate::renderer_vulkan::vk_state_tracker::{Dirty, StateTracker};
 use crate::renderer_vulkan::vk_texture_cache::{ByteAddressedShadow, TextureCacheRuntime};
@@ -779,8 +779,31 @@ struct DrawParams {
 }
 
 fn record_direct_draw(scheduler: &mut Scheduler, params: DrawParams, hashes: (u64, u64)) {
-    let worker: Arc<WorkerState> = scheduler.worker_state();
-    scheduler.record(move |cmdbuf| {
+    if !scheduler.has_trace_work_pool() {
+        scheduler.record_with_worker(move |cmdbuf, worker| {
+            if worker.graphics_pipeline_missing() {
+                return;
+            }
+            if params.is_indexed {
+                cmdbuf.draw_indexed(
+                    params.num_vertices,
+                    params.num_instances,
+                    params.first_index,
+                    params.base_vertex,
+                    params.base_instance,
+                );
+            } else {
+                cmdbuf.draw(
+                    params.num_vertices,
+                    params.num_instances,
+                    params.base_vertex,
+                    params.base_instance,
+                );
+            }
+        });
+        return;
+    }
+    scheduler.record_with_worker(move |cmdbuf, worker| {
         if worker.graphics_pipeline_missing() {
             return;
         }
@@ -1356,6 +1379,8 @@ pub struct RasterizerVulkan {
     pub fence_manager: FenceManager,
 
     draw_counter: u32,
+    flush_draw_budget: u32,
+    last_tfb_enabled: bool,
     /// Off until `replay --steps` starts it.
     pub frame_dump: FrameDump,
     /// The program of the last dispatch and the images that it writes, while steps are told.
@@ -2506,6 +2531,20 @@ impl RasterizerVulkan {
             accelerate_dma: AccelerateDMA,
             fence_manager,
             draw_counter: 0,
+            flush_draw_budget: std::env::var("NX2EMU_FLUSH_DRAWS")
+                .ok()
+                .and_then(|value| {
+                    let parsed = submission_policy::parse_budget(&value);
+                    if parsed.is_none() {
+                        log_warning!(
+                            "Invalid NX2EMU_FLUSH_DRAWS; expected an integer from 1 to {}",
+                            u32::MAX
+                        );
+                    }
+                    parsed
+                })
+                .unwrap_or(submission_policy::DEFAULT_NATIVE_BUDGET),
+            last_tfb_enabled: false,
             frame_dump: FrameDump::default(),
             last_launch: (0, Vec::new()),
             last_root_tables: Vec::new(),
@@ -5078,9 +5117,8 @@ impl RasterizerVulkan {
             self.scheduler.trace_graphics_pipeline(hashes);
             self.trace_draw_hashes = (hashes[1], hashes[5]);
             if let Some(ind) = draw.indirect {
-                let worker = self.scheduler.worker_state();
                 let (v_hash, f_hash) = self.trace_draw_hashes;
-                self.scheduler.record(move |cmdbuf| {
+                self.scheduler.record_with_worker(move |cmdbuf, worker| {
                     if worker.graphics_pipeline_missing() {
                         return;
                     }
@@ -5130,8 +5168,7 @@ impl RasterizerVulkan {
                 });
             } else if pipeline.is_mesh_pipeline() {
                 let groups = draw.params.num_vertices;
-                let worker = self.scheduler.worker_state();
-                self.scheduler.record(move |cmdbuf| {
+                self.scheduler.record_with_worker(move |cmdbuf, worker| {
                     if worker.graphics_pipeline_missing() {
                         return;
                     }
@@ -10909,9 +10946,11 @@ impl RasterizerVulkan {
     /// (a dispatch).
     fn flush_work(&mut self, maxwell3d: &Maxwell3D, ends_pass: bool) {
         // C++ reads the register when a render pass ends, from the channel that is bound then.
-        self.query_cache_runtime
-            .segments()
-            .set_transform_feedback_enabled(maxwell3d.regs.transform_feedback_enabled != 0);
+        let tfb_enabled = maxwell3d.regs.transform_feedback_enabled != 0;
+        if tfb_enabled != self.last_tfb_enabled {
+            self.last_tfb_enabled = tfb_enabled;
+            self.query_cache_runtime.segments().set_transform_feedback_enabled(tfb_enabled);
+        }
         if self.descriptor_buffer_ring.needs_submit(&self.scheduler)
             || self.bindless_heap.as_ref().is_some_and(|heap| heap.needs_submit(&self.scheduler))
         {
@@ -10920,18 +10959,7 @@ impl RasterizerVulkan {
             self.pending_native_work = true;
             return;
         }
-        static CONFIGURED_BUDGET: LazyLock<Option<u32>> = LazyLock::new(|| {
-            let value = std::env::var("NX2EMU_FLUSH_DRAWS").ok()?;
-            let parsed = submission_policy::parse_budget(&value);
-            if parsed.is_none() {
-                log_warning!(
-                    "Invalid NX2EMU_FLUSH_DRAWS; expected an integer from 1 to {}",
-                    u32::MAX
-                );
-            }
-            parsed
-        });
-        let budget = CONFIGURED_BUDGET.unwrap_or(submission_policy::DEFAULT_NATIVE_BUDGET);
+        let budget = self.flush_draw_budget;
         const LEGACY_BUDGET: u32 = 4096;
         let tick = self.scheduler.current_tick();
         if tick != self.draw_counter_tick {

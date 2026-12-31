@@ -242,6 +242,7 @@ fn report_submit_counts() {
 mod command_chunk {
     use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 
+    use super::WorkerState;
     use crate::vulkan_common::vulkan_wrapper::CommandBuffer;
 
     const DATA_SIZE: usize = 0x8000;
@@ -253,7 +254,7 @@ mod command_chunk {
     /// The base class. The function stands for its virtual `Execute` and destructor, which always follow each other.
     struct Command {
         next: *mut Command,
-        execute: unsafe fn(*mut Command, CommandBuffer),
+        execute: unsafe fn(*mut Command, CommandBuffer, &WorkerState),
     }
 
     #[repr(C)]
@@ -264,10 +265,26 @@ mod command_chunk {
 
     /// # Safety
     /// `command` is a `TypedCommand<F>` in a chunk that was not run yet.
-    unsafe fn run<F: FnOnce(CommandBuffer)>(command: *mut Command, cmdbuf: CommandBuffer) {
+    unsafe fn run<F: FnOnce(CommandBuffer)>(
+        command: *mut Command,
+        cmdbuf: CommandBuffer,
+        _worker: &WorkerState,
+    ) {
         // SAFETY: as the caller says. It is not read again.
         let command = unsafe { command.cast::<TypedCommand<F>>().read() };
         (command.command)(cmdbuf);
+    }
+
+    /// # Safety
+    /// `command` is a `TypedCommand<F>` in a chunk that was not run yet.
+    unsafe fn run_with_worker<F: FnOnce(CommandBuffer, &WorkerState)>(
+        command: *mut Command,
+        cmdbuf: CommandBuffer,
+        worker: &WorkerState,
+    ) {
+        // SAFETY: as the caller says. It is not read again.
+        let command = unsafe { command.cast::<TypedCommand<F>>().read() };
+        (command.command)(cmdbuf, worker);
     }
 
     /// An array in the chunk.
@@ -290,6 +307,7 @@ mod command_chunk {
     unsafe fn run_with_span<T, F: FnOnce(CommandBuffer, &[T])>(
         command: *mut Command,
         cmdbuf: CommandBuffer,
+        _worker: &WorkerState,
     ) {
         // SAFETY: as the caller says. It is not read again.
         let (span, command) =
@@ -303,6 +321,7 @@ mod command_chunk {
     unsafe fn run_with_two_spans<T1, T2, F: FnOnce(CommandBuffer, &[T1], &[T2])>(
         command: *mut Command,
         cmdbuf: CommandBuffer,
+        _worker: &WorkerState,
     ) {
         // SAFETY: as the caller says. It is not read again.
         let (span1, span2, command) =
@@ -341,13 +360,13 @@ mod command_chunk {
             }
         }
 
-        pub fn execute_all(&mut self, cmdbuf: CommandBuffer) {
+        pub fn execute_all(&mut self, cmdbuf: CommandBuffer, worker: &WorkerState) {
             let mut command = self.first;
             while !command.is_null() {
                 // SAFETY: the list goes through the commands of this chunk, each of which is run once: it is forgotten below.
                 unsafe {
                     let Command { next, execute } = *command;
-                    execute(command, cmdbuf);
+                    execute(command, cmdbuf, worker);
                     command = next;
                 }
             }
@@ -362,7 +381,7 @@ mod command_chunk {
             &mut self,
             offset: usize,
             command: P,
-            execute: unsafe fn(*mut Command, CommandBuffer),
+            execute: unsafe fn(*mut Command, CommandBuffer, &WorkerState),
         ) {
             const { assert!(align_of::<TypedCommand<P>>() <= align_of::<Data>()) };
             // SAFETY: the callers have checked that the command lies in the data, at its alignment.
@@ -404,6 +423,24 @@ mod command_chunk {
                 return Err(command);
             }
             self.place(self.command_offset, command, run::<F>);
+            self.command_offset += size_of::<TypedCommand<F>>();
+            Ok(())
+        }
+
+        /// Gives the command back when the chunk has no room for it; passes `&WorkerState` at
+        /// execution time without cloning `Arc<WorkerState>` into the chunk.
+        pub fn record_with_worker<F>(&mut self, command: F) -> Result<(), F>
+        where
+            F: FnOnce(CommandBuffer, &WorkerState) + Send + 'static,
+        {
+            const { assert!(size_of::<TypedCommand<F>>() < DATA_SIZE, "Lambda is too large") };
+
+            self.command_offset =
+                self.command_offset.next_multiple_of(align_of::<TypedCommand<F>>());
+            if self.command_offset > DATA_SIZE - size_of::<TypedCommand<F>>() {
+                return Err(command);
+            }
+            self.place(self.command_offset, command, run_with_worker::<F>);
             self.command_offset += size_of::<TypedCommand<F>>();
             Ok(())
         }
@@ -2037,22 +2074,29 @@ impl Scheduler {
             .map(|gpu_busy| gpu_busy.ms)
     }
 
-    pub fn trace_graphics_pipeline(&mut self, hashes: &[u64; 6]) {
-        self.join_recorders();
-        if self.worker.trace_work_pool.is_null() {
-            return;
-        }
-        let (worker, hashes) = (self.worker_state(), *hashes);
-        self.record(move |_cmdbuf| worker.trace_graphics_pipeline(&hashes));
+    #[inline(always)]
+    #[must_use]
+    pub fn has_trace_work_pool(&self) -> bool {
+        !self.worker.trace_work_pool.is_null()
     }
 
-    pub fn trace_compute_pipeline(&mut self, hash: u64) {
-        self.join_recorders();
+    #[inline(always)]
+    pub fn trace_graphics_pipeline(&mut self, hashes: &[u64; 6]) {
         if self.worker.trace_work_pool.is_null() {
             return;
         }
-        let worker = self.worker_state();
-        self.record(move |_cmdbuf| worker.trace_compute_pipeline(hash));
+        self.join_recorders();
+        let hashes = *hashes;
+        self.record_with_worker(move |_cmdbuf, worker| worker.trace_graphics_pipeline(&hashes));
+    }
+
+    #[inline(always)]
+    pub fn trace_compute_pipeline(&mut self, hash: u64) {
+        if self.worker.trace_work_pool.is_null() {
+            return;
+        }
+        self.join_recorders();
+        self.record_with_worker(move |_cmdbuf, worker| worker.trace_compute_pipeline(hash));
     }
 
     /// Call outside a render pass, right before requesting one: leaves a slot at this point of the
@@ -2630,7 +2674,7 @@ impl Scheduler {
                 // Perform the work, tracking whether the chunk was a submission
                 // before executing.
                 let has_submit = chunk.has_submit();
-                chunk.execute_all(worker.current_cmdbuf());
+                chunk.execute_all(worker.current_cmdbuf(), worker);
 
                 // If the chunk was a submission, reallocate the command buffer.
                 if has_submit {
@@ -2648,8 +2692,7 @@ impl Scheduler {
     /// `NX2EMU_GPU_SITES`: before each recorded command, a marker that timestamps it in
     /// sampled submissions, so the frame's GPU time can be split by the code that recorded it.
     fn record_site_marker(&mut self, location: &'static Location<'static>) {
-        let worker = self.worker_state();
-        self.record_in_chunk(move |cmdbuf| {
+        self.record_with_worker_in_chunk(move |cmdbuf, worker| {
             worker.trace_site(cmdbuf, location.file(), location.line());
         });
     }
@@ -2682,6 +2725,17 @@ impl Scheduler {
         }
     }
 
+    fn record_with_worker_in_chunk<T>(&mut self, command: T)
+    where
+        T: FnOnce(CommandBuffer, &WorkerState) + Send + 'static,
+    {
+        if let Err(command) = self.chunk().record_with_worker(command) {
+            self.dispatch_work();
+            // A command is smaller than an empty chunk.
+            let _ = self.chunk().record_with_worker(command);
+        }
+    }
+
     /// Send work to a separate thread; the caller's place labels it in `NX2EMU_GPU_SITES`'s `gpu_site` log.
     #[track_caller]
     pub fn record<T>(&mut self, command: T)
@@ -2692,14 +2746,26 @@ impl Scheduler {
         self.record_in_chunk(command);
     }
 
+    /// Send work to the worker thread with `&WorkerState` passed directly (avoids cloning
+    /// `Arc<WorkerState>` into the command chunk on every draw).
+    #[track_caller]
+    pub fn record_with_worker<T>(&mut self, command: T)
+    where
+        T: FnOnce(CommandBuffer, &WorkerState) + Send + 'static,
+    {
+        self.before_record(Location::caller());
+        self.record_with_worker_in_chunk(command);
+    }
+
     /// Send work that writes into the upload command buffer to the worker thread.
     #[track_caller]
     pub fn record_upload_buffer<T>(&mut self, command: T)
     where
         T: FnOnce(CommandBuffer) + Send + 'static,
     {
-        let worker = self.worker_state();
-        self.record(move |_cmdbuf| command(worker.ensure_upload_command_buffer(true)));
+        self.record_with_worker(move |_cmdbuf, worker| {
+            command(worker.ensure_upload_command_buffer(true));
+        });
     }
 
     /// Send work to a separate thread with both the main and upload command buffers.
@@ -2708,8 +2774,9 @@ impl Scheduler {
     where
         T: FnOnce(CommandBuffer, CommandBuffer) + Send + 'static,
     {
-        let worker = self.worker_state();
-        self.record(move |cmdbuf| command(cmdbuf, worker.ensure_upload_command_buffer(true)));
+        self.record_with_worker(move |cmdbuf, worker| {
+            command(cmdbuf, worker.ensure_upload_command_buffer(true));
+        });
     }
 
     /// Record a command alongside a trivially-copyable array allocated inline inside the chunk.

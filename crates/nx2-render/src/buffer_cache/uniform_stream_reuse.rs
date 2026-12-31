@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::device_memory_manager::MaxwellDeviceMemoryManager;
 use crate::renderer_vulkan::vk_buffer_cache::{Runtime, StreamUniformRef};
+use crate::renderer_vulkan::vk_update_descriptor::DescriptorUpdateEntry;
 
 /// Bit 63 in `DeferredStreamUniform::device_addr`: low 31 bits are an offset into `RenderInlineRing`.
 pub const DEFERRED_INLINE_BIT: u64 = 1u64 << 63;
@@ -95,6 +96,10 @@ pub struct Slot {
     /// Binds left that copy without comparing
     pub direct: u16,
     pub direct_cap: u16,
+    /// Pre-formatted `DescriptorUpdateEntry` for `ref_` at `bound_size` when `cached_entry_mode != 0`.
+    pub cached_entry: DescriptorUpdateEntry,
+    /// `0` = invalid, `1` = buffer info, `2` = descriptor buffer address, `3` = bindless BDA.
+    pub cached_entry_mode: u8,
     pub bytes: Box<[u8]>,
 }
 
@@ -103,7 +108,7 @@ pub struct Slot {
 unsafe impl Send for Slot {}
 
 pub struct UniformStreamReuse {
-    pub slots: Vec<[Slot; NUM_SLOTS]>,
+    pub slots: [[Slot; NUM_SLOTS]; NUM_STAGES],
     pub scratch: Box<[u8]>,
 }
 
@@ -122,10 +127,14 @@ impl Default for UniformStreamReuse {
             misses: 0,
             direct: 0,
             direct_cap: DIRECT_BINDS,
+            cached_entry: DescriptorUpdateEntry {
+                buffer: ash::vk::DescriptorBufferInfo::default(),
+            },
+            cached_entry_mode: 0,
             bytes: bytes(),
         };
         Self {
-            slots: (0..NUM_STAGES).map(|_| std::array::from_fn(slot)).collect(),
+            slots: std::array::from_fn(|_| std::array::from_fn(slot)),
             scratch: bytes(),
         }
     }
@@ -143,6 +152,7 @@ impl UniformStreamReuse {
             slot.misses = 0;
             slot.direct = 0;
             slot.direct_cap = DIRECT_BINDS;
+            slot.cached_entry_mode = 0;
         }
     }
 }
@@ -323,16 +333,16 @@ pub const fn slot_size_compatible(slot: &Slot, size: u32, bound_size: u32) -> bo
 /// using the per-slot 4 KiB page pointer cache (`cached_host_serial`, `cached_page`,
 /// `cached_page_ptr`) matching upstream `BindUniformSlotReusing` (`uniform_stream_reuse.h:254-267`).
 #[inline(always)]
-pub(crate) fn resolve_direct_ptr(
+pub(crate) fn resolve_direct_ptr_with_serial(
     slot: &mut Slot,
     device_memory: &MaxwellDeviceMemoryManager,
     device_addr: u64,
     size: u32,
+    host_serial: u64,
 ) -> *const u8 {
     const PAGE_SIZE: u64 = 0x1000;
     let page_off = device_addr & (PAGE_SIZE - 1);
     let page = device_addr & !(PAGE_SIZE - 1);
-    let host_serial = device_memory.translation_generation();
     if host_serial != 0
         && page_off + u64::from(size) <= PAGE_SIZE
         && slot.cached_host_serial == host_serial
@@ -356,6 +366,22 @@ pub(crate) fn resolve_direct_ptr(
         return std::ptr::null();
     }
     device_memory.get_direct_ptr(device_addr, size as usize).unwrap_or(std::ptr::null())
+}
+
+#[inline(always)]
+pub(crate) fn resolve_direct_ptr(
+    slot: &mut Slot,
+    device_memory: &MaxwellDeviceMemoryManager,
+    device_addr: u64,
+    size: u32,
+) -> *const u8 {
+    resolve_direct_ptr_with_serial(
+        slot,
+        device_memory,
+        device_addr,
+        size,
+        device_memory.translation_generation(),
+    )
 }
 
 #[must_use]
