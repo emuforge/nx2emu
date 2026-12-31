@@ -8,6 +8,35 @@
 // traces.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast multiplicative `u64` hasher for GPU VA keys in [`NativeQmdScheduler`].
+#[derive(Default)]
+pub struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// Fast `HashMap` keyed by GPU address for QMD states.
+pub type QmdStateMap = HashMap<u64, State, BuildHasherDefault<FastU64Hasher>>;
 
 /// The words of a QMD.
 pub type Descriptor = [u32; 64];
@@ -77,7 +106,7 @@ const fn is_supported(qmd: &Descriptor) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct NativeQmdScheduler {
     /// By graphics address.
-    pub states: HashMap<u64, State>,
+    pub states: QmdStateMap,
     /// Undo log active during `begin_attempt` .. `commit_attempt` / `rollback_attempt`.
     undo: Vec<(u64, Option<State>)>,
     attempting: bool,

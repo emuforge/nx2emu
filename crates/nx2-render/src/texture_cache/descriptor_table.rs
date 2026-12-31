@@ -169,7 +169,7 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
 
     #[inline]
     fn prepare_host_pages(&mut self, gpu_memory: &MemoryManager) {
-        let host_serial = gpu_memory.host_pointer_serial();
+        let host_serial = gpu_memory.remap_host_serial();
         let mem_id = gpu_memory.get_id();
         let translation_gen = gpu_memory.memory().translation_generation();
         if host_serial != self.cached_host_serial

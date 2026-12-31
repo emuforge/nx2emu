@@ -144,6 +144,9 @@ pub struct Space {
     syncpoints: Option<GpuVa>,
     /// Goes up with each change.
     changes: u64,
+    /// Goes up only when an existing mapping is unmapped or overwritten, not on pure new maps
+    /// into free space.
+    remaps: u64,
     /// The last of them.
     log: Vec<Change>,
     /// 8-entry L1 MRU cache over whole contiguous `Range` intervals so scanning across pages of
@@ -162,6 +165,7 @@ impl Clone for Space {
             ranges: self.ranges.clone(),
             syncpoints: self.syncpoints,
             changes: self.changes,
+            remaps: self.remaps,
             log: self.log.clone(),
             mru: [const { Cell::new(NearEntry::EMPTY) }; 8],
             mru_next: Cell::new(0),
@@ -178,6 +182,7 @@ impl Default for Space {
             ranges: BTreeMap::new(),
             syncpoints: None,
             changes: 0,
+            remaps: 0,
             log: Vec::new(),
             mru: [const { Cell::new(NearEntry::EMPTY) }; 8],
             mru_next: Cell::new(0),
@@ -210,6 +215,12 @@ impl Space {
     /// How often it changed.
     pub(crate) const fn changes(&self) -> u64 {
         self.changes
+    }
+
+    /// How often an existing mapping was unmapped or overwritten.
+    #[must_use]
+    pub const fn remaps(&self) -> u64 {
+        self.remaps
     }
 
     /// The changes after the first `changes`, or `None` when they are forgotten.
@@ -277,14 +288,18 @@ impl Space {
         }
     }
 
-    fn clear(&mut self, at: u64, size: u64) -> u64 {
+    fn clear(&mut self, at: u64, size: u64) -> (u64, bool) {
         let end = at.saturating_add(size);
         self.cut(at);
         self.cut(end);
-        while let Some((&start, _)) = self.ranges.range(at..end).next() {
+        let mut overwritten_mapped = false;
+        while let Some((&start, &range)) = self.ranges.range(at..end).next() {
+            if range.target.is_some() {
+                overwritten_mapped = true;
+            }
             self.ranges.remove(&start);
         }
-        end
+        (end, overwritten_mapped)
     }
 
     fn put(&mut self, at: GpuVa, size: u64, target: Option<u64>, kind: u8) {
@@ -292,7 +307,10 @@ impl Space {
             return;
         }
         self.note(Change::Put { at, size, target, kind });
-        let end = self.clear(at.0, size);
+        let (end, overwritten_mapped) = self.clear(at.0, size);
+        if target.is_none() || overwritten_mapped {
+            self.remaps += 1;
+        }
         // Neighbours that go on in memory become one range.
         if let Some((&start, range)) = self.ranges.range_mut(..at.0).next_back()
             && (range.end, range.kind) == (at.0, kind)
@@ -317,7 +335,8 @@ impl Space {
     /// Takes a range away.
     pub fn unmap(&mut self, at: GpuVa, size: u64) {
         self.note(Change::Unmap { at, size });
-        self.clear(at.0, size);
+        let _ = self.clear(at.0, size);
+        self.remaps += 1;
     }
 
     /// Changes the page kind of what is mapped in a range.
@@ -489,6 +508,14 @@ impl Memory {
     #[inline]
     pub fn mapping_changes(&self, space: &Space) -> u64 {
         space.changes + self.device.as_ref().map_or(0, |device| device.changes)
+    }
+
+    /// Goes up only when existing device mappings in `space` (or its device space) are unmapped
+    /// or overwritten, staying unchanged when new mappings are added to free regions.
+    #[must_use]
+    #[inline]
+    pub fn mapping_remaps(&self, space: &Space) -> u64 {
+        space.remaps + self.device.as_ref().map_or(0, |device| device.remaps)
     }
 
     /// The device address of `at`, how many bytes go on from there, and the page kind. The address is `None` for a sparse
@@ -854,5 +881,25 @@ mod tests {
         assert_eq!(memory.find(&space, at), Some((Some(PAddr(0x7000)), 0x1000, 0)));
         assert_eq!(memory.mapping_changes(&space), before.0);
         assert!(memory.changes(&space) > before.1);
+    }
+
+    #[test]
+    fn remaps_advance_only_on_overwrite_sparse_or_unmap() {
+        let mut space = Space::default();
+        assert_eq!(space.remaps(), 0);
+        // Fresh maps into free space advance `changes` but not `remaps`.
+        space.map(GpuVa(0x10_0000), 0x1000, 0x1_0000, 0);
+        space.map(GpuVa(0x20_0000), 0x2_0000, 0x1_0000, 0);
+        assert_eq!(space.remaps(), 0);
+        assert_eq!(space.changes(), 2);
+        // Overwriting an existing mapped region advances `remaps`.
+        space.map(GpuVa(0x10_4000), 0x4_0000, 0x4000, 0);
+        assert_eq!(space.remaps(), 1);
+        // Unmapping advances `remaps`.
+        space.unmap(GpuVa(0x20_0000), 0x1000);
+        assert_eq!(space.remaps(), 2);
+        // Mapping sparse advances `remaps`.
+        space.map_sparse(GpuVa(0x30_0000), 0x1000);
+        assert_eq!(space.remaps(), 3);
     }
 }

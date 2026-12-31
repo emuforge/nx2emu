@@ -108,6 +108,8 @@ pub struct MemoryManager {
     owner_id: u64,
     /// Bumped after each page table change.
     map_serial: AtomicU64,
+    /// Bumped only when an existing mapping is unmapped or overwritten.
+    remap_serial: AtomicU64,
 }
 
 /// `!IsWithinGPUAddressRange(gpu_addr) || size > address_space_size - gpu_addr` is what C++ refuses.
@@ -139,9 +141,18 @@ impl MemoryManager {
         let ranges = memory.ranges().clone();
         let its = Memory { physical, device, ranges, sparse_regions: sparse_regions.clone() };
         let map_serial = AtomicU64::new(its.mapping_changes(&space));
+        let remap_serial = AtomicU64::new(its.mapping_remaps(&space));
         let spaces = Mutex::new(Spaces { space, memory: its });
         let owner_id = next_owner_id();
-        Self { spaces, memory, sparse_regions, unique_identifier, owner_id, map_serial }
+        Self {
+            spaces,
+            memory,
+            sparse_regions,
+            unique_identifier,
+            owner_id,
+            map_serial,
+            remap_serial,
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Spaces> {
@@ -153,6 +164,7 @@ impl MemoryManager {
         let Some(space) = front.space else { return };
         // Other memory behind a sparse region's device addresses is no change of the page table.
         let map_serial = front.memory.mapping_changes(space);
+        let remap_serial = front.memory.mapping_remaps(space);
         if map_serial == self.map_serial() {
             return;
         }
@@ -162,6 +174,7 @@ impl MemoryManager {
             Some(device) => spaces.memory.device.get_or_insert_default().follow(device),
             None => spaces.memory.device = None,
         }
+        self.remap_serial.store(remap_serial, Ordering::Release);
         self.map_serial.store(map_serial, Ordering::Release);
     }
 
@@ -170,6 +183,7 @@ impl MemoryManager {
         let mut spaces = self.lock();
         let Spaces { space, memory } = &mut *spaces;
         f(space, &mut memory.device);
+        self.remap_serial.store(memory.mapping_remaps(space), Ordering::Release);
         self.map_serial.store(memory.mapping_changes(space), Ordering::Release);
     }
 
@@ -206,11 +220,25 @@ impl MemoryManager {
         self.map_serial.load(Ordering::Acquire)
     }
 
+    /// Advances only when an existing mapping is unmapped or overwritten (not on fresh maps into
+    /// free GPU VA space).
+    #[must_use]
+    pub fn remap_serial(&self) -> u64 {
+        self.remap_serial.load(Ordering::Acquire)
+    }
+
     /// Changes whenever this address space or the device memory behind it is mapped or unmapped:
     /// a host pointer get_pointer returned is only good while it stays the same.
     #[must_use]
     pub fn host_pointer_serial(&self) -> u64 {
         self.map_serial() + self.memory.translation_generation()
+    }
+
+    /// Like [`Self::host_pointer_serial`], but only advances on GPU VA remaps/unmaps or host
+    /// translation generation changes, keeping caches warm across fresh GPU VA allocations.
+    #[must_use]
+    pub fn remap_host_serial(&self) -> u64 {
+        self.remap_serial() + self.memory.translation_generation()
     }
 
     #[must_use]
@@ -776,5 +804,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn remap_serial_stays_stable_on_fresh_maps_and_advances_on_overwrite_or_unmap() {
+        let [memory, _] = managers();
+        let initial = memory.remap_serial();
+        memory.map(0x10_0000, 0x1000, 0x4000, 0);
+        memory.map(0x20_0000, 0x8000, 0x4000, 0);
+        assert_eq!(memory.remap_serial(), initial);
+        assert!(memory.map_serial() > initial);
+        // Overwriting an existing mapped region advances remap_serial.
+        memory.map(0x10_1000, 0x1_0000, 0x2000, 0);
+        let after_overwrite = memory.remap_serial();
+        assert!(after_overwrite > initial);
+        // Unmapping advances remap_serial.
+        memory.unmap(0x20_0000, 0x1000);
+        assert!(memory.remap_serial() > after_overwrite);
     }
 }

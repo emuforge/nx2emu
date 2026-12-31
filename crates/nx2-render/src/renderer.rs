@@ -2023,6 +2023,9 @@ impl Renderer for VulkanRenderer {
         address: GPUVAddr,
         size: u64,
     ) -> bool {
+        if !crate::texture_cache::texture_cache_::uses_hinted_maxwell_gob() {
+            return false;
+        }
         self.with_channel(state, |inner, channel| {
             let rasterizer = &mut inner.renderer.rasterizer;
             AccelerateDMA::uses_maxwell_gob_layout(rasterizer, channel, address, size as usize)
@@ -2030,6 +2033,9 @@ impl Renderer for VulkanRenderer {
     }
 
     fn mark_native_layout(&mut self, state: &mut dyn EngineState, address: GPUVAddr, size: u64) {
+        if !crate::texture_cache::texture_cache_::uses_hinted_maxwell_gob() {
+            return;
+        }
         self.with_channel(state, |inner, channel| {
             let rasterizer = &mut inner.renderer.rasterizer;
             AccelerateDMA::mark_native_layout(rasterizer, channel, address, size as usize);

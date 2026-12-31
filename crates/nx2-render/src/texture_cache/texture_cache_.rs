@@ -209,7 +209,7 @@ fn hinted_maxwell_gob_mode() -> HintedMaxwellGobMode {
     })
 }
 
-fn uses_hinted_maxwell_gob() -> bool {
+pub fn uses_hinted_maxwell_gob() -> bool {
     hinted_maxwell_gob_mode() != HintedMaxwellGobMode::Off
 }
 

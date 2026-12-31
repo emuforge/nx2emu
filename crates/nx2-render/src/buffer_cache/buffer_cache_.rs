@@ -2044,7 +2044,7 @@ impl BufferCache {
     ) {
         self.draw_generation += 1;
         let sync_serial = nx2_fast_draw::sync_serial();
-        let host_serial = gpu_memory.host_pointer_serial();
+        let host_serial = gpu_memory.remap_host_serial();
         let ext_cpu_serial = self.memory_tracker.external_cpu_dirty_serial();
         let memory_id = Some(gpu_memory.get_id());
         let frame_tick = self.frame_tick;
@@ -2296,7 +2296,7 @@ impl BufferCache {
             let at = offset as usize / 4;
             u64::from(root_words[at]) | u64::from(root_words[at + 1]) << 32
         };
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         if is_bindless_cbuf {
             let raw_desc = if root_table {
                 root_word(cbuf_offset)
@@ -2473,7 +2473,7 @@ impl BufferCache {
 
         let mut ssbo_addr =
             launch_desc.const_buffer_config[cbuf_index as usize].address() + u64::from(cbuf_offset);
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         if is_bindless_cbuf {
             let raw_desc = self.read_u64_fast(gpu_memory, ssbo_addr, map_serial);
             let (decoded_addr, decoded_size) = decode_bindless_cbuf(raw_desc);
@@ -4204,7 +4204,7 @@ impl BufferCache {
         }
         // Ranges found in one segment, until a map changes: the query is a hash lookup, for every
         // storage binding of every draw.
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         let memory = Some(gpu_memory.get_id());
         let sr_idx = ((binding.gpu_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
         let memo = &mut self.single_ranges[sr_idx];
@@ -4943,7 +4943,7 @@ impl BufferCache {
         let launch = self.compute_launch;
         let launch_desc = &launch.launch_description;
         let should_sync = GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate;
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         for index in enabled_bits(channel!(self).enabled_compute_uniform_buffer_mask) {
             let slot = index as usize;
             let mut device_addr = 0;
@@ -6235,7 +6235,7 @@ impl BufferCache {
     ) -> Binding {
         let reads_size_word =
             !(table_pointer && !is_written) && (!native_pointer || sized || compute);
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         // The caller may already have read the pointer (and size) word from a root table.
         let gpu_addr =
             resolved_addr.unwrap_or_else(|| self.read_u64_fast(gpu_memory, ssbo_addr, map_serial));

@@ -47,7 +47,7 @@ const SHADER_PAGESIZE: u64 = 1 << SHADER_PAGEBITS;
 
 pub const NUM_PROGRAMS: usize = 6;
 
-const STAGE_ADDR_CACHE_SIZE: usize = 1024;
+const STAGE_ADDR_CACHE_SIZE: usize = 2048;
 
 #[derive(Debug, Default)]
 pub struct ShaderInfo {
@@ -212,6 +212,7 @@ pub struct ShaderCache {
     removal_serial: u64,
     seen_removal_serial: u64,
     seen_map_serial: u64,
+    seen_remap_serial: u64,
     /// `seen_gpu_memory`, by its ID
     seen_gpu_memory: Option<usize>,
 
@@ -255,6 +256,7 @@ impl ShaderCache {
             removal_serial: 0,
             seen_removal_serial: 0,
             seen_map_serial: 0,
+            seen_remap_serial: 0,
             seen_gpu_memory: None,
             stage_addr_cache: vec![StageAddrEntry::default(); STAGE_ADDR_CACHE_SIZE].into(),
             async_translations: Vec::new(),
@@ -419,9 +421,10 @@ impl ShaderCache {
         let shaders_dirty = usize::from(dirty_flags::Shaders);
         let removals = self.removal_serial;
         let map_serial = gpu_memory.host_pointer_serial();
+        let remap_serial = gpu_memory.remap_host_serial();
         let memory_id = Some(gpu_memory.get_id());
         let cache_valid = removals == self.seen_removal_serial
-            && map_serial == self.seen_map_serial
+            && remap_serial == self.seen_remap_serial
             && memory_id == self.seen_gpu_memory;
         if !maxwell3d.dirty.flags.get(shaders_dirty)
             && removals == self.seen_removal_serial
@@ -434,6 +437,7 @@ impl ShaderCache {
         }
         self.seen_removal_serial = removals;
         self.seen_map_serial = map_serial;
+        self.seen_remap_serial = remap_serial;
         self.seen_gpu_memory = memory_id;
         maxwell3d.dirty.flags.clear(shaders_dirty);
 
@@ -450,7 +454,7 @@ impl ShaderCache {
                 continue;
             }
             let shader_addr = program_address(regs, index);
-            let cache_idx = ((shader_addr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+            let cache_idx = ((shader_addr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
             let cache_entry = &self.stage_addr_cache[cache_idx];
             let cached = cache_entry.info.as_ref().filter(|_| cache_entry.gpu_addr == shader_addr);
             let shader_info = match cached {

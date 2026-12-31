@@ -1122,7 +1122,7 @@ impl RenderUniformResolver {
         addr: u64,
     ) -> u32 {
         let memory_id = gpu_memory.get_id();
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         let trans_gen = device_memory.translation_generation();
         self.read_gpu_u32_fast(gpu_memory, device_memory, memory_id, map_serial, trans_gen, addr)
     }

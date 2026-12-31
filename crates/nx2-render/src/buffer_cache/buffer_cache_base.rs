@@ -1546,7 +1546,7 @@ impl BufferCache {
         gpu_memory: &MemoryManager,
         gpu_page: GPUVAddr,
     ) -> Option<DAddr> {
-        let map_serial = gpu_memory.map_serial();
+        let map_serial = gpu_memory.remap_serial();
         self.lookup_gpu_page_device_fast(gpu_memory, gpu_page, map_serial)
     }
 

@@ -2072,8 +2072,8 @@ impl GraphicsBackSpec {
         } else {
             let engine = std::ptr::from_ref::<Maxwell3D>(maxwell3d) as usize;
             let memory_id = gpu_memory.get_id();
-            let host_serial = gpu_memory.host_pointer_serial();
-            let map_serial = gpu_memory.map_serial();
+            let host_serial = gpu_memory.remap_host_serial();
+            let map_serial = gpu_memory.remap_serial();
             deletions = buffer_cache.buffer_deletions();
             let ext_cpu_serial = buffer_cache.external_cpu_dirty_serial();
             let tracked_write_serial = buffer_cache.tracked_write_serial();
