@@ -162,17 +162,18 @@ def parse_nx2_prof(log_lines, t0_epoch, win_start_s, win_end_s):
 
 
 def demangle_perf_lines(lines):
-    """Demangles Rust symbols using rustfilt if available, otherwise extracts clean path tokens."""
-    if shutil.which("rustfilt"):
-        r = subprocess.run(
-            ["rustfilt"],
-            input="\n".join(lines),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if r.returncode == 0:
-            return r.stdout.splitlines()
+    """Demangles Rust symbols using rustfilt or c++filt if available, otherwise extracts tokens."""
+    for tool in ("rustfilt", "c++filt"):
+        if shutil.which(tool):
+            r = subprocess.run(
+                [tool],
+                input="\n".join(lines),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if r.returncode == 0:
+                return [re.sub(r"\s+-\s+-\s*$", "", l.rstrip()) for l in r.stdout.splitlines()]
     # Lightweight fallback for Rust v0 mangled names (_R...)
     sym_re = re.compile(r"_R[A-Za-z0-9_$.]+")
     id_re = re.compile(r"(\d+)([A-Za-z_][A-Za-z0-9_]*)")
@@ -473,12 +474,21 @@ def run_single(args, bin_path, tag):
     perf_path = f"{out}/perf.data"
     shot_path = args.screenshot_out or f"{out}/ingame.png"
 
+    if os.path.basename(bin_path) != "nx2emu":
+        print(
+            f"[bench] WARNING: binary basename is '{os.path.basename(bin_path)}' (expected 'nx2emu'); "
+            f"driver shader disk caches key on executable basename, so store baseline copies as "
+            f"/path/to/<tag>/nx2emu to avoid cold shader recompiles."
+        )
+
     env = os.environ.copy()
     env["NX2EMU_TIMES"] = times_path
     if not args.no_gpu_profile:
         env["NX2EMU_GPU_PROFILE"] = "1"
     if args.jit_perfmap:
         env["NX2EMU_JIT_PERFMAP"] = "1"
+    if args.jit_dump_pc:
+        env["NX2EMU_JIT_DUMP_PC"] = args.jit_dump_pc
 
     win_start = args.boot_wait + args.press_count * args.press_interval + args.settle
     win_end = win_start + args.measure
@@ -633,7 +643,13 @@ def run_single(args, bin_path, tag):
 
     log_lines = open(log_path, errors="replace").read().splitlines() if os.path.exists(log_path) else []
     unlend_line = next((l for l in reversed(log_lines) if "GPURender unlend stats" in l), None)
-    jit_lines = [l.strip() for l in log_lines if l.startswith("JIT counts:") or "were for the interpreter:" in l]
+    jit_lines = [
+        l.strip()
+        for l in log_lines
+        if l.startswith("JIT counts:")
+        or "were for the interpreter:" in l
+        or l.startswith("[JIT_DUMP]")
+    ]
     prof_totals, prof_windows = parse_nx2_prof(log_lines, t0_epoch, win_start, win_end)
 
     print(f"[bench:{tag}] exit_code={exit_code} frames_total={len(shown_rel)}")
@@ -753,6 +769,7 @@ def main():
     ap.add_argument("--measure", type=float, default=15.0)
     ap.add_argument("--perf", action="store_true")
     ap.add_argument("--jit-perfmap", action="store_true", help="Write /tmp/perf-<pid>.map for JIT symbolization")
+    ap.add_argument("--jit-dump-pc", default=None, help="Comma-separated guest PCs for NX2EMU_JIT_DUMP_PC")
     ap.add_argument("--callgraph", action="store_true")
     ap.add_argument("--perf-seconds", type=int, default=10)
     ap.add_argument("--no-gpu-profile", action="store_true", help="Disable NX2EMU_GPU_PROFILE=1 for pure timing")
