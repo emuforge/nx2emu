@@ -652,6 +652,27 @@ impl Context<'_> {
         }
         let maxwell_3d = &mut self.channel.engines.maxwell_3d;
         let argument = maxwell_3d.process_shadow_ram(method, method_argument);
+        // Ultra-fast path for instance-loop draw triggers (`DRAW_BEGIN`, `DRAW_END`,
+        // `VERTEX_BUFFER_FIRST`, `VERTEX_BUFFER_COUNT`): all 4 are unwatched, carry no dirty
+        // flags or state groups, and are fast-draw parameters, so writing the register directly
+        // skips `is_method_executable`, `dirty.tables`, `fast_draw`, and `WATCH_MASK` work.
+        match method {
+            draw_manager::DRAW_BEGIN => {
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                self.draw_begin();
+                return;
+            }
+            draw_manager::DRAW_END => {
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                self.draw_end(1, false);
+                return;
+            }
+            draw_manager::VERTEX_BUFFER_FIRST | draw_manager::VERTEX_BUFFER_COUNT => {
+                maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
+                return;
+            }
+            _ => {}
+        }
         if !is_method_executable(method) {
             if maxwell_3d.regs.reg_array_fixed()[method] != argument {
                 self.maxwell_3d_process_dirty_registers(method, argument);
@@ -663,11 +684,7 @@ impl Context<'_> {
             return self.process_cb_multi_data(&[argument]);
         }
         match method {
-            draw_manager::DRAW_BEGIN => self.draw_begin(),
-            draw_manager::DRAW_END => self.draw_end(1, false),
-            draw_manager::VERTEX_BUFFER_FIRST
-            | draw_manager::VERTEX_BUFFER_COUNT
-            | draw_manager::INDEX_BUFFER_FIRST => {}
+            draw_manager::INDEX_BUFFER_FIRST => {}
             reg_index::TOPOLOGY_OVERRIDE => {
                 nx2_fast_draw::break_(Reason::Method, method as u32);
             }

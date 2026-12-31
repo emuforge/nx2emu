@@ -1132,6 +1132,18 @@ impl Context<'_> {
         }
     }
 
+    /// Fast inline path for methods already known to lack `FLAG_KNOWN` in `front_threed_inner`.
+    #[inline]
+    pub(crate) fn note_unknown_threed(&mut self, method: usize) {
+        if let Some((Class::Threed, last_method, _)) = self.shared.last_unknown_method
+            && last_method == method
+        {
+            self.shared.last_unknown_count += 1;
+            return;
+        }
+        self.named_slow(Class::Threed, method);
+    }
+
     /// Says so when a method is not in the class's header, or is one that the upstream reference only stores.
     #[inline]
     pub(crate) fn named(&mut self, class: Class, method: usize) {
@@ -1146,11 +1158,20 @@ impl Context<'_> {
                 self.shared.last_unknown_count += 1;
                 return;
             }
-            self.shared.flush_unknown_method_cache();
-            let key = format!("{class:?} method {method:#05x} without a name");
-            self.shared.unknown(key.clone());
-            self.shared.last_unknown_method = Some((class, method, key));
+            self.named_slow(class, method);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn named_slow(&mut self, class: Class, method: usize) {
+        if method == REPORT_SEMAPHORE_EXECUTE && matches!(class, Class::Threed | Class::Compute) {
+            self.shared.missing("semaphores that the methods 0x56 to 0x5a release");
+        }
+        self.shared.flush_unknown_method_cache();
+        let key = format!("{class:?} method {method:#05x} without a name");
+        self.shared.unknown(key.clone());
+        self.shared.last_unknown_method = Some((class, method, key));
     }
 }
 

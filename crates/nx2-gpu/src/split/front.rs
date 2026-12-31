@@ -619,7 +619,7 @@ impl Context<'_> {
                     let sh_slot = &mut maxwell_3d.shadow_state.reg_array_fixed_mut()[method];
                     if *reg_slot == argument && *sh_slot == argument {
                         if (flags & FLAG_KNOWN) == 0 {
-                            self.named(Class::Threed, method);
+                            self.note_unknown_threed(method);
                         }
                         return;
                     }
@@ -636,7 +636,7 @@ impl Context<'_> {
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
                     if (flags & FLAG_KNOWN) == 0 {
-                        self.named(Class::Threed, method);
+                        self.note_unknown_threed(method);
                     }
                     if let Some(split) = self.shared.split() {
                         split.ring.state_write(meta, argument, breaks_fast_draw, groups);
@@ -650,7 +650,7 @@ impl Context<'_> {
                     let slot = &mut maxwell_3d.regs.reg_array_fixed_mut()[method];
                     if *slot == argument {
                         if (flags & FLAG_KNOWN) == 0 {
-                            self.named(Class::Threed, method);
+                            self.note_unknown_threed(method);
                         }
                         return;
                     }
@@ -666,7 +666,7 @@ impl Context<'_> {
                     let groups = self.shared.groups[method];
                     let meta = self.shared.state_pack_meta[method];
                     if (flags & FLAG_KNOWN) == 0 {
-                        self.named(Class::Threed, method);
+                        self.note_unknown_threed(method);
                     }
                     if let Some(split) = self.shared.split() {
                         split.ring.state_write(meta, argument, breaks_fast_draw, groups);

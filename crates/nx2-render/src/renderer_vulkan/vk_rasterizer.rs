@@ -10495,28 +10495,37 @@ impl RasterizerVulkan {
         }
         let src_cpu = channel.gpu_memory.gpu_to_cpu_address(src_addr)?;
         let dst_cpu = channel.gpu_memory.gpu_to_cpu_address(dst_addr)?;
-        if !copy_config.must_accelerate {
-            // If neither source nor destination overlaps any cached image page, `get_blit_images`
-            // is guaranteed to return `None` (SW fallback) without touching `GPURender`.
-            let src_size = (u64::from(src.pitch.max(src.width * 4)) * u64::from(src.height))
-                .max(DEVICE_PAGESIZE);
-            let dst_size = (u64::from(dst.pitch.max(dst.width * 4)) * u64::from(dst.height))
-                .max(DEVICE_PAGESIZE);
-            if !self.texture_cache.page_filter.any(src_cpu, src_size)
-                && !self.texture_cache.page_filter.any(dst_cpu, dst_size)
+        let src_size = (u64::from(src.pitch.max(src.width * 4)) * u64::from(src.height))
+            .max(DEVICE_PAGESIZE);
+        let dst_size = (u64::from(dst.pitch.max(dst.width * 4)) * u64::from(dst.height))
+            .max(DEVICE_PAGESIZE);
+        let mut config = *copy_config;
+        if !config.must_accelerate {
+            // `get_blit_images` accelerates a `!must_accelerate` copy only when at least one side
+            // is a GPU-modified image. Pages without any live GPU-modified image always take the
+            // software fallback without touching `GPURender`.
+            if !self.texture_cache.gpu_modified_page_filter.any(src_cpu, src_size)
+                && !self.texture_cache.gpu_modified_page_filter.any(dst_cpu, dst_size)
             {
                 return Some(false);
             }
-            return None;
+            if crate::texture_cache::image_info::ImageInfo::from_fermi_2d(src).format
+                == crate::surface::PixelFormat::Invalid
+                || crate::texture_cache::image_info::ImageInfo::from_fermi_2d(dst).format
+                    == crate::surface::PixelFormat::Invalid
+            {
+                return None;
+            }
+            config.must_accelerate = true;
         }
         if src.depth > 1 || dst.depth > 1 || !self.note_cpu_writes_unlent() {
             return None;
         }
-        // Only post unlent when `src` cannot need a `BufferCache` flush during `prepare_image`.
-        let src_size =
-            (u64::from(src.pitch.max(src.width * 4)) * u64::from(src.height)).max(DEVICE_PAGESIZE);
-        if nx2_may_be_gpu_written(src_cpu, src_size)
-            && self.buffer_cache.is_region_gpu_modified(src_cpu, src_size as usize)
+        // Only post unlent when neither side can need a `BufferCache` flush during `prepare_image`.
+        if (nx2_may_be_gpu_written(src_cpu, src_size)
+            && self.buffer_cache.is_region_gpu_modified(src_cpu, src_size as usize))
+            || (nx2_may_be_gpu_written(dst_cpu, dst_size)
+                && self.buffer_cache.is_region_gpu_modified(dst_cpu, dst_size as usize))
         {
             return None;
         }
@@ -10526,8 +10535,7 @@ impl RasterizerVulkan {
         self.unlend_sequence += 1;
         let seq = self.unlend_sequence;
         let host = self.render_follower.as_mut().expect("render_follower checked");
-        let mut posted =
-            Some(PostedSurfaceCopy { src: *src, dst: *dst, copy_config: *copy_config });
+        let mut posted = Some(PostedSurfaceCopy { src: *src, dst: *dst, copy_config: config });
         host.sender.emplace(seq, |slot| {
             slot.kind = RenderPacketKind::SurfaceCopy;
             slot.surface_copy = posted.take();

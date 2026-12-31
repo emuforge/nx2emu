@@ -3131,6 +3131,7 @@ pub struct GraphicsPipeline {
     texture_is_storage_ptr: Vec<bool>,
     stage_texture_ptr_base: [usize; NUM_STAGES],
     any_texture_is_storage_ptr: bool,
+    any_uses_render_area: bool,
     /// The framebuffer that the last `configure` gave a draw
     draw_framebuffer: Option<FramebufferId>,
     built_cached: AtomicBool,
@@ -3720,6 +3721,8 @@ impl GraphicsPipeline {
         });
         let depth_feedback =
             if has_2d_frag_texture { DepthFeedback::Capture } else { DepthFeedback::None };
+        let any_uses_render_area =
+            spec.stages().any(|stage| shared.stage_infos[stage].uses_render_area);
         let build = Arc::new(PipelineBuild::new(build_queue, task, emit));
         Ok(Self {
             shared,
@@ -3782,6 +3785,7 @@ impl GraphicsPipeline {
             texture_is_storage_ptr,
             stage_texture_ptr_base,
             any_texture_is_storage_ptr,
+            any_uses_render_area,
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
             render_image_cache: None,
@@ -6109,14 +6113,19 @@ impl GraphicsPipeline {
             let rescaling = RescalingPushConstant::default();
             let mut render_area = RenderAreaPushConstant::default();
             for stage in spec.stages() {
-                let info = &self.shared.stage_infos[stage];
                 let (first, count) = half.stage_entries[stage];
                 if count != 0 {
                     let first = first as usize;
                     let count = count as usize;
                     context.guest_descriptor_queue.add_entries(&half.entries[first..first + count]);
                 }
-                Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+                if self.any_uses_render_area {
+                    Self::set_render_area(
+                        &self.shared.stage_infos[stage],
+                        context.channel.maxwell3d,
+                        &mut render_area,
+                    );
+                }
             }
             context.scheduler.play_collected_arena(
                 &half.commands,
@@ -6893,7 +6902,6 @@ impl GraphicsPipeline {
                 );
             }
             for stage in spec.stages() {
-                let info = &self.shared.stage_infos[stage];
                 let (first, count) = half.stage_entries[stage];
                 if count != 0 {
                     let first = first as usize;
@@ -6911,7 +6919,13 @@ impl GraphicsPipeline {
                         .guest_descriptor_queue
                         .add_entries(&hit.entries[img_first..img_first + img_count]);
                 }
-                Self::set_render_area(info, context.channel.maxwell3d, &mut render_area);
+                if self.any_uses_render_area {
+                    Self::set_render_area(
+                        &self.shared.stage_infos[stage],
+                        context.channel.maxwell3d,
+                        &mut render_area,
+                    );
+                }
             }
             rescaling.assign(&hit.rescaling);
             context.scheduler.play_collected_arena(

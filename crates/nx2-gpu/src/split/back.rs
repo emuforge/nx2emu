@@ -460,13 +460,6 @@ impl BackState {
                                 maxwell_3d.regs.draw.begin = (maxwell_3d.regs.draw.begin & !0xffff)
                                     | (topology & 0xffff)
                                     | (1 << 26);
-                                let draw_begin = crate::engines::draw_manager::DRAW_BEGIN;
-                                let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-                                flags.set(usize::from(tables[0][draw_begin]));
-                                flags.set(usize::from(tables[1][draw_begin]));
-                                if let Some(rv) = &mut maxwell_3d.render_view_writes {
-                                    rv.note(draw_begin as u32);
-                                }
                                 maxwell_3d
                                     .draw_manager
                                     .add_deferred_instances(PrimitiveTopology(topology), count);
