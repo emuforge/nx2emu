@@ -1275,15 +1275,17 @@ impl RenderUniformResolver {
             let ring = &self.ring;
             for u in uniforms {
                 let target = &mut entries[u.entry_index as usize];
+                let u_size = u32::from(u.size);
+                let u_bound_size = u32::from(u.bound_size);
                 let (_, dst_ptr) = Self::alloc_and_write(
                     pool,
                     memory_allocator,
                     target,
-                    u.bound_size,
+                    u_bound_size,
                     use_descriptor_buffer,
                     use_bindless_bda,
                 );
-                let bytes = u.size as usize;
+                let bytes = u_size as usize;
                 if (u.device_addr >> 63) != 0 {
                     let off = (u.device_addr & 0x7FFF_FFFF) as u32;
                     // SAFETY: `off..off + bytes` is valid in `ring` and `dst_ptr` holds `bound_size >= bytes`.
@@ -1295,13 +1297,13 @@ impl RenderUniformResolver {
                     let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, bytes) };
                     device_memory.read_block_unsafe(u.device_addr, dst_slice);
                 }
-                if u.bound_size > u.size {
+                if u_bound_size > u_size {
                     // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                     unsafe {
                         std::ptr::write_bytes(
                             dst_ptr.add(bytes),
                             0,
-                            (u.bound_size - u.size) as usize,
+                            (u_bound_size - u_size) as usize,
                         );
                     }
                 }
@@ -1321,8 +1323,9 @@ impl RenderUniformResolver {
 
         for u in uniforms {
             let target = &mut entries[u.entry_index as usize];
-            let bytes = u.size as usize;
-            let bound_size = u.bound_size;
+            let u_size = u32::from(u.size);
+            let bytes = u_size as usize;
+            let bound_size = u32::from(u.bound_size);
             let is_inline = (u.device_addr
                 & crate::buffer_cache::uniform_stream_reuse::DEFERRED_INLINE_BIT)
                 != 0;
@@ -1332,12 +1335,12 @@ impl RenderUniformResolver {
             if is_keep {
                 let stage = u.stage as usize;
                 let slot_idx = u.slot as usize;
-                if u.size <= REUSE_MAX_BYTES
+                if u_size <= REUSE_MAX_BYTES
                     && stage < REUSE_NUM_STAGES
                     && slot_idx < REUSE_NUM_SLOTS
                 {
                     let slot = &mut reuse.slots[stage][slot_idx];
-                    if slot_size_compatible(slot, u.size, bound_size)
+                    if slot_size_compatible(slot, u_size, bound_size)
                         && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
                     {
                         Self::rebind_ref(
@@ -1379,31 +1382,31 @@ impl RenderUniformResolver {
                     );
                     // SAFETY: `slot.bytes` and `dst_ptr` do not overlap and hold at least `bytes`.
                     unsafe { std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), dst_ptr, bytes) };
-                    if bound_size > u.size {
+                    if bound_size > u_size {
                         // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                         unsafe {
                             std::ptr::write_bytes(
                                 dst_ptr.add(bytes),
                                 0,
-                                (bound_size - u.size) as usize,
+                                (bound_size - u_size) as usize,
                             );
                         }
                     }
                     slot.ref_ = ref_;
                     slot.tick = cur_tick;
                     slot.device_addr = real_addr;
-                    slot.size = u.size;
+                    slot.size = u_size;
                     slot.bound_size = bound_size;
                     continue;
                 }
             }
             if is_inline {
                 let off = (u.device_addr & 0x7FFF_FFFF) as u32;
-                // SAFETY: `off..off + u.size` is a valid inline ring slice for this packet.
+                // SAFETY: `off..off + u_size` is a valid inline ring slice for this packet.
                 let src_ptr = unsafe { ring.buf.add(off as usize) };
                 let stage = u.stage as usize;
                 let slot_idx = u.slot as usize;
-                if u.size > REUSE_MAX_BYTES
+                if u_size > REUSE_MAX_BYTES
                     || stage >= REUSE_NUM_STAGES
                     || slot_idx >= REUSE_NUM_SLOTS
                 {
@@ -1417,13 +1420,13 @@ impl RenderUniformResolver {
                     );
                     // SAFETY: `src_ptr` is valid for `bytes` and does not overlap `dst_ptr`.
                     unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
-                    if bound_size > u.size {
+                    if bound_size > u_size {
                         // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                         unsafe {
                             std::ptr::write_bytes(
                                 dst_ptr.add(bytes),
                                 0,
-                                (bound_size - u.size) as usize,
+                                (bound_size - u_size) as usize,
                             );
                         }
                     }
@@ -1443,13 +1446,13 @@ impl RenderUniformResolver {
                     // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
                     // Uses `copy_nonoverlapping` (glibc AVX2/ERMS memcpy) for full WC BAR throughput.
                     unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
-                    if bound_size > u.size {
+                    if bound_size > u_size {
                         // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                         unsafe {
                             std::ptr::write_bytes(
                                 dst_ptr.add(bytes),
                                 0,
-                                (bound_size - u.size) as usize,
+                                (bound_size - u_size) as usize,
                             );
                         }
                     }
@@ -1462,11 +1465,11 @@ impl RenderUniformResolver {
                     slot.ref_ = ref_;
                     slot.tick = cur_tick;
                     slot.device_addr = u.device_addr;
-                    slot.size = u.size;
+                    slot.size = u_size;
                     slot.bound_size = bound_size;
                     continue;
                 }
-                if slot_size_compatible(slot, u.size, bound_size)
+                if slot_size_compatible(slot, u_size, bound_size)
                     && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
                     && {
                         // SAFETY: `slot.bytes` and `src_ptr` are valid host-RAM buffers of `bytes`.
@@ -1506,13 +1509,13 @@ impl RenderUniformResolver {
                 );
                 // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
                 unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
-                if bound_size > u.size {
+                if bound_size > u_size {
                     // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                     unsafe {
                         std::ptr::write_bytes(
                             dst_ptr.add(bytes),
                             0,
-                            (bound_size - u.size) as usize,
+                            (bound_size - u_size) as usize,
                         );
                     }
                 }
@@ -1530,15 +1533,15 @@ impl RenderUniformResolver {
                 slot.ref_ = ref_;
                 slot.tick = cur_tick;
                 slot.device_addr = u.device_addr;
-                slot.size = u.size;
+                slot.size = u_size;
                 slot.bound_size = bound_size;
                 continue;
             }
             // Non-inline small uniform (`BindSmallUniformReusing`, the upstream reference `vk_buffer_cache.cpp:992`).
             let stage = u.stage as usize;
             let slot_idx = u.slot as usize;
-            if u.size > 0
-                && u.size <= REUSE_MAX_BYTES
+            if u_size > 0
+                && u_size <= REUSE_MAX_BYTES
                 && stage < REUSE_NUM_STAGES
                 && slot_idx < REUSE_NUM_SLOTS
             {
@@ -1547,7 +1550,7 @@ impl RenderUniformResolver {
                     slot,
                     device_memory,
                     u.device_addr,
-                    u.size,
+                    u_size,
                 );
                 let src_ptr = if !direct_ptr.is_null() {
                     direct_ptr
@@ -1567,13 +1570,13 @@ impl RenderUniformResolver {
                     );
                     // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
                     unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
-                    if bound_size > u.size {
+                    if bound_size > u_size {
                         // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                         unsafe {
                             std::ptr::write_bytes(
                                 dst_ptr.add(bytes),
                                 0,
-                                (bound_size - u.size) as usize,
+                                (bound_size - u_size) as usize,
                             );
                         }
                     }
@@ -1586,11 +1589,11 @@ impl RenderUniformResolver {
                     slot.ref_ = ref_;
                     slot.tick = cur_tick;
                     slot.device_addr = u.device_addr;
-                    slot.size = u.size;
+                    slot.size = u_size;
                     slot.bound_size = bound_size;
                     continue;
                 }
-                if slot_size_compatible(slot, u.size, bound_size)
+                if slot_size_compatible(slot, u_size, bound_size)
                     && Self::is_ref_alive(pool, cur_tick, &slot.ref_, slot.tick)
                     // SAFETY: `slot.bytes` and `src_ptr` are valid for `bytes`; uses raw SIMD
                     // loads without materializing a Rust slice reference to live guest memory.
@@ -1605,7 +1608,7 @@ impl RenderUniformResolver {
                     slot.misses = 0;
                     slot.direct_cap = DIRECT_BINDS;
                     slot.device_addr = u.device_addr;
-                    slot.size = u.size;
+                    slot.size = u_size;
                     Self::rebind_ref(
                         pool,
                         cur_tick,
@@ -1628,13 +1631,13 @@ impl RenderUniformResolver {
                 );
                 // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
                 unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
-                if bound_size > u.size {
+                if bound_size > u_size {
                     // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                     unsafe {
                         std::ptr::write_bytes(
                             dst_ptr.add(bytes),
                             0,
-                            (bound_size - u.size) as usize,
+                            (bound_size - u_size) as usize,
                         );
                     }
                 }
@@ -1652,7 +1655,7 @@ impl RenderUniformResolver {
                 slot.ref_ = ref_;
                 slot.tick = cur_tick;
                 slot.device_addr = u.device_addr;
-                slot.size = u.size;
+                slot.size = u_size;
                 slot.bound_size = bound_size;
                 continue;
             }
@@ -1671,7 +1674,7 @@ impl RenderUniformResolver {
                 & (RENDER_LARGE_UNIFORM_SLOTS - 1);
             let lslot = &mut large_slots[lidx];
             if lslot.device_addr == u.device_addr
-                && lslot.size == u.size
+                && lslot.size == u_size
                 && lslot.bound_size >= bound_size
                 && Self::is_ref_alive(pool, cur_tick, &lslot.ref_, lslot.tick)
                 && lslot.bytes.len() >= bytes
@@ -1706,10 +1709,10 @@ impl RenderUniformResolver {
             );
             // SAFETY: `src_ptr` and `dst_ptr` do not overlap and hold at least `bytes`.
             unsafe { std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, bytes) };
-            if bound_size > u.size {
+            if bound_size > u_size {
                 // SAFETY: `dst_ptr + bytes..bound_size` is valid mapped staging memory.
                 unsafe {
-                    std::ptr::write_bytes(dst_ptr.add(bytes), 0, (bound_size - u.size) as usize);
+                    std::ptr::write_bytes(dst_ptr.add(bytes), 0, (bound_size - u_size) as usize);
                 }
             }
             lslot.bytes.resize(bytes, 0);
@@ -1718,7 +1721,7 @@ impl RenderUniformResolver {
             lslot.ref_ = ref_;
             lslot.tick = cur_tick;
             lslot.device_addr = u.device_addr;
-            lslot.size = u.size;
+            lslot.size = u_size;
             lslot.bound_size = bound_size;
         }
     }

@@ -6346,12 +6346,14 @@ impl GraphicsPipeline {
                         DEFERRED_HANDLE_CACHE_MAX_READS];
                 let recorded_count = Cell::new(0u8);
                 let recorded_overflow = Cell::new(false);
+                let inline_min_addr =
+                    inline_slices.iter().map(|s| s.gpu_begin).min().unwrap_or(u64::MAX);
                 let read_u32 = |addr: GPUVAddr| -> u32 {
                     if !resolver_ptr.is_null() {
                         // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
                         // and `read_u32` / `read_u64` never invoke each other re-entrantly.
                         let resolver = unsafe { &mut *resolver_ptr };
-                        if has_inline {
+                        if addr >= inline_min_addr {
                             for (slice_idx, s) in inline_slices.iter().enumerate() {
                                 if addr >= s.gpu_begin
                                     && addr + 4 <= s.gpu_begin + u64::from(s.size)
@@ -6416,7 +6418,7 @@ impl GraphicsPipeline {
                         // SAFETY: `resolver_ptr` borrows `render_uniforms` exclusively on `GPURender`,
                         // and `read_u32` / `read_u64` never invoke each other re-entrantly.
                         let resolver = unsafe { &mut *resolver_ptr };
-                        if has_inline {
+                        if addr >= inline_min_addr {
                             for (slice_idx, s) in inline_slices.iter().enumerate() {
                                 if addr >= s.gpu_begin
                                     && addr + 8 <= s.gpu_begin + u64::from(s.size)

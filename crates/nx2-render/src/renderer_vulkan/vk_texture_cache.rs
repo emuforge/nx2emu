@@ -3704,15 +3704,33 @@ impl TextureCacheRuntime {
         let aspect_mask = dst.aspect_mask();
         debug_assert!(aspect_mask == src.aspect_mask());
 
-        let vk_copies: Vec<vk::ImageCopy> =
-            copies.iter().map(|copy| make_image_copy(copy, aspect_mask)).collect();
+        enum ImageCopies {
+            One(vk::ImageCopy),
+            Many(Vec<vk::ImageCopy>),
+        }
+        impl ImageCopies {
+            fn as_slice(&self) -> &[vk::ImageCopy] {
+                match self {
+                    Self::One(copy) => std::slice::from_ref(copy),
+                    Self::Many(copies) => copies,
+                }
+            }
+        }
+        let vk_copies = if copies.len() == 1 {
+            ImageCopies::One(make_image_copy(&copies[0], aspect_mask))
+        } else {
+            ImageCopies::Many(
+                copies.iter().map(|copy| make_image_copy(copy, aspect_mask)).collect(),
+            )
+        };
         let dst_image = dst.handle();
         let src_image = src.handle();
         scheduler.request_outside_render_pass_operation_context();
         scheduler.record(move |cmdbuf| {
+            let vk_copies = vk_copies.as_slice();
             let mut dst_range = RangedBarrierRange::default();
             let mut src_range = RangedBarrierRange::default();
-            for copy in &vk_copies {
+            for copy in vk_copies {
                 dst_range.add_layers(&copy.dst_subresource);
                 src_range.add_layers(&copy.src_subresource);
             }
@@ -3780,7 +3798,7 @@ impl TextureCacheRuntime {
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst_image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk_copies,
+                vk_copies,
             );
             cmdbuf.pipeline_barrier(
                 vk::PipelineStageFlags::TRANSFER,

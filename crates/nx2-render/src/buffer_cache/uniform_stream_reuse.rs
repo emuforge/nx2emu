@@ -30,15 +30,17 @@ pub struct DeferredStreamUniform {
     /// reuse the slot's previous `StreamUniformRef` (low 62 bits hold the fallback `DAddr`);
     /// otherwise a guest device address (`DAddr`).
     pub device_addr: u64,
-    /// Guest payload byte count.
-    pub size: u32,
-    /// Host allocation size (`>= size`).
-    pub bound_size: u32,
+    /// Guest payload byte count (`<= 16384`).
+    pub size: u16,
+    /// Host allocation size (`>= size`, `< 65536`).
+    pub bound_size: u16,
     /// Index in `BackHalf::entries` reserved for this uniform buffer descriptor.
     pub entry_index: u16,
     pub stage: u8,
     pub slot: u8,
 }
+
+const _: () = assert!(size_of::<DeferredStreamUniform>() == 16);
 
 static REUSE_STATE: AtomicU8 = AtomicU8::new(0);
 

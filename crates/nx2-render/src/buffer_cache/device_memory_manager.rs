@@ -37,8 +37,8 @@ pub struct MaxwellDeviceMemoryManager {
     ram_size: u64,
     /// The counts of all pages of the device's address space.
     cached_pages: Arc<[AtomicU8]>,
-    /// Incremented whenever any page's cached refcount transitions to `0`.
-    uncached_serial: AtomicU64,
+    /// Incremented whenever any page's cached refcount transitions to `0` (starts at `1`).
+    uncached_serial: Arc<AtomicU64>,
 }
 
 // SAFETY: `ram_base` points into `memory.physical`'s immutable backing mapping, which stays
@@ -68,7 +68,7 @@ impl MaxwellDeviceMemoryManager {
             ram_base,
             ram_size,
             cached_pages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
-            uncached_serial: AtomicU64::new(0),
+            uncached_serial: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -76,6 +76,11 @@ impl MaxwellDeviceMemoryManager {
     #[must_use]
     pub fn uncached_serial(&self) -> u64 {
         self.uncached_serial.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn uncached_serial_arc(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.uncached_serial)
     }
 
     #[must_use]

@@ -3365,8 +3365,8 @@ impl BufferCache {
                     deferred_out.push(DeferredStreamUniform {
                         device_addr: super::uniform_stream_reuse::DEFERRED_KEEP_BIT
                             | (device_addr & super::uniform_stream_reuse::DEFERRED_ADDR_MASK),
-                        size,
-                        bound_size: size,
+                        size: size as u16,
+                        bound_size: size as u16,
                         entry_index,
                         stage: stage as u8,
                         slot: index as u8,
@@ -3477,8 +3477,8 @@ impl BufferCache {
                         deferred_out.push(DeferredStreamUniform {
                             device_addr: device_addr
                                 & super::uniform_stream_reuse::DEFERRED_ADDR_MASK,
-                            size,
-                            bound_size: size,
+                            size: size as u16,
+                            bound_size: size as u16,
                             entry_index,
                             stage: stage as u8,
                             slot: index as u8,
@@ -3530,8 +3530,8 @@ impl BufferCache {
                             deferred_out.push(DeferredStreamUniform {
                                 device_addr: device_addr
                                     & super::uniform_stream_reuse::DEFERRED_ADDR_MASK,
-                                size,
-                                bound_size: size,
+                                size: size as u16,
+                                bound_size: size as u16,
                                 entry_index,
                                 stage: stage as u8,
                                 slot: index as u8,
@@ -3575,8 +3575,8 @@ impl BufferCache {
                             deferred_out.push(DeferredStreamUniform {
                                 device_addr: super::uniform_stream_reuse::DEFERRED_INLINE_BIT
                                     | u64::from(ring_off),
-                                size,
-                                bound_size: size,
+                                size: size as u16,
+                                bound_size: size as u16,
                                 entry_index,
                                 stage: stage as u8,
                                 slot: index as u8,
@@ -4423,6 +4423,7 @@ impl BufferCache {
                 if can_defer
                     && size > 0
                     && size <= MAX_COMPUTE_STREAM
+                    && bound_size <= u32::from(u16::MAX)
                     && (!needs_bindless_pad || bound_size <= MAX_BOUND_BYTES)
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                     && let Some(out) = deferred_out.as_deref_mut()
@@ -4440,8 +4441,8 @@ impl BufferCache {
                     let entry_index = runtime.reserve_deferred_uniform_entry();
                     out.push(DeferredStreamUniform {
                         device_addr: (1u64 << 63) | u64::from(ring_off),
-                        size,
-                        bound_size,
+                        size: size as u16,
+                        bound_size: bound_size as u16,
                         entry_index,
                         stage: u8::MAX,
                         slot: index as u8,

@@ -750,9 +750,15 @@ pub trait Renderer: Send {
     {
         None
     }
-    /// Direct handle to the per-page cached-object refcount table (`DeviceMemoryManager::cached_pages`),
-    /// allowing hot paths to inline `is_range_cached` without dynamic dispatch.
-    fn cached_pages_table(&self) -> Option<std::sync::Arc<[std::sync::atomic::AtomicU8]>> {
+    /// Direct handle to the per-page cached-object refcount table (`DeviceMemoryManager::cached_pages`)
+    /// and its uncached-transition generation counter, allowing hot paths to memoize `is_range_cached`
+    /// without dynamic dispatch or touching the 16 MiB page table on every CB write.
+    fn cached_pages_table(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<[std::sync::atomic::AtomicU8]>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         None
     }
     /// `ReadGpuWrittenCommandList`: a part of a command list, at most to the end of its page, when the card may have written

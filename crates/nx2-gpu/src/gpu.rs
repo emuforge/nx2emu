@@ -304,8 +304,12 @@ pub struct Shared {
     /// Cached direct handle to the renderer's global 4 KiB GPU-written page bitmap + generation.
     pub(crate) gpu_written_bitmap:
         Option<(&'static [std::sync::atomic::AtomicU64], &'static std::sync::atomic::AtomicU64)>,
-    /// Cached direct handle to the renderer's per-page cached-object count table (`is_range_cached`).
-    pub(crate) cached_pages: Option<Arc<[std::sync::atomic::AtomicU8]>>,
+    /// Cached direct handle to the renderer's per-page cached-object count table (`is_range_cached`)
+    /// and its uncached-transition serial.
+    pub(crate) cached_pages: Option<(
+        Arc<[std::sync::atomic::AtomicU8]>,
+        Arc<std::sync::atomic::AtomicU64>,
+    )>,
     /// How much was done.
     pub counts: Counts,
     /// What was not understood, and how often.

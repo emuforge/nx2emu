@@ -43,6 +43,7 @@ struct Slot {
     cached_place: Option<PAddr>,
     /// `G_NX2_GPU_WRITTEN_GENERATION` at which `cached_page` was verified not GPU-written.
     cached_clean_gen: u64,
+    cached_watch_serial: u64,
 }
 
 impl Slot {
@@ -57,6 +58,7 @@ impl Slot {
         cached_page: DAddr::MAX,
         cached_place: None,
         cached_clean_gen: 0,
+        cached_watch_serial: 0,
     };
 
     #[inline(always)]
@@ -174,6 +176,7 @@ impl BoundConstantBuffers {
             cached_page: DAddr::MAX,
             cached_place: None,
             cached_clean_gen: 0,
+            cached_watch_serial: 0,
         };
         &mut self.slots[0]
     }
@@ -318,6 +321,7 @@ impl Context<'_> {
                 bound.cached_page = page;
                 bound.cached_place = memory.ranges.place(page);
                 bound.cached_clean_gen = 0;
+                bound.cached_watch_serial = 0;
             }
             bound.cached_place.map(|place| PAddr(place.0 + page_offset))
         } else {
@@ -349,23 +353,31 @@ impl Context<'_> {
         } else {
             self.shared.renderer.may_be_gpu_written(device, size as u64)
         };
-        let cached_pages = self.shared.cached_pages.as_deref();
-        let is_range_cached = |renderer: &crate::queued::Queue| -> bool {
-            if let Some(pages) = cached_pages {
-                if single_page {
-                    return pages
+        let cached_pages = self.shared.cached_pages.as_ref();
+        let is_cached = if let Some((pages, uncached_serial)) = cached_pages {
+            if single_page {
+                let cur_watch = uncached_serial.load(Ordering::Relaxed);
+                if bound.cached_watch_serial == cur_watch {
+                    true
+                } else {
+                    let cached = pages
                         .get((bound.cached_page >> 12) as usize)
                         .is_some_and(|p| p.load(Ordering::Relaxed) != 0);
+                    if cached {
+                        bound.cached_watch_serial = cur_watch;
+                    }
+                    cached
                 }
+            } else {
                 let first = (device >> 12) as usize;
                 let page_end = (device + size as u64).div_ceil(PAGE_SIZE) as usize;
-                return pages.get(first..page_end).is_some_and(|slice| {
+                pages.get(first..page_end).is_some_and(|slice| {
                     slice.iter().all(|p: &AtomicU8| p.load(Ordering::Relaxed) != 0)
-                });
+                })
             }
-            renderer.is_range_cached(device, size)
+        } else {
+            self.shared.renderer.is_range_cached(device, size)
         };
-        let renderer = &mut self.shared.renderer;
         if crate::perf_counters::enabled() {
             crate::perf_counters::DRAWS.gpu_wr_chk.inc();
             if may_be_gpu {
@@ -374,7 +386,7 @@ impl Context<'_> {
         }
         if !may_be_gpu
             && let Some(place) = place
-            && is_range_cached(renderer)
+            && is_cached
             && !nx2_fast_draw::maybe_overlaps_deferred_direct(device, size as u64)
         {
             let changed = memory.physical.copy_in_if_changed(place, data);
@@ -400,7 +412,7 @@ impl Context<'_> {
             return true;
         }
         let cached_unchanged = !may_be_gpu
-            && is_range_cached(renderer)
+            && is_cached
             && match place {
                 Some(place) => memory.physical.matches(place, data),
                 None => multipage_matches(memory, device, data),
@@ -420,16 +432,17 @@ impl Context<'_> {
                 nx2_fast_draw::note_device_data_unchecked(device, device + size as u64);
             }
         }
-        let read_downloads = may_be_gpu && renderer.read_downloads_may_cover(device, size as u64);
+        let read_downloads =
+            may_be_gpu && self.shared.renderer.read_downloads_may_cover(device, size as u64);
         if cached_unchanged && !read_downloads {
             return true;
         }
         // `WriteConstantBufferData`
         if read_downloads {
-            renderer.finish_read(device, size as u64);
+            self.shared.renderer.finish_read(device, size as u64);
         }
         if nx2_fast_draw::maybe_overlaps_deferred_direct(device, size as u64) {
-            renderer.flush_deferred_direct_reads(device, size as u64);
+            self.shared.renderer.flush_deferred_direct_reads(device, size as u64);
         }
         match place {
             Some(place) => memory.physical.copy_in(place, data),

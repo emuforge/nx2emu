@@ -970,7 +970,10 @@ impl Queue {
 
     pub(crate) fn cached_pages_table(
         &mut self,
-    ) -> Option<std::sync::Arc<[std::sync::atomic::AtomicU8]>> {
+    ) -> Option<(
+        std::sync::Arc<[std::sync::atomic::AtomicU8]>,
+        std::sync::Arc<std::sync::atomic::AtomicU64>,
+    )> {
         self.here().and_then(|renderer| renderer.cached_pages_table())
     }
 
