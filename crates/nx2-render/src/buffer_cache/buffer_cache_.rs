@@ -157,6 +157,8 @@ impl BufferCache {
         if new_skip_cache_size < channel_state.uniform_buffer_skip_cache_size {
             self.uniform_keep.clean = [0; STAGES];
             self.uniform_keep.deferred_clean = [0; STAGES];
+            self.uniform_keep.tracked_at_save = [0; STAGES];
+            self.uniform_keep.verified_tracked = [0; STAGES];
         }
         channel_state.uniform_buffer_skip_cache_size = new_skip_cache_size;
     }
@@ -2046,6 +2048,7 @@ impl BufferCache {
         let sync_serial = nx2_fast_draw::sync_serial();
         let host_serial = gpu_memory.remap_host_serial();
         let ext_cpu_serial = self.memory_tracker.external_cpu_dirty_serial();
+        let tracked_write_serial = self.memory_tracker.tracked_write_serial();
         let memory_id = Some(gpu_memory.get_id());
         let frame_tick = self.frame_tick;
         let keep = &mut self.uniform_keep;
@@ -2053,17 +2056,16 @@ impl BufferCache {
         if prof {
             nx2_gpu::perf_counters::DRAWS.ubo_begin_calls.inc();
         }
-        let known = delta.filter(|d| {
+        let same_context = delta.filter(|d| {
             !d.no_uniform_keeps
-                && keep.sync_serial == sync_serial
                 && keep.draw_deletions == self.buffer_deletions
                 && keep.host_serial == host_serial
                 && keep.gpu_memory == memory_id
                 && keep.channel_id == self.current_channel_id
         });
+        let sync_unchanged = keep.sync_serial == sync_serial;
         let same_deferred_frame = keep.deferred_frame == frame_tick;
         let same_ext_cpu = keep.ext_cpu_serial == ext_cpu_serial;
-        let prev_sync = keep.sync_serial;
         let prev_host = keep.host_serial;
         keep.draw_deletions = self.buffer_deletions;
         keep.ext_cpu_serial = ext_cpu_serial;
@@ -2072,12 +2074,10 @@ impl BufferCache {
         keep.channel_id = self.current_channel_id;
         keep.sync_serial = sync_serial;
         keep.host_serial = host_serial;
-        let Some(delta) = known else {
+        let Some(delta) = same_context else {
             if prof {
                 if delta.is_some_and(|d| d.no_uniform_keeps) {
                     nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_no_keeps.inc();
-                } else if prev_sync != sync_serial {
-                    nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_sync.inc();
                 } else if prev_host != host_serial {
                     nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_host.inc();
                 } else {
@@ -2086,6 +2086,8 @@ impl BufferCache {
             }
             keep.clean = [0; STAGES];
             keep.deferred_clean = [0; STAGES];
+            keep.tracked_at_save = [0; STAGES];
+            keep.verified_tracked = [0; STAGES];
             return;
         };
         if !same_deferred_frame || !same_ext_cpu {
@@ -2114,34 +2116,87 @@ impl BufferCache {
             return;
         }
         let writes = delta.num_device_writes as usize;
-        if writes == 0
-            && (delta.binds[0] | delta.binds[1] | delta.binds[2] | delta.binds[3] | delta.binds[4])
-                == 0
-        {
+        let has_binds =
+            (delta.binds[0] | delta.binds[1] | delta.binds[2] | delta.binds[3] | delta.binds[4])
+                != 0;
+        if sync_unchanged && writes == 0 && !has_binds {
             return;
         }
+        if !sync_unchanged {
+            if prof {
+                nx2_gpu::perf_counters::DRAWS.ubo_begin_reset_sync.inc();
+            }
+            if keep.verified_ext_cpu_serial != ext_cpu_serial
+                || keep.verified_tracked_write_serial != tracked_write_serial
+            {
+                keep.verified_tracked = [0; STAGES];
+                keep.verified_ext_cpu_serial = ext_cpu_serial;
+                keep.verified_tracked_write_serial = tracked_write_serial;
+            }
+        }
+        let (min_wb, max_we) = if writes != 0 {
+            let mut lo = delta.device_begin[0];
+            let mut hi = delta.device_end[0];
+            for w in 1..writes {
+                lo = lo.min(delta.device_begin[w]);
+                hi = hi.max(delta.device_end[w]);
+            }
+            (lo, hi)
+        } else {
+            (u64::MAX, 0)
+        };
         for stage in 0..STAGES {
             let bind_mask = !delta.binds[stage];
             let mut clean = keep.clean[stage] & bind_mask;
             let mut deferred = keep.deferred_clean[stage] & bind_mask;
+            if !sync_unchanged {
+                let tracked = keep.tracked_at_save[stage];
+                clean &= tracked;
+                deferred &= tracked;
+            }
             let active = clean | deferred;
-            if active != 0 && writes != 0 {
+            if active == 0 {
+                keep.clean[stage] = 0;
+                keep.deferred_clean[stage] = 0;
+                keep.tracked_at_save[stage] = 0;
+                keep.verified_tracked[stage] = 0;
+                continue;
+            }
+            let mut verified = keep.verified_tracked[stage] & active;
+            if writes != 0 || (!sync_unchanged && (active & !verified) != 0) {
                 for index in enabled_bits(active) {
+                    let bit = 1u32 << index;
                     let (begin, size) = keep.ranges[stage][index as usize];
-                    let end = begin + u64::from(size);
-                    // The device memory inline constant data landed on (writes to unmapped
-                    // addresses land nowhere).
-                    let written = (0..writes)
-                        .any(|w| delta.device_begin[w] < end && begin < delta.device_end[w]);
-                    if written {
-                        let bit = !(1u32 << index);
-                        clean &= bit;
-                        deferred &= bit;
+                    let bytes = u64::from(size);
+                    if !sync_unchanged && (verified & bit) == 0 {
+                        if !self.memory_tracker.is_region_tracked_clean(begin, bytes)
+                            || !self.device_memory.is_range_cached(begin, size as usize)
+                        {
+                            clean &= !bit;
+                            deferred &= !bit;
+                            continue;
+                        }
+                        verified |= bit;
+                    }
+                    if writes != 0 {
+                        let end = begin + bytes;
+                        if min_wb < end
+                            && begin < max_we
+                            && (0..writes)
+                                .any(|w| delta.device_begin[w] < end && begin < delta.device_end[w])
+                        {
+                            clean &= !bit;
+                            deferred &= !bit;
+                            verified &= !bit;
+                        }
                     }
                 }
             }
+            let kept = clean | deferred;
             keep.clean[stage] = clean;
             keep.deferred_clean[stage] = deferred;
+            keep.tracked_at_save[stage] &= kept;
+            keep.verified_tracked[stage] = verified & kept;
         }
     }
 
@@ -3007,6 +3062,13 @@ impl BufferCache {
     pub fn is_region_cpu_modified(&mut self, addr: DAddr, size: usize) -> bool {
         self.memory_tracker.is_region_cpu_modified(addr, size as u64)
     }
+
+    /// Returns true if every page in `[addr, addr + size)` has an initialized `WordManager` with
+    /// neither CPU-dirty nor Untracked bits set.
+    #[must_use]
+    pub fn is_region_tracked_clean(&self, addr: DAddr, size: usize) -> bool {
+        self.memory_tracker.is_region_tracked_clean(addr, size as u64)
+    }
 }
 
 const VERTEX_BUFFER0: u32 = dirty_flags::VertexBuffer0 as u32;
@@ -3022,9 +3084,77 @@ fn dirty_vertex_buffers(maxwell3d: &Maxwell3D) -> u32 {
     (maxwell3d.dirty.flags.words()[0] >> 16) as u32
 }
 
+/// Runtime AVX2 128-byte-wide hash for native 64 KiB constant banks (`buffer_cache.h`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hash_bytes_avx2(data: &[u8]) -> u64 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_set1_epi64x, _mm256_slli_epi64,
+        _mm256_storeu_si256, _mm256_xor_si256,
+    };
+
+    const A: u64 = 0x9E37_79B9_7F4A_7C15;
+    const B: u64 = 0xBF58_476D_1CE4_E5B9;
+    const C: u64 = 0x94D0_49BB_1331_11EB;
+    const D: u64 = 0xD6E8_FEB8_6659_FD93;
+
+    let len = data.len();
+    let ptr = data.as_ptr();
+    let mut v0 = _mm256_set1_epi64x((A ^ len as u64) as i64);
+    let mut v1 = _mm256_set1_epi64x(B as i64);
+    let mut v2 = _mm256_set1_epi64x(C as i64);
+    let mut v3 = _mm256_set1_epi64x(D as i64);
+    let mut off = 0usize;
+    while off + 128 <= len {
+        // SAFETY: `off + 128 <= len`, so 128 bytes from `ptr.add(off)` are within `data`.
+        let (d0, d1, d2, d3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.add(off).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(off + 32).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(off + 64).cast::<__m256i>()),
+                _mm256_loadu_si256(ptr.add(off + 96).cast::<__m256i>()),
+            )
+        };
+        v0 = _mm256_add_epi64(_mm256_xor_si256(v0, d0), _mm256_slli_epi64::<1>(v0));
+        v1 = _mm256_add_epi64(_mm256_xor_si256(v1, d1), _mm256_slli_epi64::<1>(v1));
+        v2 = _mm256_add_epi64(_mm256_xor_si256(v2, d2), _mm256_slli_epi64::<1>(v2));
+        v3 = _mm256_add_epi64(_mm256_xor_si256(v3, d3), _mm256_slli_epi64::<1>(v3));
+        off += 128;
+    }
+    let acc = _mm256_xor_si256(_mm256_add_epi64(v0, v1), _mm256_add_epi64(v2, v3));
+    let mut lanes = [0u64; 4];
+    // SAFETY: `lanes` is 32 bytes writable.
+    unsafe {
+        _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc);
+    }
+    let mut h0 = lanes[0] ^ lanes[1].wrapping_mul(A);
+    let mut h1 = lanes[2] ^ lanes[3].wrapping_mul(B);
+    while off + 8 <= len {
+        let v = u64::from_le_bytes(data[off..off + 8].try_into().expect("eight bytes"));
+        h0 = (h0 ^ v).wrapping_mul(A);
+        off += 8;
+    }
+    for &byte in &data[off..] {
+        h1 = (h1 ^ u64::from(byte)).wrapping_mul(B);
+    }
+    let mut h = h0 ^ h1.wrapping_mul(B);
+    h ^= h >> 30;
+    h = h.wrapping_mul(B);
+    h ^= h >> 27;
+    h = h.wrapping_mul(C);
+    h ^ (h >> 31)
+}
+
 /// The hash `bind_host_graphics_uniform_buffer` knows an uploaded bank by. It is only compared
 /// within a run. Each `v` is the two halves of a 128 bit register.
 fn hash_bytes(data: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if data.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified dynamically on this x86-64 CPU.
+            return unsafe { hash_bytes_avx2(data) };
+        }
+    }
     const A: u64 = 0x9E37_79B9_7F4A_7C15;
     const B: u64 = 0xBF58_476D_1CE4_E5B9;
     const C: u64 = 0x94D0_49BB_1331_11EB;
@@ -3506,10 +3636,22 @@ impl BufferCache {
                         deferred_mask |= 1u32 << index;
                         last_bound_size = size;
                         if reuse_enabled && size <= REUSE_MAX_BYTES {
-                            self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
+                            let bit = 1u32 << index;
+                            self.uniform_keep.deferred_clean[stage] |= bit;
                             self.uniform_keep.ranges[stage][slot] = (device_addr, size);
+                            if self.memory_tracker.is_region_tracked_clean(device_addr, bytes)
+                                && self.device_memory.is_range_cached(device_addr, size as usize)
+                            {
+                                self.uniform_keep.tracked_at_save[stage] |= bit;
+                            } else {
+                                self.uniform_keep.tracked_at_save[stage] &= !bit;
+                            }
+                            self.uniform_keep.verified_tracked[stage] &= !bit;
                         } else {
-                            self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
+                            let bit = !(1u32 << index);
+                            self.uniform_keep.deferred_clean[stage] &= bit;
+                            self.uniform_keep.tracked_at_save[stage] &= bit;
+                            self.uniform_keep.verified_tracked[stage] &= bit;
                         }
                         let entry_index = runtime.reserve_deferred_uniform_entry();
                         deferred_out.push(DeferredStreamUniform {
@@ -3799,8 +3941,19 @@ impl BufferCache {
                     Some(&mut kept_size),
                 );
                 if streamed {
-                    self.uniform_keep.clean[stage] |= 1 << index;
+                    let bit = 1u32 << index;
+                    self.uniform_keep.clean[stage] |= bit;
                     self.uniform_keep.ranges[stage][slot] = (device_addr, kept_size);
+                    if self
+                        .memory_tracker
+                        .is_region_tracked_clean(device_addr, u64::from(kept_size))
+                        && self.device_memory.is_range_cached(device_addr, kept_size as usize)
+                    {
+                        self.uniform_keep.tracked_at_save[stage] |= bit;
+                    } else {
+                        self.uniform_keep.tracked_at_save[stage] &= !bit;
+                    }
+                    self.uniform_keep.verified_tracked[stage] &= !bit;
                     self.uniform_keep.streamed_binds += 1;
                 }
             }
@@ -5778,8 +5931,11 @@ impl BufferCache {
                         deferred &= bit;
                     }
                 }
+                let kept = clean | deferred;
                 self.uniform_keep.clean[stage] = clean;
                 self.uniform_keep.deferred_clean[stage] = deferred;
+                self.uniform_keep.tracked_at_save[stage] &= kept;
+                self.uniform_keep.verified_tracked[stage] &= kept;
             }
         }
         // The runtime's uploads carry their own barriers (or run in the upload command buffer,

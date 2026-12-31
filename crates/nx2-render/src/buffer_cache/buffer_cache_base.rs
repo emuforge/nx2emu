@@ -557,6 +557,12 @@ pub struct UniformKeep {
     /// Slots whose previous `GPURender` deferred stream allocation is still valid for the exact
     /// `ranges[stage][slot]` in the current `deferred_frame`.
     pub deferred_clean: [u32; STAGES],
+    /// Subset of `clean | deferred_clean` whose range was tracked-clean & cached when saved,
+    /// allowing keeps to survive `sync_serial` bumps after verifying `is_region_tracked_clean`.
+    pub tracked_at_save: [u32; STAGES],
+    /// Subset of `tracked_at_save` already verified clean for `(verified_ext_cpu_serial,
+    /// verified_tracked_write_serial)`.
+    pub verified_tracked: [u32; STAGES],
     pub ranges: [[(DAddr, u32); GRAPHICS_UNIFORMS]; STAGES],
     /// `frame_tick` when `deferred_clean` entries were populated on `GPURender`
     pub deferred_frame: u64,
@@ -564,11 +570,14 @@ pub struct UniformKeep {
     pub draw_deletions: u64,
     /// `memory_tracker.external_cpu_dirty_serial()` when the previous draw began
     pub ext_cpu_serial: u64,
+    /// Serial pair at which `verified_tracked` was validated
+    pub verified_ext_cpu_serial: u64,
+    pub verified_tracked_write_serial: u64,
     /// `nx2_fast_draw::sync_serial` then
     pub sync_serial: u64,
-    /// `MemoryManager::HostPointerSerial` then
+    /// `MemoryManager::RemapHostSerial` then
     pub host_serial: u64,
-    /// gpu_memory then: another one's HostPointerSerial can be the same number
+    /// gpu_memory then: another one's RemapHostSerial can be the same number
     pub gpu_memory: Option<usize>,
     pub channel_id: usize,
     pub kept: u64,
@@ -582,10 +591,14 @@ impl Default for UniformKeep {
         Self {
             clean: [0; STAGES],
             deferred_clean: [0; STAGES],
+            tracked_at_save: [0; STAGES],
+            verified_tracked: [0; STAGES],
             ranges: [[(0, 0); GRAPHICS_UNIFORMS]; STAGES],
             deferred_frame: !0,
             draw_deletions: 0,
             ext_cpu_serial: 0,
+            verified_ext_cpu_serial: 0,
+            verified_tracked_write_serial: 0,
             sync_serial: 0,
             host_serial: 0,
             gpu_memory: None,

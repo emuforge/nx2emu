@@ -118,6 +118,38 @@ impl MemoryTrackerBase {
         })
     }
 
+    /// Returns true if every page in `[query_cpu_addr, query_cpu_addr + query_size)` has an
+    /// initialized `WordManager` with neither `Type::CPU` nor `Type::Untracked` bits set.
+    #[must_use]
+    pub fn is_region_tracked_clean(&self, query_cpu_addr: VAddr, query_size: u64) -> bool {
+        if query_size == 0 {
+            return true;
+        }
+        let mut remaining_size = query_size;
+        let mut page_index = (query_cpu_addr >> HIGHER_PAGE_BITS) as usize;
+        let mut page_offset = query_cpu_addr & HIGHER_PAGE_MASK;
+        while remaining_size > 0 {
+            if page_index >= NUM_HIGH_PAGES {
+                return false;
+            }
+            let manager_idx = self.top_tier[page_index];
+            if manager_idx == NO_MANAGER {
+                return false;
+            }
+            let amount = (HIGHER_PAGE_SIZE - page_offset).min(remaining_size);
+            let manager = &self.manager_pool[manager_idx as usize];
+            if manager.is_region_modified(Type::CPU, page_offset, amount)
+                || manager.is_region_modified(Type::Untracked, page_offset, amount)
+            {
+                return false;
+            }
+            page_index += 1;
+            page_offset = 0;
+            remaining_size -= amount;
+        }
+        true
+    }
+
     /// Returns true if a region has been modified from the GPU
     #[must_use]
     pub fn is_region_gpu_modified(&mut self, query_cpu_addr: VAddr, query_size: u64) -> bool {

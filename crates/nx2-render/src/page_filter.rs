@@ -310,6 +310,9 @@ impl ActivePageRefCounts {
 pub struct FastPageBitmap {
     words: Box<[u64]>,
     generation: u64,
+    last_marked_page: u64,
+    recent_ranges: [(u64, u64); 8],
+    recent_cursor: u32,
 }
 
 /// Clearable single-threaded 4 KiB page bitmap for tracking in-flight zero-copy `GPURender` reads:
@@ -463,7 +466,13 @@ impl Default for FastPageBitmap {
 
 impl FastPageBitmap {
     pub fn new() -> Self {
-        Self { words: vec![0; NUM_WORDS as usize].into_boxed_slice(), generation: 0 }
+        Self {
+            words: vec![0; NUM_WORDS as usize].into_boxed_slice(),
+            generation: 0,
+            last_marked_page: !0,
+            recent_ranges: [(!0, 0); 8],
+            recent_cursor: 0,
+        }
     }
 
     /// Monotonically incremented whenever a previously unmarked page bit transitions `0 -> 1`.
@@ -505,9 +514,13 @@ impl FastPageBitmap {
         let first = address >> PAGE_BITS;
         let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
         if first == last {
+            if first == self.last_marked_page {
+                return;
+            }
             if first < NUM_PAGES {
                 let word = &mut self.words[(first >> 6) as usize];
                 let bit = 1u64 << (first & 63);
+                self.last_marked_page = first;
                 if (*word & bit) == 0 {
                     *word |= bit;
                     self.generation = self.generation.wrapping_add(1);
@@ -518,22 +531,48 @@ impl FastPageBitmap {
         if last >= NUM_PAGES {
             return;
         }
+        for &(r_first, r_last) in &self.recent_ranges {
+            if first >= r_first && last <= r_last {
+                return;
+            }
+        }
+        let first_word = (first >> 6) as usize;
+        let last_word = (last >> 6) as usize;
         let mut added = false;
-        let mut page = first;
-        while page <= last {
-            let bit = page & 63;
-            let count = (64 - bit).min(last - page + 1);
-            let word = &mut self.words[(page >> 6) as usize];
-            let mask = mask_of(bit, count);
+        if first_word == last_word {
+            let mask = mask_of(first & 63, last - first + 1);
+            let word = &mut self.words[first_word];
             if (*word & mask) != mask {
                 *word |= mask;
                 added = true;
             }
-            page += count;
+        } else {
+            let head_mask = !0u64 << (first & 63);
+            if (self.words[first_word] & head_mask) != head_mask {
+                self.words[first_word] |= head_mask;
+                added = true;
+            }
+            if last_word > first_word + 1 {
+                for word in &mut self.words[first_word + 1..last_word] {
+                    if *word != !0u64 {
+                        *word = !0u64;
+                        added = true;
+                    }
+                }
+            }
+            let tail_bits = (last & 63) + 1;
+            let tail_mask = if tail_bits == 64 { !0u64 } else { (1u64 << tail_bits) - 1 };
+            if (self.words[last_word] & tail_mask) != tail_mask {
+                self.words[last_word] |= tail_mask;
+                added = true;
+            }
         }
         if added {
             self.generation = self.generation.wrapping_add(1);
         }
+        let idx = (self.recent_cursor as usize) & 7;
+        self.recent_cursor = self.recent_cursor.wrapping_add(1);
+        self.recent_ranges[idx] = (first, last);
     }
 
     #[inline(always)]
@@ -624,5 +663,23 @@ mod tests {
         // Remove inner range: every page must be inactive and active_pages == 0.
         counts.sub_range(&filter, 120, 1030);
         assert!(!filter.any(0, 2048 << 12));
+    }
+
+    #[test]
+    fn fast_page_bitmap_recent_range_and_multiword_mark() {
+        let mut bm = super::FastPageBitmap::new();
+        assert!(!bm.any(0x1000, 0x4000));
+        // Span across multiple 64-page words (pages 5..=200).
+        bm.mark(5 << 12, 196 << 12);
+        let gen1 = bm.generation();
+        assert!(gen1 > 0);
+        assert!(!bm.any(4 << 12, 0x1000));
+        assert!(bm.any(5 << 12, 0x1000));
+        assert!(bm.any(100 << 12, 0x1000));
+        assert!(bm.any(200 << 12, 0x1000));
+        assert!(!bm.any(201 << 12, 0x1000));
+        // Sub-range inside recently marked range hits the recent-range cache without bumping gen.
+        bm.mark(10 << 12, 32 << 12);
+        assert_eq!(bm.generation(), gen1);
     }
 }

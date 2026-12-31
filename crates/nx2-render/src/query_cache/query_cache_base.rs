@@ -7,7 +7,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cache_types::{DAddr, DEVICE_PAGEBITS, DEVICE_PAGEMASK, VAddr};
@@ -64,6 +64,22 @@ impl Default for PendingPage {
 }
 
 const PENDING_SMALL_CAP: usize = 32;
+const MAX_FAST_PENDING_PAGES: usize = 32;
+
+struct FastPendingPage {
+    page: AtomicU64,
+    total: AtomicU32,
+    slot_counts: Box<[AtomicU32; 256]>,
+}
+
+impl Default for FastPendingPage {
+    fn default() -> Self {
+        let slots: Vec<AtomicU32> = (0..256).map(|_| AtomicU32::new(0)).collect();
+        let slot_counts: Box<[AtomicU32; 256]> =
+            slots.into_boxed_slice().try_into().ok().expect("256 atomic slots");
+        Self { page: AtomicU64::new(!0), total: AtomicU32::new(0), slot_counts }
+    }
+}
 
 struct PendingReportsState {
     small: [(DAddr, u32); PENDING_SMALL_CAP],
@@ -88,17 +104,73 @@ impl Default for PendingReportsState {
 }
 
 /// Thread-safe tracker for query reports whose writes have not yet landed (`QueryFlushesOnBack`,
-/// The upstream reference `query_cache_base.h:141-225`). An atomic total count and lock-free
-/// [`ActivePageFilter`] reject non-query pages lock-free; up to 32 concurrent addresses live in
-/// a flat inline table without hashing, overflowing transparently into per-page bitmasks.
-#[derive(Default)]
+/// upstream reference `query_cache_base.h`).
+///
+/// Up to 32 device pages of 16-byte-aligned reports live in a lock-free atomic slot table
+/// (`fast_pending_pages`) so `note_pending_report`, `note_report_landed`, and `has_pending_reports`
+/// avoid mutex traffic on the hot path; unaligned or overflow reports fall back transparently to
+/// the mutex-protected inline/overflow tables.
 pub struct PendingReports {
     pending_total: AtomicUsize,
+    slow_pending_total: AtomicUsize,
     pending_page_filter: ActivePageFilter,
+    fast_pending_count: AtomicU32,
+    fast_pending_pages: Box<[FastPendingPage; MAX_FAST_PENDING_PAGES]>,
     state: Mutex<PendingReportsState>,
 }
 
+impl Default for PendingReports {
+    fn default() -> Self {
+        let pages: Vec<FastPendingPage> =
+            (0..MAX_FAST_PENDING_PAGES).map(|_| FastPendingPage::default()).collect();
+        let fast_pending_pages: Box<[FastPendingPage; MAX_FAST_PENDING_PAGES]> =
+            pages.into_boxed_slice().try_into().ok().expect("32 fast pending pages");
+        Self {
+            pending_total: AtomicUsize::new(0),
+            slow_pending_total: AtomicUsize::new(0),
+            pending_page_filter: ActivePageFilter::default(),
+            fast_pending_count: AtomicU32::new(0),
+            fast_pending_pages,
+            state: Mutex::default(),
+        }
+    }
+}
+
 impl PendingReports {
+    #[inline]
+    fn find_fast_pending_page(&self, page: DAddr) -> Option<&FastPendingPage> {
+        let count = self.fast_pending_count.load(Ordering::Acquire) as usize;
+        for entry in &self.fast_pending_pages[..count] {
+            if entry.page.load(Ordering::Relaxed) == page {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn find_or_add_fast_pending_page(&self, page: DAddr) -> Option<&FastPendingPage> {
+        if let Some(fp) = self.find_fast_pending_page(page) {
+            return Some(fp);
+        }
+        if (self.fast_pending_count.load(Ordering::Acquire) as usize) >= MAX_FAST_PENDING_PAGES {
+            return None;
+        }
+        let _state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = self.fast_pending_count.load(Ordering::Relaxed) as usize;
+        for entry in &self.fast_pending_pages[..count] {
+            if entry.page.load(Ordering::Relaxed) == page {
+                return Some(entry);
+            }
+        }
+        if count >= MAX_FAST_PENDING_PAGES {
+            return None;
+        }
+        let entry = &self.fast_pending_pages[count];
+        entry.page.store(page, Ordering::Relaxed);
+        self.pending_page_filter.set_page(page);
+        self.fast_pending_count.store((count + 1) as u32, Ordering::Release);
+        Some(entry)
+    }
     /// The pages and slots of 16 bytes that a report at `addr` reaches.
     #[inline]
     fn report_slots(addr: DAddr) -> [Option<(DAddr, usize)>; 2] {
@@ -132,6 +204,16 @@ impl PendingReports {
     }
 
     pub fn note_pending_report(&self, addr: DAddr) {
+        if (addr & 15) == 0 {
+            let page = addr >> DEVICE_PAGEBITS;
+            let slot = ((addr & DEVICE_PAGEMASK) >> 4) as usize;
+            if let Some(fp) = self.find_or_add_fast_pending_page(page) {
+                self.pending_total.fetch_add(1, Ordering::Release);
+                fp.total.fetch_add(1, Ordering::Release);
+                fp.slot_counts[slot].fetch_add(1, Ordering::Release);
+                return;
+            }
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.overflowed {
             for i in 0..state.small_len {
@@ -147,6 +229,7 @@ impl PendingReports {
                 for page in Self::report_pages(addr).into_iter().flatten() {
                     self.pending_page_filter.set_page(page);
                 }
+                self.slow_pending_total.fetch_add(1, Ordering::Release);
                 self.pending_total.fetch_add(1, Ordering::Release);
                 return;
             }
@@ -164,6 +247,7 @@ impl PendingReports {
         *count += 1;
         if *count == 1 {
             self.insert_overflow_page_slots(&mut state, addr);
+            self.slow_pending_total.fetch_add(1, Ordering::Release);
             self.pending_total.fetch_add(1, Ordering::Release);
         }
     }
@@ -173,6 +257,20 @@ impl PendingReports {
             || !self.pending_page_filter.any(addr, 16)
         {
             return false;
+        }
+        if (addr & 15) == 0 {
+            let page = addr >> DEVICE_PAGEBITS;
+            let slot = ((addr & DEVICE_PAGEMASK) >> 4) as usize;
+            if let Some(fp) = self.find_fast_pending_page(page) {
+                let prev = fp.slot_counts[slot].fetch_sub(1, Ordering::AcqRel);
+                if prev == 0 {
+                    fp.slot_counts[slot].fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                fp.total.fetch_sub(1, Ordering::Release);
+                self.pending_total.fetch_sub(1, Ordering::Release);
+                return true;
+            }
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.overflowed {
@@ -189,14 +287,16 @@ impl PendingReports {
                 state.small_len -= 1;
                 state.small[idx] = state.small[state.small_len];
                 for page in Self::report_pages(addr).into_iter().flatten() {
-                    let still_has_page = state.small[..state.small_len].iter().any(|&(a, _)| {
-                        (a >> DEVICE_PAGEBITS) == page
-                            || (a.saturating_add(15) >> DEVICE_PAGEBITS) == page
-                    });
+                    let still_has_page = self.find_fast_pending_page(page).is_some()
+                        || state.small[..state.small_len].iter().any(|&(a, _)| {
+                            (a >> DEVICE_PAGEBITS) == page
+                                || (a.saturating_add(15) >> DEVICE_PAGEBITS) == page
+                        });
                     if !still_has_page {
                         self.pending_page_filter.clear_page(page);
                     }
                 }
+                self.slow_pending_total.fetch_sub(1, Ordering::Release);
                 self.pending_total.fetch_sub(1, Ordering::Release);
             }
             return true;
@@ -214,7 +314,9 @@ impl PendingReports {
                 }
                 entry.page_count -= 1;
                 if entry.page_count == 0 {
-                    self.pending_page_filter.clear_page(page);
+                    if self.find_fast_pending_page(page).is_none() {
+                        self.pending_page_filter.clear_page(page);
+                    }
                     if let Some(recycled) = pending_pages.remove(&page)
                         && free_pages.len() < 64
                     {
@@ -225,6 +327,7 @@ impl PendingReports {
             if state.pending_reports.is_empty() {
                 state.overflowed = false;
             }
+            self.slow_pending_total.fetch_sub(1, Ordering::Release);
             self.pending_total.fetch_sub(1, Ordering::Release);
         }
         true
@@ -241,6 +344,31 @@ impl PendingReports {
             return false;
         }
         let end = addr.saturating_add(size);
+        let first_page = addr >> DEVICE_PAGEBITS;
+        let last_page = (end - 1) >> DEVICE_PAGEBITS;
+        let fast_count = self.fast_pending_count.load(Ordering::Acquire) as usize;
+        for fp in &self.fast_pending_pages[..fast_count] {
+            let page = fp.page.load(Ordering::Relaxed);
+            if page < first_page || page > last_page || fp.total.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let lo = if page == first_page { (addr & DEVICE_PAGEMASK) as usize } else { 0 };
+            let hi = if page == last_page {
+                ((end - 1) & DEVICE_PAGEMASK) as usize
+            } else {
+                DEVICE_PAGEMASK as usize
+            };
+            let first_slot = lo >> 4;
+            let last_slot = hi >> 4;
+            for slot in first_slot..=last_slot {
+                if fp.slot_counts[slot].load(Ordering::Acquire) != 0 {
+                    return true;
+                }
+            }
+        }
+        if self.slow_pending_total.load(Ordering::Acquire) == 0 {
+            return false;
+        }
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.overflowed {
             return state.small[..state.small_len]
@@ -603,5 +731,18 @@ mod tests {
         assert!(pr.has_pending_reports(0x20_0044, 4));
         assert!(pr.note_report_landed(0x20_0040));
         assert!(!pr.has_pending_reports(0x20_0044, 4));
+
+        // Exceed MAX_FAST_PENDING_PAGES (32) with 16-byte-aligned addresses across 36 distinct
+        // pages to verify lock-free fast path + slow overflow coexistence.
+        for page in 0..36u64 {
+            pr.note_pending_report(0x100_0000 + (page << DEVICE_PAGEBITS) + 0x20);
+        }
+        assert!(pr.has_pending_reports(0x100_0020, 4));
+        assert!(pr.has_pending_reports(0x100_0000 + (35 << DEVICE_PAGEBITS) + 0x28, 4));
+        assert!(!pr.has_pending_reports(0x100_0000 + (35 << DEVICE_PAGEBITS) + 0x40, 4));
+        for page in 0..36u64 {
+            assert!(pr.note_report_landed(0x100_0000 + (page << DEVICE_PAGEBITS) + 0x20));
+        }
+        assert!(!pr.has_pending_reports(0x100_0000, 36 << DEVICE_PAGEBITS));
     }
 }

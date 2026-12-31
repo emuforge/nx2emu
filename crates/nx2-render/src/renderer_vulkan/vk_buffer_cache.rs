@@ -895,16 +895,32 @@ impl RenderInlineWriter {
 
     #[inline]
     fn alloc(&mut self, bytes: u32) -> Option<(&mut [u8], u32)> {
+        const HOT_INLINE_RING_WINDOW: usize = 256 * 1024;
+        const MAX_INFLIGHT_FOR_REWIND: u64 = (HOT_INLINE_RING_WINDOW / 4) as u64;
         if bytes == 0 || bytes > 65536 {
             return None;
         }
         let alloc = u64::from((bytes + 7) & !7);
         let off = (self.write_pos as usize) & (RENDER_INLINE_RING_BYTES - 1);
-        let pad = if off + alloc as usize > RENDER_INLINE_RING_BYTES {
+        let mut pad = if off + alloc as usize > RENDER_INLINE_RING_BYTES {
             (RENDER_INLINE_RING_BYTES - off) as u64
         } else {
             0
         };
+        if pad == 0 && off >= HOT_INLINE_RING_WINDOW {
+            // Rewind to offset 0 once GPURender caught up so inline copies stay L2-hot (256 KiB).
+            let mut inflight = self.write_pos - self.freed_cache;
+            let mut can_rewind =
+                inflight <= MAX_INFLIGHT_FOR_REWIND && inflight + alloc <= off as u64;
+            if !can_rewind {
+                self.freed_cache = self.ring.freed.load(Ordering::Acquire);
+                inflight = self.write_pos - self.freed_cache;
+                can_rewind = inflight <= MAX_INFLIGHT_FOR_REWIND && inflight + alloc <= off as u64;
+            }
+            if can_rewind {
+                pad = (RENDER_INLINE_RING_BYTES - off) as u64;
+            }
+        }
         let needed = pad + alloc;
         if self.write_pos + needed - self.freed_cache > RENDER_INLINE_RING_BYTES as u64 {
             self.freed_cache = self.ring.freed.load(Ordering::Acquire);
