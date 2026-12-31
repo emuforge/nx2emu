@@ -3352,9 +3352,18 @@ impl BufferCache {
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
                     shots += 1;
-                    let mut touch = self.uniform_touches[stage][slot];
-                    self.touch_buffer_once(&mut touch, binding.buffer_id);
-                    self.uniform_touches[stage][slot] = touch;
+                    let touch = self.uniform_touches[stage][slot];
+                    if touch.frame != self.frame_tick
+                        || touch.buffer_id != binding.buffer_id
+                        || touch.deletions != self.buffer_deletions
+                    {
+                        self.uniform_touches[stage][slot] = TouchMemo {
+                            frame: self.frame_tick,
+                            buffer_id: binding.buffer_id,
+                            deletions: self.buffer_deletions,
+                        };
+                        self.touch_buffer(binding.buffer_id);
+                    }
                     deferred_mask |= 1u32 << index;
                     last_bound_size = size;
                     let entry_index = runtime.reserve_deferred_uniform_entry();
@@ -3448,9 +3457,18 @@ impl BufferCache {
                     let memo_hit = single_page && self.zcopy_page_memo[memo_slot] == page_idx;
                     if memo_hit {
                         shots += 1;
-                        let mut touch = self.uniform_touches[stage][slot];
-                        self.touch_buffer_once(&mut touch, binding.buffer_id);
-                        self.uniform_touches[stage][slot] = touch;
+                        let touch = self.uniform_touches[stage][slot];
+                        if touch.frame != self.frame_tick
+                            || touch.buffer_id != binding.buffer_id
+                            || touch.deletions != self.buffer_deletions
+                        {
+                            self.uniform_touches[stage][slot] = TouchMemo {
+                                frame: self.frame_tick,
+                                buffer_id: binding.buffer_id,
+                                deletions: self.buffer_deletions,
+                            };
+                            self.touch_buffer(binding.buffer_id);
+                        }
                         deferred_mask |= 1u32 << index;
                         last_bound_size = size;
                         if reuse_enabled && size <= REUSE_MAX_BYTES {
@@ -4554,6 +4572,21 @@ impl BufferCache {
         is_indexed: bool,
         skip_storage_update: bool,
     ) {
+        if skip_storage_update
+            && !channel!(self).deleted_index_buffer
+            && channel!(self).deleted_vertex_buffers == 0
+            && (!is_indexed || !maxwell3d.dirty.flags.get(INDEX_BUFFER as usize))
+            && !maxwell3d.dirty.flags.get(VERTEX_BUFFERS as usize)
+            && maxwell3d.regs.transform_feedback_enabled == 0
+            && {
+                let unresolved = channel!(self).unresolved_uniform_buffers;
+                (unresolved[0] | unresolved[1] | unresolved[2] | unresolved[3] | unresolved[4]) == 0
+            }
+            && !self.has_any_graphics_texture_buffers()
+            && self.current_draw_indirect.is_none()
+        {
+            return;
+        }
         if !skip_storage_update {
             self.graphics_segments.clear();
         }
@@ -4683,7 +4716,7 @@ impl BufferCache {
         maxwell3d: &mut Maxwell3D,
         gpu_memory: &MemoryManager,
     ) {
-        self.apply_deleted_flags(maxwell3d);
+        // `do_update_graphics_buffers` already called `apply_deleted_flags`.
         if !maxwell3d.dirty.flags.take(VERTEX_BUFFERS as usize) {
             return;
         }

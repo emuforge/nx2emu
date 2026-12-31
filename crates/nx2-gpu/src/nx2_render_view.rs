@@ -45,7 +45,16 @@ pub const WATCH_MASK: KeyMaskArray = {
     unwatch(&mut mask, 0x3e0, 1);
     unwatch(&mut mask, reg_index::VERTEX_BUFFER, size_of::<VertexBuffer>() / size_of::<u32>());
     unwatch(&mut mask, reg_index::CLEAR_REPORT_VALUE, 1);
+    unwatch(&mut mask, reg_index::INDEX_BUFFER, size_of::<IndexBuffer>() / size_of::<u32>());
     unwatch(&mut mask, reg_index::REPORT_SEMAPHORE, 4);
+    // `GPURender` reads `vertex_streams[i].raw` (stride/enable) and `.frequency`, never the
+    // GPU buffer start/limit addresses already resolved by `BufferCache` on `draws`.
+    let mut stream = 0;
+    while stream < NUM_VERTEX_ARRAYS {
+        unwatch(&mut mask, reg_index::VERTEX_STREAMS + stream * 4 + 1, 2);
+        stream += 1;
+    }
+    unwatch(&mut mask, reg_index::VERTEX_STREAM_LIMITS, NUM_VERTEX_ARRAYS * 2);
     unwatch(&mut mask, reg_index::CONST_BUFFER, 4);
     unwatch(&mut mask, maxwell_3d::CONST_BUFFER_DATA, NUM_CB_DATA);
     unwatch(&mut mask, 0x904, 1);
