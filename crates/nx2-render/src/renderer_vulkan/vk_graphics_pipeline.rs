@@ -1811,6 +1811,8 @@ struct DirectHandleMemo {
 #[derive(Default)]
 pub struct BackHalfCaches {
     ssbo: BackCbufSnapshot,
+    ssbo_bindings: Vec<(u8, u8, bool, crate::buffer_cache::buffer_cache_base::Binding)>,
+    ssbo_bindings_valid: bool,
     handles_snap: BackCbufSnapshot,
     direct_handles: DirectHandleMemo,
     handles: Vec<u32>,
@@ -2040,6 +2042,7 @@ impl GraphicsBackSpec {
             buffer_cache.last_graphics_storage_pipeline() == Some(self.pipeline_id);
         let num_image_elements = self.shared.num_image_elements;
         let mut skip_storage_update = false;
+        let mut capture_ssbo_bindings = false;
         let mut deletions = u64::MAX;
         if num_image_elements == 0 && !self.has_any_ssbo && same_ssbo_pipeline {
             skip_storage_update = true;
@@ -2058,56 +2061,63 @@ impl GraphicsBackSpec {
             let root_tables_serial = maxwell3d.root_tables.serial;
             let has_owed = buffer_cache.nx2_has_owed(buffer_runtime);
 
-            if same_ssbo_pipeline {
-                if !self.has_any_ssbo {
+            if !self.has_any_ssbo {
+                if same_ssbo_pipeline {
                     skip_storage_update = true;
-                } else {
-                    let snap = &mut caches.ssbo;
-                    if snap.valid
-                        && snap.engine == engine
-                        && snap.memory_id == memory_id
-                        && snap.channel_id == channel_id
-                        && snap.host_serial == host_serial
-                        && snap.map_serial == map_serial
-                        && snap.deletions == deletions
-                        && snap.ext_cpu_serial == ext_cpu_serial
-                        && snap.sync_serial == sync_serial
-                        && snap.root_tables_serial == root_tables_serial
-                    {
-                        let gpu_changed = snap.gpu_serial != gpu_serial;
-                        if (!self.ssbo_has_indirect || !gpu_changed)
-                            && Self::cbufs_unchanged(
-                                &snap.cbufs,
-                                maxwell3d,
-                                buffer_cache,
+                }
+            } else if same_ssbo_pipeline || (!self.ssbo_has_indirect && caches.ssbo_bindings_valid)
+            {
+                let snap = &mut caches.ssbo;
+                if snap.valid
+                    && snap.engine == engine
+                    && snap.memory_id == memory_id
+                    && snap.channel_id == channel_id
+                    && snap.host_serial == host_serial
+                    && snap.map_serial == map_serial
+                    && snap.deletions == deletions
+                    && snap.ext_cpu_serial == ext_cpu_serial
+                    && snap.sync_serial == sync_serial
+                    && snap.root_tables_serial == root_tables_serial
+                {
+                    let gpu_changed = snap.gpu_serial != gpu_serial;
+                    if (!self.ssbo_has_indirect || !gpu_changed)
+                        && Self::cbufs_unchanged(
+                            &snap.cbufs,
+                            maxwell3d,
+                            buffer_cache,
+                            buffer_runtime,
+                            has_owed,
+                            snap.gpu_serial,
+                            snap.tracked_write_serial,
+                            snap.cb_write_serial,
+                            snap.draw_generation,
+                            gpu_serial,
+                            ext_cpu_serial,
+                            tracked_write_serial,
+                            cb_write_serial,
+                            draw_gen,
+                            delta,
+                        )
+                        && (!self.ssbo_has_indirect
+                            || buffer_cache.all_graphics_storage_clean_since(
                                 buffer_runtime,
                                 has_owed,
-                                snap.gpu_serial,
+                                ext_cpu_serial,
                                 snap.tracked_write_serial,
                                 snap.cb_write_serial,
-                                snap.draw_generation,
-                                gpu_serial,
-                                ext_cpu_serial,
-                                tracked_write_serial,
-                                cb_write_serial,
-                                draw_gen,
-                                delta,
-                            )
-                            && (!self.ssbo_has_indirect
-                                || buffer_cache.all_graphics_storage_clean_since(
-                                    buffer_runtime,
-                                    has_owed,
-                                    ext_cpu_serial,
-                                    snap.tracked_write_serial,
-                                    snap.cb_write_serial,
-                                ))
-                        {
-                            skip_storage_update = true;
-                            snap.gpu_serial = gpu_serial;
-                            snap.draw_generation = draw_gen;
-                            snap.tracked_write_serial = tracked_write_serial;
-                            snap.cb_write_serial = cb_write_serial;
+                            ))
+                    {
+                        if !same_ssbo_pipeline {
+                            buffer_cache.restore_graphics_storage_buffers(
+                                buffer_runtime,
+                                &caches.ssbo_bindings,
+                            );
                         }
+                        skip_storage_update = true;
+                        snap.gpu_serial = gpu_serial;
+                        snap.draw_generation = draw_gen;
+                        snap.tracked_write_serial = tracked_write_serial;
+                        snap.cb_write_serial = cb_write_serial;
                     }
                 }
             }
@@ -2161,6 +2171,8 @@ impl GraphicsBackSpec {
                     snap.cb_write_serial = cb_write_serial;
                     snap.root_tables_serial = root_tables_serial;
                     snap.valid = all_watched;
+                    caches.ssbo_bindings_valid = false;
+                    capture_ssbo_bindings = all_watched && !self.ssbo_has_indirect;
                 }
             }
 
@@ -2865,6 +2877,10 @@ impl GraphicsBackSpec {
             is_indexed,
             skip_storage_update,
         );
+        if capture_ssbo_bindings {
+            caches.ssbo_bindings_valid =
+                buffer_cache.capture_graphics_storage_buffers(&mut caches.ssbo_bindings);
+        }
         buffer_cache.bind_host_geometry_buffers(buffer_runtime, maxwell3d, is_indexed);
         buffer_cache.set_last_graphics_storage_pipeline(Some(self.pipeline_id));
         if deletions != u64::MAX {

@@ -911,7 +911,8 @@ impl TextureCache {
             virtual_invalid_space: 0,
             join_writeback_reuses: 0,
             async_overlap_downloads: VecDeque::new(),
-            async_overlap_download_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            async_overlap_page_filter: Arc::new(ActivePageFilter::new()),
+            async_overlap_page_counts: Default::default(),
             async_overlap_cancels: 0,
             join_writebacks: 0,
             join_writeback_images: 0,
@@ -1106,11 +1107,12 @@ impl TextureCache {
                 );
                 self.arm_read_traps(download.cpu_addr, download.size);
                 self.overlap_download_bytes += download.map.mapped_span().len() as u64;
+                let (dl_cpu_addr, dl_size) = (download.cpu_addr, download.size);
                 self.async_overlap_downloads.push_back(AsyncOverlapDownload {
                     gpu_tick,
                     gpu_addr: download.gpu_addr,
-                    cpu_addr: download.cpu_addr,
-                    size: download.size,
+                    cpu_addr: dl_cpu_addr,
+                    size: dl_size,
                     info: download.info,
                     copies: download.copies,
                     map: download.map,
@@ -1121,10 +1123,15 @@ impl TextureCache {
                     address_space: download.address_space,
                     gob_view: false,
                 });
-                self.async_overlap_download_count.store(
-                    self.async_overlap_downloads.len(),
-                    std::sync::atomic::Ordering::Release,
-                );
+                if dl_size > 0 {
+                    let first = dl_cpu_addr >> 12;
+                    let last = dl_cpu_addr.wrapping_add(dl_size).wrapping_sub(1) >> 12;
+                    self.async_overlap_page_counts.add_range(
+                        &self.async_overlap_page_filter,
+                        first,
+                        last,
+                    );
+                }
             }
             return;
         }
@@ -1286,8 +1293,15 @@ impl TextureCache {
             }
             // Out of the queue while it lands. Nothing below looks for it there.
             let mut download = self.async_overlap_downloads.pop_front().expect("not empty");
-            self.async_overlap_download_count
-                .store(self.async_overlap_downloads.len(), std::sync::atomic::Ordering::Release);
+            if size > 0 {
+                let first = cpu_addr >> 12;
+                let last = cpu_addr.wrapping_add(size).wrapping_sub(1) >> 12;
+                self.async_overlap_page_counts.sub_range(
+                    &self.async_overlap_page_filter,
+                    first,
+                    last,
+                );
+            }
             if let (false, Some(memory)) = (download.cancelled, memory) {
                 let end = cpu_addr + size;
                 let _landing = DownloadLanding::new(cpu_addr, end, Source::TextureCache);
@@ -1426,8 +1440,11 @@ impl TextureCache {
             address_space: source.address_space,
             gob_view: true,
         });
-        self.async_overlap_download_count
-            .store(self.async_overlap_downloads.len(), std::sync::atomic::Ordering::Release);
+        if source.guest_size_bytes > 0 {
+            let first = source.cpu_addr >> 12;
+            let last = source.cpu_addr.wrapping_add(source.guest_size_bytes).wrapping_sub(1) >> 12;
+            self.async_overlap_page_counts.add_range(&self.async_overlap_page_filter, first, last);
+        }
         self.note_overlap_writeback(&source, false, source.modification_tick);
         self.join_writebacks += 1;
         self.join_writeback_images += 1;
@@ -1639,10 +1656,17 @@ impl TextureCache {
                     address_space: overlap.address_space,
                     gob_view: false,
                 });
-                self.async_overlap_download_count.store(
-                    self.async_overlap_downloads.len(),
-                    std::sync::atomic::Ordering::Release,
-                );
+                if overlap.guest_size_bytes > 0 {
+                    let first = overlap.cpu_addr >> 12;
+                    let last =
+                        overlap.cpu_addr.wrapping_add(overlap.guest_size_bytes).wrapping_sub(1)
+                            >> 12;
+                    self.async_overlap_page_counts.add_range(
+                        &self.async_overlap_page_filter,
+                        first,
+                        last,
+                    );
+                }
                 self.note_overlap_writeback(&overlap, false, overlap.modification_tick);
             }
             self.join_writebacks += 1;

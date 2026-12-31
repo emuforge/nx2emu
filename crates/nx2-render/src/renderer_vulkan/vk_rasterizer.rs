@@ -2170,7 +2170,7 @@ impl RasterizerVulkan {
         );
         buffer_cache.set_image_read_trap_guards(
             Arc::clone(&texture_cache.gpu_modified_page_filter),
-            Arc::clone(&texture_cache.async_overlap_download_count),
+            Arc::clone(&texture_cache.async_overlap_page_filter),
         );
         let mut uncommitted_operations = OperationList::new();
         let mut query_cache_runtime = QueryCacheRuntime::new(&mut QueryContext {
@@ -9501,7 +9501,7 @@ impl RasterizerVulkan {
             return None;
         }
         if self.texture_cache.gpu_modified_page_filter.any(addr, size)
-            || self.texture_cache.async_overlap_download_count.load(Ordering::Acquire) != 0
+            || self.texture_cache.async_overlap_page_filter.any(addr, size)
         {
             if nx2_gpu::perf_counters::enabled() {
                 nx2_gpu::perf_counters::WAITS.rb_miss_tex.inc();

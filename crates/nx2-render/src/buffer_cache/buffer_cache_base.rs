@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -541,6 +541,7 @@ pub struct CleanUploadMemo {
     pub creation_id: u64,
     pub device_addr: DAddr,
     pub size: u32,
+    pub shader_read_marked: bool,
 }
 
 /// Uniform keeps: a draw binds a small uniform buffer from the stream allocation an earlier draw of
@@ -1086,7 +1087,7 @@ pub struct BufferCache {
 
     pub(super) read_trapped_ranges: ReadTrapTracker,
     pub(super) image_gpu_modified: Option<Arc<ActivePageFilter>>,
-    pub(super) image_async_downloads: Option<Arc<AtomicUsize>>,
+    pub(super) image_async_downloads: Option<Arc<ActivePageFilter>>,
     /// Ranges the guest CPU read after GPU writes. A read that must flush downloads the GPU writes
     /// in all of them, so the reads that usually follow it find nothing left to flush.
     pub(super) cpu_read_ranges: RangeSet,
@@ -2308,7 +2309,7 @@ impl BufferCache {
     pub fn set_image_read_trap_guards(
         &mut self,
         image_gpu_modified: Arc<ActivePageFilter>,
-        image_async_downloads: Arc<AtomicUsize>,
+        image_async_downloads: Arc<ActivePageFilter>,
     ) {
         self.image_gpu_modified = Some(image_gpu_modified);
         self.image_async_downloads = Some(image_async_downloads);

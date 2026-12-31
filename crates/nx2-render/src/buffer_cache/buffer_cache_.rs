@@ -1272,8 +1272,6 @@ impl BufferCache {
     /// Disarms `ON_CARD` read traps on unaliased pages in `[start, end)` that have no remaining
     /// GPU-modified buffer bytes, GPU-modified images, or owed list words.
     fn disarm_clean_pages(&mut self, runtime: &Runtime<'_>, start: DAddr, end: DAddr) {
-        let images_active =
-            self.image_async_downloads.as_ref().is_some_and(|c| c.load(Ordering::Acquire) != 0);
         let last = align_up(end, DEVICE_PAGESIZE);
         let mut page = align_down(start, DEVICE_PAGESIZE);
         while page < last {
@@ -1284,8 +1282,11 @@ impl BufferCache {
                         .pending_reports
                         .iter()
                         .any(|r| r.addr < page + DEVICE_PAGESIZE && r.addr + r.size > page);
-                if !images_active
-                    && !has_pending_report
+                if !has_pending_report
+                    && !self
+                        .image_async_downloads
+                        .as_ref()
+                        .is_some_and(|f| f.any(page, DEVICE_PAGESIZE))
                     && !self
                         .image_gpu_modified
                         .as_ref()
@@ -2192,6 +2193,61 @@ impl BufferCache {
         }
         channel_state.enabled_storage_buffers[stage] = 0;
         channel_state.written_storage_buffers[stage] = 0;
+    }
+
+    /// Captures all currently enabled graphics storage buffer bindings into `out` when every
+    /// binding is resolved (`buffer_id.is_valid()`) and single-range (`known_single_range`).
+    /// Returns `true` if the snapshot is complete and safe for cross-pipeline restore.
+    pub fn capture_graphics_storage_buffers(
+        &self,
+        out: &mut Vec<(u8, u8, bool, Binding)>,
+    ) -> bool {
+        out.clear();
+        if GPU_FENCE_BEHAVIOR == GpuFenceBehavior::Accurate {
+            return false;
+        }
+        let channel_state = &channel!(self);
+        for stage in 0..STAGES {
+            let mask = channel_state.enabled_storage_buffers[stage];
+            if mask == 0 {
+                continue;
+            }
+            let written = channel_state.written_storage_buffers[stage];
+            for index in enabled_bits(mask) {
+                let binding = channel_state.storage_buffers[stage][index as usize];
+                if !binding.buffer_id.is_valid()
+                    || !binding.known_single_range
+                    || binding.segment_count != 0
+                {
+                    out.clear();
+                    return false;
+                }
+                out.push((stage as u8, index as u8, ((written >> index) & 1) != 0, binding));
+            }
+        }
+        !out.is_empty()
+    }
+
+    /// Restores a previously captured set of resolved single-range graphics storage buffer
+    /// bindings across a pipeline switch without re-reading guest memory or probing `binding_cache`.
+    pub fn restore_graphics_storage_buffers(
+        &mut self,
+        runtime: &Runtime<'_>,
+        bindings: &[(u8, u8, bool, Binding)],
+    ) {
+        self.graphics_segments.clear();
+        let channel_state = &mut channel!(self);
+        channel_state.enabled_storage_buffers = [0; STAGES];
+        channel_state.written_storage_buffers = [0; STAGES];
+        for &(stage, ssbo_index, is_written, binding) in bindings {
+            let st = stage as usize;
+            channel_state.enabled_storage_buffers[st] |= 1u64 << ssbo_index;
+            channel_state.written_storage_buffers[st] |= u64::from(is_written) << ssbo_index;
+            channel_state.storage_buffers[st][ssbo_index as usize] = binding;
+        }
+        if runtime.should_limit_dynamic_storage_buffers() {
+            channel_state.total_graphics_storage_buffers = bindings.len() as u32;
+        }
     }
 
     /// `indirect_offset` is `u32::MAX` when the pointer is not an entry of a table.
@@ -5653,9 +5709,6 @@ impl BufferCache {
         // An upload over a clean word of the tracker (word_manager) finds and changes nothing: walk
         // only the dirty ones.
         let bytes = u64::from(size);
-        if track_shader_read {
-            self.shader_read_pages.mark(device_addr, bytes);
-        }
         let ext_cpu_serial = self.memory_tracker.external_cpu_dirty_serial();
         let tracked_serial = self.memory_tracker.tracked_write_serial();
         let cu_idx = ((device_addr >> 8).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
@@ -5672,10 +5725,20 @@ impl BufferCache {
                 bytes,
             )
         {
-            if cu_memo.device_addr == device_addr && cu_memo.size == size {
+            let exact = cu_memo.device_addr == device_addr && cu_memo.size == size;
+            if exact {
                 cu_memo.tracked_write_serial = tracked_serial;
             }
+            if track_shader_read && !cu_memo.shader_read_marked {
+                if exact {
+                    cu_memo.shader_read_marked = true;
+                }
+                self.shader_read_pages.mark(device_addr, bytes);
+            }
             return true;
+        }
+        if track_shader_read {
+            self.shader_read_pages.mark(device_addr, bytes);
         }
         let mut upload_copies = std::mem::take(&mut self.upload_copies);
         upload_copies.clear();
@@ -5759,6 +5822,7 @@ impl BufferCache {
                 creation_id,
                 device_addr,
                 size,
+                shader_read_marked: track_shader_read,
             };
         }
         total_size_bytes == 0

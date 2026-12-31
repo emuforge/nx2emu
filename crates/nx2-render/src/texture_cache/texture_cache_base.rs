@@ -1054,7 +1054,8 @@ pub struct TextureCache {
 
     pub(super) join_writeback_reuses: u64,
     pub(super) async_overlap_downloads: VecDeque<AsyncOverlapDownload>,
-    pub async_overlap_download_count: Arc<std::sync::atomic::AtomicUsize>,
+    pub async_overlap_page_filter: Arc<ActivePageFilter>,
+    pub(super) async_overlap_page_counts: ActivePageRefCounts,
     pub(super) async_overlap_cancels: u64,
     pub(super) join_writebacks: u64,
     pub(super) join_writeback_images: u64,
