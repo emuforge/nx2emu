@@ -2920,12 +2920,16 @@ const RENDER_IMAGE_CACHE_WAYS: usize = 2;
 struct RenderImageCacheEntry {
     valid: bool,
     via_header_index: bool,
+    has_a2b10g10r10_view: bool,
+    samples_depth_rt: bool,
+    samples_any_rt: bool,
     hash: u64,
     use_tick: u64,
     frame_tick: u64,
     removal_serial: u64,
     scale_epoch: u64,
     sampling_serial: u64,
+    feedback_rt_serial: u64,
     image_table: usize,
     image_changes: u64,
     sampler_table: usize,
@@ -2979,6 +2983,9 @@ struct DeferredCbufCheck {
     addr_or_slice_off: u64,
 }
 
+const DEFERRED_HANDLE_CACHE_SLOTS: usize = 4;
+const DEFERRED_HANDLE_CACHE_MAX_READS: usize = 32;
+
 #[derive(Default)]
 struct DeferredHandleCacheEntry {
     valid: bool,
@@ -2988,19 +2995,37 @@ struct DeferredHandleCacheEntry {
     cbuf_count: u8,
     cbufs: [DeferredCbufCheck; 8],
     read_count: u8,
-    reads: [DeferredInlineRead; 16],
+    reads: [DeferredInlineRead; DEFERRED_HANDLE_CACHE_MAX_READS],
     handles_hash_unlinked: u64,
     handles_hash_linked: u64,
     handles: Vec<u32>,
 }
 
 /// Per-pipeline 4-slot MRU memoization for deferred texture-handle evaluation when all reads come
-/// exclusively from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Validates only the
+/// exclusively from `half.inline_cbuf_slices` (e.g. root tables / inline CBs). Uses an indirection
+/// order array so MRU promotion rotates 4 bytes instead of moving entries, validates only the
 /// specific inline offsets actually read by `eval_deferred_handles_with`, and supports ring-buffer
 /// address shifts when every enabled cbuf maps uniquely to a disjoint inline slice.
-#[derive(Default)]
 struct DeferredHandleCache {
-    slots: [DeferredHandleCacheEntry; 4],
+    order: [u8; DEFERRED_HANDLE_CACHE_SLOTS],
+    slots: [DeferredHandleCacheEntry; DEFERRED_HANDLE_CACHE_SLOTS],
+}
+
+impl Default for DeferredHandleCache {
+    fn default() -> Self {
+        let mut order = [0u8; DEFERRED_HANDLE_CACHE_SLOTS];
+        for (i, slot) in order.iter_mut().enumerate() {
+            *slot = i as u8;
+        }
+        Self { order, slots: std::array::from_fn(|_| DeferredHandleCacheEntry::default()) }
+    }
+}
+
+impl DeferredHandleCache {
+    #[inline]
+    fn mru(&self) -> &DeferredHandleCacheEntry {
+        &self.slots[self.order[0] as usize]
+    }
 }
 
 pub struct GraphicsPipeline {
@@ -3090,10 +3115,10 @@ pub struct GraphicsPipeline {
     /// The framebuffer that the last `configure` gave a draw
     draw_framebuffer: Option<FramebufferId>,
     built_cached: AtomicBool,
-    /// Per-pipeline 32x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
+    /// Per-pipeline 128x2 LRU cache of resolved image views/samplers/entries on `GPURender`.
     render_image_cache: Option<Box<RenderImageCache>>,
-    /// Per-pipeline memoization of self-contained inline deferred handle evaluation on `GPURender`.
-    deferred_handle_cache: DeferredHandleCache,
+    /// Per-pipeline 4-slot MRU memoization of self-contained inline deferred handle evaluation.
+    deferred_handle_cache: Option<Box<DeferredHandleCache>>,
     /// Profile-only hash of the previous draw's deferred texture handles on this pipeline.
     last_deferred_handles_hash: u64,
     /// Reusable scratch storage for `configure_render_impl` (zero heap allocs per draw).
@@ -3741,7 +3766,7 @@ impl GraphicsPipeline {
             draw_framebuffer: None,
             built_cached: AtomicBool::new(false),
             render_image_cache: None,
-            deferred_handle_cache: DeferredHandleCache::default(),
+            deferred_handle_cache: None,
             last_deferred_handles_hash: 0,
             render_scratch_images: ResolvedImages::default(),
             render_scratch_separate_refs: SeparateArrayRefs::default(),
@@ -5854,6 +5879,159 @@ impl GraphicsPipeline {
         Some(mesh_reads_target)
     }
 
+    /// Fast-path `configure_render_targets` for a `RenderImageCache` hit, memoizing whether the
+    /// cached view set aliases the active render targets for `(render_targets_serial, removal_serial)`.
+    #[expect(clippy::too_many_arguments)]
+    fn configure_render_targets_cached(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        hit: &mut RenderImageCacheEntry,
+        stages: &[bool; NUM_STAGES],
+        fragment_entry: usize,
+        bound_view_serial: u64,
+    ) -> Option<bool> {
+        if nx2_gpu::perf_counters::enabled() {
+            nx2_gpu::perf_counters::RENDER_MISC.rt_cfg_calls.inc();
+            if context.texture_cache.render_targets_dirty(context.channel.maxwell3d) {
+                nx2_gpu::perf_counters::RENDER_MISC.rt_cfg_dirty.inc();
+            }
+        }
+        textures!(
+            context,
+            update_render_targets(
+                &mut *context.channel.maxwell3d,
+                false,
+                1,
+                self.bounding_scissors
+            )
+        );
+        let views = hit.views.as_slice();
+        if views.is_empty() {
+            context.texture_cache_runtime.end_depth_feedback();
+            if context.scheduler.has_fragment_barrier()
+                && context.scheduler.render_pass_has_stores()
+            {
+                context.scheduler.request_outside_render_pass_operation_context();
+            }
+            return Some(false);
+        }
+        let views_retired = bound_view_serial != context.texture_cache.image_view_removal_serial();
+        if views_retired {
+            return self.configure_render_targets_after_update(
+                context,
+                views,
+                views,
+                stages,
+                fragment_entry,
+                bound_view_serial,
+                &[],
+            );
+        }
+        let rt_serial = context.texture_cache.render_targets_serial();
+        if hit.feedback_rt_serial != rt_serial {
+            let (samples_depth, samples_any) = context.texture_cache.classify_rt_sampling(views);
+            hit.samples_depth_rt = samples_depth;
+            hit.samples_any_rt = samples_any;
+            hit.feedback_rt_serial = rt_serial;
+        }
+        let mesh_reads_target =
+            self.hoists_mesh_dispatches() && context.scheduler.has_hoist_slot() && hit.samples_any_rt;
+        let mut resolved_depth_feedback = false;
+        if self.depth_feedback == DepthFeedback::None {
+            context.texture_cache_runtime.end_depth_feedback();
+        } else if !self.check_depth_feedback_loop(
+            context,
+            views,
+            stages,
+            fragment_entry,
+            false,
+            &mut resolved_depth_feedback,
+            &[],
+        ) {
+            return None;
+        }
+        if !hit.samples_depth_rt {
+            context.texture_cache.check_feedback_loop_known_no_depth(context.channel.maxwell3d);
+        } else {
+            textures!(
+                context,
+                check_feedback_loop(
+                    &*context.channel.maxwell3d,
+                    views,
+                    bound_view_serial,
+                    resolved_depth_feedback
+                )
+            );
+        }
+        if hit.has_a2b10g10r10_view
+            && !self.check_color_feedback_loop(context, views, stages, fragment_entry, false, &[])
+        {
+            return None;
+        }
+        if context.scheduler.has_fragment_barrier()
+            && (context.scheduler.render_pass_has_stores() || hit.samples_any_rt)
+        {
+            context.scheduler.request_outside_render_pass_operation_context();
+        }
+        Some(mesh_reads_target)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn configure_render_targets_after_update(
+        &mut self,
+        context: &mut ConfigureContext<'_, '_>,
+        views: &[ImageViewInOut],
+        sampled_views: &[ImageViewInOut],
+        stages: &[bool; NUM_STAGES],
+        fragment_entry: usize,
+        bound_view_serial: u64,
+        fragment_arrays: &[Option<Arc<Vec<ImageViewInOut>>>],
+    ) -> Option<bool> {
+        let mesh_reads_target = self.hoists_mesh_dispatches()
+            && context.scheduler.has_hoist_slot()
+            && context.texture_cache.samples_render_target(sampled_views);
+        let views_retired = bound_view_serial != context.texture_cache.image_view_removal_serial();
+        let mut resolved_depth_feedback = false;
+        if !self.check_depth_feedback_loop(
+            context,
+            views,
+            stages,
+            fragment_entry,
+            views_retired,
+            &mut resolved_depth_feedback,
+            fragment_arrays,
+        ) {
+            return None;
+        }
+        textures!(
+            context,
+            check_feedback_loop(
+                &*context.channel.maxwell3d,
+                sampled_views,
+                bound_view_serial,
+                resolved_depth_feedback
+            )
+        );
+        if !self.check_color_feedback_loop(
+            context,
+            views,
+            stages,
+            fragment_entry,
+            views_retired,
+            fragment_arrays,
+        ) {
+            return None;
+        }
+        if context.scheduler.has_fragment_barrier()
+            && (context.scheduler.render_pass_has_stores()
+                || views_retired
+                || context.texture_cache.samples_render_target(sampled_views))
+        {
+            context.scheduler.request_outside_render_pass_operation_context();
+        }
+        Some(mesh_reads_target)
+    }
+
     /// Replays an unlent `GraphicsBackHalf` on `GPURender` without touching `BufferCache`.
     fn configure_render_impl(
         &mut self,
@@ -5966,13 +6144,14 @@ impl GraphicsPipeline {
                 }
             }
             if has_inline
-                && self.deferred_handle_cache.slots[0].valid
+                && let Some(cache) = self.deferred_handle_cache.as_deref_mut()
+                && cache.mru().valid
                 && let Some(resolver) = render_uniforms.as_deref()
             {
-                let mut hit_slot_idx = None;
+                let mut hit_pos = None;
                 let mut disjoint_checked: Option<bool> = None;
-                for slot_idx in 0..self.deferred_handle_cache.slots.len() {
-                    let dc = &self.deferred_handle_cache.slots[slot_idx];
+                for pos in 0..DEFERRED_HANDLE_CACHE_SLOTS {
+                    let dc = &cache.slots[cache.order[pos] as usize];
                     if !dc.valid || dc.slice_count as usize != inline_slices.len() {
                         continue;
                     }
@@ -6060,14 +6239,14 @@ impl GraphicsPipeline {
                             }
                         });
                         if reads_ok {
-                            hit_slot_idx = Some(slot_idx);
+                            hit_pos = Some(pos);
                             break;
                         }
                     }
                 }
-                if let Some(slot_idx) = hit_slot_idx {
-                    if slot_idx != 0 {
-                        self.deferred_handle_cache.slots[..=slot_idx].rotate_right(1);
+                if let Some(pos) = hit_pos {
+                    if pos != 0 {
+                        cache.order[..=pos].rotate_right(1);
                     }
                     deferred_cache_hit = true;
                     if nx2_gpu::perf_counters::enabled() {
@@ -6120,8 +6299,10 @@ impl GraphicsPipeline {
                 } else {
                     let read_gpu_mem = Cell::new(false);
                     let page_cache_ready = Cell::new(false);
-                    let recorded_reads: [Cell<std::mem::MaybeUninit<DeferredInlineRead>>; 16] =
-                        [const { Cell::new(std::mem::MaybeUninit::uninit()) }; 16];
+                    let recorded_reads: [Cell<std::mem::MaybeUninit<DeferredInlineRead>>;
+                        DEFERRED_HANDLE_CACHE_MAX_READS] =
+                        [const { Cell::new(std::mem::MaybeUninit::uninit()) };
+                            DEFERRED_HANDLE_CACHE_MAX_READS];
                     let recorded_count = Cell::new(0u8);
                     let recorded_overflow = Cell::new(false);
                     let read_u32 = |addr: GPUVAddr| -> u32 {
@@ -6352,8 +6533,11 @@ impl GraphicsPipeline {
                                 h_linked ^=
                                     w.wrapping_add(h_linked << 6).wrapping_add(h_linked >> 2);
                             }
-                            self.deferred_handle_cache.slots.rotate_right(1);
-                            let dc = &mut self.deferred_handle_cache.slots[0];
+                            let cache = self
+                                .deferred_handle_cache
+                                .get_or_insert_with(|| Box::<DeferredHandleCache>::default());
+                            cache.order.rotate_right(1);
+                            let dc = &mut cache.slots[cache.order[0] as usize];
                             dc.relative_slices = can_relative;
                             dc.slice_count = inline_slices.len() as u8;
                             for (i, s) in inline_slices.iter().enumerate() {
@@ -6379,7 +6563,7 @@ impl GraphicsPipeline {
         }
 
         let handles_ref: &[u32] = if deferred_cache_hit {
-            &self.deferred_handle_cache.slots[0].handles
+            &self.deferred_handle_cache.as_deref().expect("deferred cache hit").mru().handles
         } else {
             &half.handles
         };
@@ -6436,7 +6620,7 @@ impl GraphicsPipeline {
         }
         if can_cache_images {
             let h = if deferred_cache_hit {
-                let dc = &self.deferred_handle_cache.slots[0];
+                let dc = self.deferred_handle_cache.as_deref().expect("deferred cache hit").mru();
                 if via_header_index { dc.handles_hash_linked } else { dc.handles_hash_unlinked }
             } else {
                 let mut h: u64 =
@@ -6578,8 +6762,8 @@ impl GraphicsPipeline {
                     device_memory,
                 );
             }
-            let cache = self.render_image_cache.take().expect("cache hit");
-            let hit = &cache.buckets[cache_bucket][way];
+            let mut cache = self.render_image_cache.take().expect("cache hit");
+            let hit = &mut cache.buckets[cache_bucket][way];
             let bound_view_serial = hit.removal_serial;
             if is_bindless {
                 context
@@ -6620,14 +6804,12 @@ impl GraphicsPipeline {
                 half.ensure_vertex_mask,
             );
             let geometry_tick = context.scheduler.current_tick();
-            let mesh_reads_target = self.configure_render_targets(
+            let mesh_reads_target = self.configure_render_targets_cached(
                 context,
-                &hit.views,
-                &hit.views,
+                hit,
                 &spec.enabled_stages,
                 fragment_entry,
                 bound_view_serial,
-                &[],
             );
             self.render_image_cache = Some(cache);
             let Some(mesh_reads_target) = mesh_reads_target else {
@@ -6652,13 +6834,15 @@ impl GraphicsPipeline {
 
         if deferred_cache_hit {
             half.handles.clear();
-            half.handles.extend_from_slice(&self.deferred_handle_cache.slots[0].handles);
+            half.handles.extend_from_slice(
+                &self.deferred_handle_cache.as_deref().expect("deferred cache hit").mru().handles,
+            );
         }
 
         let should_capture = can_cache_images
             && self.render_image_cache.as_deref().is_none_or(|cache| {
-                cache.misses < 8
-                    || (cache.misses & 15) == 0
+                cache.misses < 16
+                    || (cache.misses & 7) == 0
                     || cache.buckets[cache_bucket].iter().any(|e| !e.valid)
             });
         if can_cache_images && let Some(cache) = self.render_image_cache.as_deref_mut() {
@@ -7083,6 +7267,14 @@ impl GraphicsPipeline {
                 target.removal_serial = bound_view_serial;
                 target.scale_epoch = context.texture_cache.scale_epoch();
                 target.sampling_serial = context.texture_cache.sampling_change_serial();
+                target.feedback_rt_serial = u64::MAX;
+                target.samples_depth_rt = false;
+                target.samples_any_rt = false;
+                target.has_a2b10g10r10_view = views.iter().any(|v| {
+                    v.id.is_valid()
+                        && context.texture_cache.get_image_view(v.id).format
+                            == PixelFormat::A2B10G10R10_UNORM
+                });
                 target.image_table = context.texture_cache.graphics_image_table_key();
                 target.image_changes = context.texture_cache.graphics_image_table_changes();
                 target.sampler_table = context.texture_cache.graphics_sampler_table_key();

@@ -2892,6 +2892,62 @@ impl TextureCache {
         }
     }
 
+    /// Fast path for `check_feedback_loop` when the caller already verified for the current
+    /// `(render_targets_serial, image_view_removal_serial)` that none of the draw's sampled views
+    /// alias the active depth render target. Preserves exact `feedback_depth_dirty` state without
+    /// rescanning `slot_image_views`.
+    #[inline]
+    pub fn check_feedback_loop_known_no_depth(&mut self, maxwell3d: &Maxwell3D) {
+        if !settings::values.barrier_feedback_loops {
+            return;
+        }
+        if self.render_targets_serial != self.feedback_render_targets_serial {
+            self.feedback_depth_dirty = true;
+            self.feedback_render_targets_serial = self.render_targets_serial;
+        }
+        let regs = &maxwell3d.regs;
+        if regs.depth_write_enabled != 0 || stencil_can_write(regs) {
+            self.feedback_depth_dirty = true;
+        }
+    }
+
+    /// Classifies in one pass whether `views` contains any view aliasing the active depth render
+    /// target (`samples_depth_rt`, excluding the depth attachment view itself, matching
+    /// `barrier_feedback_loop`) and whether any view aliases any active render target
+    /// (`samples_any_rt`, matching `samples_render_target`).
+    pub fn classify_rt_sampling(&self, views: &[ImageViewInOut]) -> (bool, bool) {
+        let depth_valid = self.rt_depth_image_id.is_valid();
+        let active_mask = self.rt_active_mask;
+        if !depth_valid && active_mask == 0 {
+            return (false, false);
+        }
+        let depth_active = active_mask & (1 << NUM_RT) != 0;
+        let depth_view_id = self.render_targets.depth_buffer_id;
+        let mut samples_depth = false;
+        let mut samples_any = false;
+        for view in views {
+            if !view.id.is_valid() {
+                continue;
+            }
+            let image_id = self.slot_image_views[view.id].image_id;
+            if depth_valid && view.id != depth_view_id && image_id == self.rt_depth_image_id {
+                samples_depth = true;
+            }
+            if !samples_any && active_mask != 0 {
+                if (depth_active && image_id == self.rt_depth_image_id)
+                    || (0..NUM_RT)
+                        .any(|i| active_mask & (1 << i) != 0 && image_id == self.rt_image_id[i])
+                {
+                    samples_any = true;
+                }
+            }
+            if samples_depth && samples_any {
+                break;
+            }
+        }
+        (samples_depth, samples_any)
+    }
+
     /// The body of CheckFeedbackLoop, whose scope exit marks the depth as dirty.
     fn barrier_feedback_loop(
         &mut self,
