@@ -13,9 +13,9 @@ progress*, *planned*, or *not for this console* with the reason.
 | Dual-export libretro and `forge-c` v0.2 live core (`apps/nx2emu-libretro`) with embedded controller SVG, layout TOML, icon, and canonical `identify` | done |
 | Single multi-mode binary (`--core` alongside standalone) | planned |
 | Libretro core (`apps/nx2emu-libretro`, `--install-libretro`) | done |
-| WebAssembly build | *not for this console*: live multi-threaded Vulkan 1.3 core |
+| WebAssembly build | *not for this console*: native Vulkan 1.3 / JIT live core (no `wasmemu` build; browser play is via `emuserver` streaming) |
 | Opening a game directly from the command line or file picker with base CLI options | done |
-| Menu overlay (`forge-menu`): pause, controls, settings, reset, and quit | done |
+| Shared mini-frontend pause menu (`forge-app` / `forge-menu`): 16 languages with OS locale detection, DPI-aware landscape/portrait layout, mouse/keyboard/gamepad/touch navigation, categorized display/audio/core/controls/touch settings, reset, and quit | done |
 | Window and fullscreen, aspect ratio, integer scaling, VSync, on-screen FPS, screenshots | done |
 | Sound output (`48 kHz` / `32 kHz` mixer + Opus) and volume | done |
 | Gamepads on ports 1 to 4 (hot-plugged), keyboard, and mobile touch overlays | done |

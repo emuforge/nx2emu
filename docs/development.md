@@ -28,13 +28,14 @@ tools/check.sh          # everything CI runs; run before every push
 tools/check.sh clippy   # run one or more parts by name
 ```
 
-`tools/check.sh` supports six named parts:
+`tools/check.sh` supports seven named parts:
 
 | Part | Command | What it checks |
 |---|---|---|
 | `format` | `cargo fmt --all --check` | Rust formatting across the workspace |
 | `clippy` | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Zero clippy warnings on all crates, apps, tests, and examples |
 | `tests` | `cargo test --workspace --locked` | All unit and integration tests across the workspace |
+| `bins` | `cargo build --workspace --locked` + CLI smoke checks | Builds all binaries and verifies `nx2emu` (`--version`, `--help`, `--install-libretro`), `nx2emu-dev` (`--help`), and `nx2emu-lab` (`help`, `--help`) |
 | `agnostic` | `tools/agnostic.sh` | Refuses per-title branches or IDs in `crates/` and enforces `#![forbid(unsafe_code)]` outside the audited low-level crates |
 | `licenses` | `cargo deny check` | License compatibility (`GPL-3.0-or-later`), allowed sources (`crates.io` and `emuforge/forge`), and RustSec advisories |
 | `markdown` | `forge-docs check .` | Validates `docs/overview.md`, `docs/SUMMARY.md`, all relative links, and pure-Markdown rules |

@@ -13,7 +13,7 @@ How nx2emu was designed, ported, built, and verified by human owners working wit
 | Zero console firmware, keys, or system font files; `.nx` and `.nup` containers only | Implementing `.nx`/`.nup`/NSO/ZBIC readers, clean HLE services, and merged system fonts |
 | Porting the Vulkan renderer (`nx2-render`) and shader recompiler (`nx2-shader-recompiler`) into Rust for fidelity and maintainability | Translating renderer subsystems, VMA, shader front ends, SSA IR passes, Sirit-style SPIR-V emitter, and split GPU pipeline |
 | Building native `x86_64` and `AArch64` JITs + fastmem (including macOS Apple Silicon 4 KiB Soft-TLB) | Implementing both emitters, signal handlers, Mach VM / `memfd` fastmem, and differential/litmus verification suites |
-| Selecting release platforms, packaging standards, controller artwork standard, and logo choices | Building `apps/nx2emu`, `apps/nx2emu-core`, `apps/nx2emu-dev`, controller SVG/layout, touch controls, CI workflows, and documentation |
+| Selecting release platforms, packaging standards, controller artwork standard, and logo choices | Building `apps/nx2emu`, `apps/nx2emu-libretro`, `apps/nx2emu-lab`, `apps/nx2emu-dev`, controller SVG/layout, touch controls, CI workflows, and documentation |
 
 ## How it was built, in order
 
@@ -46,11 +46,13 @@ How nx2emu was designed, ported, built, and verified by human owners working wit
    extended `nx2-mem::fast` to AArch64 (Linux/Android 4 KiB `memfd` and macOS 16 KiB Mach VM +
    4 KiB `fast_table` bits) and added the 1:1 ARM64-on-ARM64 passthrough JIT (`nx2-jit::arm64`)
    with a zero-signal 4 KiB inline Soft-TLB on macOS Apple Silicon.
-7. **Standalone app, `forge-c` live core, controller assets, and cross-platform CI (`apps/nx2emu`, `apps/nx2emu-core`):**
-   Wired `forge-app` standalone mode with Unix zero-copy presentation, `forge-c` v0.2 live-core
-   exports, Switch 2 controller SVG/layout and mobile touch controls, packaging, and multi-platform
-   CI workflows across Linux (glibc/musl `x86_64`/`aarch64`), Android (`arm64`), macOS (`arm64`
-   MoltenVK), and Windows (`x86_64`).
+7. **Standalone app, dual-export libretro / `forge-c` live core, batch lab, controller assets, and cross-platform CI (`apps/nx2emu`, `apps/nx2emu-libretro`, `apps/nx2emu-lab`):**
+   Wired `forge-app` standalone mode with its shared mini-frontend pause menu and Unix zero-copy
+   presentation, dual-export libretro + `forge-c` v0.2 live-core exports, the `forge-lab`
+   unattended sweep runner and interactive socket lab, Switch 2 controller SVG/layout and mobile
+   touch controls, packaging, and multi-platform CI workflows across Linux (glibc/musl
+   `x86_64`/`aarch64`), Android (`arm64`), macOS (`arm64` MoltenVK), iOS (`arm64` MoltenVK), and
+   Windows (`x86_64`).
 
 ## Rust port methodology
 
@@ -88,7 +90,7 @@ invariants of the upstream C++ implementation while adopting Rust's memory safet
 - **Graphics validation:** `VK_LAYER_KHRONOS_validation` replays with zero validation errors,
   pixel-diff verification across split/unlent paths, and `nx2-vk` randomized device shader tests.
 - **License, advisory, and docs hygiene:** `tools/check.sh` (`fmt`, `clippy -D warnings`, `tests`,
-  `agnostic`, `cargo deny check`, `forge-docs check .`).
+  `bins`, `agnostic`, `cargo deny check`, `forge-docs check .`).
 
 ## What this can and cannot show
 

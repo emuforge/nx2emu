@@ -23,6 +23,9 @@ are saved in the data folder for subsequent starts.
 | `--frames N` | Exit automatically after `N` presented pictures |
 | `--screenshot-at N`, `--screenshot-dir DIR` | Save a screenshot at picture `N`, and set the screenshot folder |
 | `--control[=PATH]` | Open a control socket for external automation |
+| `--core` | Run as a JSON stdio core for front ends (no game on argv, no menu) |
+| `--install-desktop` | Install the Linux `.desktop` entry and icon into `~/.local/share` |
+| `--install-libretro DIR` | Install the bundled dual-export libretro library and `.info` into `DIR` |
 | `--version`, `--help` | Print version information or all command-line options |
 
 Exit codes are `0` on normal exit, `1` when the game failed to open or start, `2` on invalid
@@ -63,11 +66,17 @@ nx2emu exposes 16 digital buttons and 4 analog stick axes (`left_x`, `left_y`, `
 There are no savestate hotkeys, no fast-forward toggle, and no rewind buffer (nx2emu is a live
 core). **Reset game** in the menu shuts down and restarts the console.
 
-## Settings
+## In-game pause menu and settings
 
-Alongside `forge-app`'s standard display and audio settings (full screen, aspect ratio, integer
-scaling, VSync, on-screen FPS, volume), `apps/nx2emu` defines 8 core settings in a single flat
-list:
+Pressing `F1`, `Escape`, or the gamepad `Guide` button opens `forge-app`'s shared mini-frontend
+in-game pause menu (pausing the console and its clock). The overlay supports 16 languages with
+automatic OS locale detection, DPI-aware landscape and portrait layouts, full mouse, keyboard,
+gamepad, and touch navigation, and categorized **Display**, **Audio**, **Core**, **Controls**, and
+**Touch** settings.
+
+Alongside `forge-app`'s standard display, audio, and touch settings (full screen, aspect ratio,
+integer scaling, VSync, on-screen FPS, volume, language, touch layout), `apps/nx2emu` defines 8
+core settings in a single flat list:
 
 | Setting key | Menu label | Values (default bold) | Applies | Scope | Menu visibility |
 |---|---|---|---|---|---|
@@ -138,15 +147,27 @@ variable is already set by the user.
   Windows JIT/fastmem backend is added.
 - **Android (`arm64-v8a`):** Uses the ARM64-on-ARM64 passthrough JIT, 4 KiB AArch64 fastmem,
   Vulkan 1.3, and `forge-app` touch controls.
+- **iOS (`arm64`):** Packaged as an ad-hoc IPA with bundled `MoltenVK.framework` (plus an embedded
+  `nx2emu_core.framework` for front ends), running the A64 interpreter (`nx2-cpu`) and safe memory
+  backend (`nx2-mem::slow`) over MoltenVK with `forge-app` touch controls.
 
-## Using the libretro and `forge-c` core (`nx2emu-libretro`)
+## emuforge ecosystem, libretro, and `forge-c` (`nx2emu-libretro`)
 
-`apps/nx2emu-libretro` dual-exports both the libretro API (`retro_*`) and the emuforge C ABI
-(`forge-c` v0.2, `emuforge_*`) from a single shared library (`libnx2emu_libretro.so` on Linux,
-`nx2emu_libretro_android.so` on Android, `libnx2emu_libretro.dylib` on macOS, `nx2emu_libretro.dll`
-on Windows) so both libretro front ends (such as RetroArch) and `emuforge/frontend` can load
-nx2emu dynamically. From a packaged standalone build, install the core and its `.info` into a
-libretro cores directory with:
+In addition to standalone `nx2emu`, `apps/nx2emu-libretro` dual-exports both the libretro API
+(`retro_*`) and the emuforge C ABI (`forge-c` v0.2, `emuforge_*`) from a single shared library
+(`libnx2emu_libretro.so` on Linux, `nx2emu_libretro_android.so` on Android,
+`libnx2emu_libretro.dylib` on macOS, `nx2emu_libretro.dll` on Windows, and `nx2emu_core.framework`
+on iOS):
+
+- **[emuforge frontend](https://emuforge.org/frontend/):** Multi-system desktop and mobile app
+  that downloads SHA-256-verified `forge-c` cores on demand and shares saves with standalone
+  builds.
+- **[emuserver](https://emuforge.org/server/):** Self-hosted library server that streams Switch 2
+  games from the server to any browser (with zero-copy external-memory / DMA-BUF presentation
+  where supported), pairs with the `emuforge` app for native playback, and syncs saves across
+  devices.
+- **Libretro front ends:** Load `nx2emu_libretro` directly (for example in RetroArch). From a
+  packaged standalone build, install the core and its `.info` into a libretro cores directory with:
 
 ```text
 nx2emu --install-libretro /path/to/retroarch/cores
@@ -159,4 +180,5 @@ The dual-export library embeds:
 - the application icon PNG, and
 - canonical title identification (`identify`) for `.nx` and `.nup` files.
 
-Because nx2emu is a live multi-threaded Vulkan 1.3 core, there is no WebAssembly build.
+Because nx2emu is a native multi-threaded Vulkan 1.3 / JIT core, there is no WebAssembly
+(`wasmemu`) build; browser play is supported via `emuserver` streaming.

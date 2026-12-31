@@ -58,9 +58,25 @@ In the table below, `<prefix>` is `nx2emu-<commit>` on pre-releases from `main` 
 | CI report | `ci-report.json` | Attached by `report.yml` after `ci.yml` finishes |
 | Provenance | GitHub attestations | Signed SLSA build provenance for `dist/*`, verified via `gh attestation verify` |
 
-Because `nx2emu` is a live Vulkan 1.3 core with no `apps/nx2emu-wasm` crate, `emulator-release.yml`
-skips WebAssembly packaging while publishing dual-export `-libretro.zip` archives (carrying both
-`retro_*` and `emuforge_*`) and Linux `-lab.tar.gz` archives.
+Because `nx2emu` is a native Vulkan 1.3 / JIT live core with no `apps/nx2emu-wasm` crate,
+`emulator-release.yml` skips WebAssembly (`wasmemu`) packaging while publishing standalone apps,
+dual-export `-libretro.zip` archives (carrying both `retro_*` and `emuforge_*`), iOS
+`nx2emu_core.framework`, and Linux `-lab.tar.gz` archives.
+
+## emuforge ecosystem distribution
+
+- **Standalone (`nx2emu`):** Includes `forge-app`'s shared mini-frontend in-game pause menu (16
+  languages with OS locale detection, DPI-aware landscape and portrait layouts,
+  mouse/keyboard/gamepad/touch navigation, and categorized display, audio, core, controls, and
+  touch settings).
+- **[emuforge frontend](https://emuforge.org/frontend/):** Downloads SHA-256-verified `forge-c`
+  cores (`-libretro.zip` / `-ios-core.zip`) from GitHub releases on demand and shares console saves
+  with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** Self-hosted library server that runs the native
+  `forge-c` core on the server to stream Switch 2 games to any browser (using zero-copy
+  external-memory / DMA-BUF presentation where supported), pairs with the `emuforge` app for native
+  playback, and syncs saves across devices. Browser play uses `emuserver` streaming rather than a
+  WebAssembly core.
 
 ## Local release builds
 
@@ -90,5 +106,5 @@ ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh .
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, agnostic check, cargo-deny, `forge-docs`) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `macos_archs: arm64`, `macos_moltenvk: true`, `ios: true`, `ios_moltenvk: true`, `windows: true`) |
+| `ci.yml` | pull requests, pushes to `main`, version tags | calls `emuforge/forge`'s `emulator.yml` (format, clippy, tests, bins, agnostic check, cargo-deny, `forge-docs`) and `emulator-release.yml` (`linux_arm64: true`, `linux_musl: true`, `macos: true`, `macos_archs: arm64`, `macos_moltenvk: true`, `ios: true`, `ios_moltenvk: true`, `windows: true`) |
 | `report.yml` | completion of `ci.yml` | calls `emuforge/forge`'s `build-report.yml` to attach `ci-report.json`, notify Discord, and refresh the hub and site |

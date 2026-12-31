@@ -11,8 +11,8 @@ Every major subsystem lives in its own crate with shared primitives in `nx2-type
 | Subsystem | Crate | State |
 |---|---|---|
 | A64 processor interpreter | `nx2-cpu` | Implemented (`#![forbid(unsafe_code)]`; 265-op decode table covering integers, branches, loads/stores, exclusives/LSE atomics, vectors/dot-product/SQRDMLAH, software half/single/double FP with exact FPSR flags, AES/PMULL/SHA-1/SHA-256; verified against LLVM and Apple M2 instruction vectors; FCADD/FCMLA/SHA-3/SHA-512/SM3/SM4 missing; pointer authentication and MTE stubbed) |
-| Dynamic recompilers (x86-64, ARM64, MME macros) | `nx2-jit` | Implemented on Linux `x86_64` (custom emitter requiring BMI1/BMI2/LZCNT/SSE4.2/PCLMULQDQ/AVX2/FMA/F16C, hot-path trace recompilation, register caching, fastmem, and compiled MME macros) and `AArch64` on Linux, Android, and macOS Apple Silicon (1:1 ARM64 passthrough JIT with `V0..V31`/`NZCV`/`FPCR`/`FPSR` + 21 GPRs in hardware; 4 KiB hardware fastmem on Linux/Android; exact 4 KiB inline Soft-TLB with zero-signal `EXIT_MEM_MISS` on 16 KiB macOS). Differential-tested (`blocks` and 32 `litmus` suites). Not yet implemented on Windows `x86_64` (uses interpreter) |
-| Guest physical and virtual memory | `nx2-mem` | Implemented (`fast` backend with 512 GiB host-mapped 39-bit `host_view`, atomic page-version exclusive monitor, and GPU write/read-back tracking on Linux `x86_64`/`aarch64`, Android `aarch64`, and macOS `aarch64` via Mach VM with 16 KiB coalescing and 4 KiB `fast_table` bits; `#![forbid(unsafe_code)]` `slow` backend on Windows and other hosts; fast-vs-slow `compare` tests pass) |
+| Dynamic recompilers (x86-64, ARM64, MME macros) | `nx2-jit` | Implemented on Linux `x86_64` (custom emitter requiring BMI1/BMI2/LZCNT/SSE4.2/PCLMULQDQ/AVX2/FMA/F16C, hot-path trace recompilation, register caching, fastmem, and compiled MME macros) and `AArch64` on Linux, Android, and macOS Apple Silicon (1:1 ARM64 passthrough JIT with `V0..V31`/`NZCV`/`FPCR`/`FPSR` + 21 GPRs in hardware; 4 KiB hardware fastmem on Linux/Android; exact 4 KiB inline Soft-TLB with zero-signal `EXIT_MEM_MISS` on 16 KiB macOS). Differential-tested (`blocks` and 32 `litmus` suites). Not yet implemented on Windows `x86_64` or iOS `arm64` (both use the interpreter) |
+| Guest physical and virtual memory | `nx2-mem` | Implemented (`fast` backend with 512 GiB host-mapped 39-bit `host_view`, atomic page-version exclusive monitor, and GPU write/read-back tracking on Linux `x86_64`/`aarch64`, Android `aarch64`, and macOS `aarch64` via Mach VM with 16 KiB coalescing and 4 KiB `fast_table` bits; `#![forbid(unsafe_code)]` `slow` backend on Windows, iOS, and other hosts; fast-vs-slow `compare` tests pass) |
 | Game containers and executables | `nx2-formats` | Implemented (`#![forbid(unsafe_code)]`; `.nx` v0.2/v0.3 with CRC-32C/SHA-256 verification and zstd block cache, `.nup` v1 reader with base/update/upgrade layering, `main.npdm` Switch 2 ACID detection, NSO loader with LZ4 and [ZBIC](hw/zbic.md) decompression, RomFS image builder, and NACP control metadata; refuses NSP/XCI/NCA) |
 | HLE kernel | `nx2-kernel` | Implemented (`#![forbid(unsafe_code)]`; 6-core scheduler with priority inheritance and preemption deferral, 39-bit address space over 20 GiB backing pool with 16 KiB phase-aligned allocation on macOS, memory holds for async GPU lifetimes, arbitrated locks/condvars/64-bit address arbiters/events, CMIF and TIPC IPC with domain sessions and async worker threads; JIT user-code creation, `MapTransferMemory`, and user-created server sessions missing) |
 | System and graphics HLE services | `nx2-services` | Implemented (`#![forbid(unsafe_code)]`; auto-documented command tables in [The services](hw/services.md) covering `sm:`, `fsp-srv` with atomic [Saves](hw/saves.md), `nvdrv` / Switch 2 graphics sessions (`nvgpu`, spaces, channels, sparse tiles, syncpoints), `vi`/`display`, `hid`, `am`/`applet`, `audren:u`/`audout:u`/`auddmg`, `hwopus`/`hwacod` via libopus, `nx2:vdecsvc`, `time`, `set`, `acc`, `pl` merged fonts, `ro`, `aoc`, `apm`, `nifm`, `bsd`, `lm`, and more; unimplemented commands log once and return errors) |
@@ -27,22 +27,27 @@ Every major subsystem lives in its own crate with shared primitives in `nx2-type
 ## The app
 
 - `apps/nx2emu`: standalone desktop (Linux glibc/musl `x86_64`/`aarch64`, macOS Apple Silicon
-  `arm64`, Windows `x86_64`) and Android (`arm64-v8a`) app on `forge-app` (`Pace::Own` live core),
-  opening `.nx` and `.nup` files, exposing 16 buttons and 4 stick axes, 8 flat settings (6 visible
-  in the menu, 2 hidden while non-native scaling edge cases are finalized), persistent atomic
-  per-title saves, persistent shader/pipeline caches, and Unix zero-copy presentation
-  ([Using nx2emu](using.md)).
+  `arm64`, Windows `x86_64`), Android (`arm64-v8a`), and iOS (`arm64`) app on `forge-app`
+  (`Pace::Own` live core) with the shared mini-frontend in-game pause menu (16 languages with OS
+  locale detection, DPI-aware landscape/portrait layouts, mouse/keyboard/gamepad/touch navigation,
+  and categorized display/audio/core/controls/touch settings), opening `.nx` and `.nup` files,
+  exposing 16 buttons and 4 stick axes, 8 flat settings (6 visible in the menu, 2 hidden while
+  non-native scaling edge cases are finalized), persistent atomic per-title saves, persistent
+  shader/pipeline caches, and Unix zero-copy presentation ([Using nx2emu](using.md)).
 - `apps/nx2emu-libretro`: dual-export libretro (`retro_*`) and `forge-c` v0.2 (`emuforge_*`)
-  live-core shared library (`cdylib`) exporting `nx2emu::CORE` and `nx2emu::ASSETS` (embedded
-  Switch 2 controller SVG, normalized layout TOML, icon PNG, and canonical `.nx`/`.nup` title
-  identification), installed alongside standalone packages via `--install-libretro`.
+  live-core shared library (`cdylib`, plus embedded iOS `nx2emu_core.framework`) exporting
+  `nx2emu::CORE` and `nx2emu::ASSETS` (embedded Switch 2 controller SVG, normalized layout TOML,
+  icon PNG, and canonical `.nx`/`.nup` title identification) for libretro front ends, the
+  [emuforge frontend](https://emuforge.org/frontend/), and [emuserver](https://emuforge.org/server/),
+  installed alongside standalone packages via `--install-libretro`.
 - `apps/nx2emu-lab`: unattended batch sweep runner and interactive Unix-socket lab (`identify`,
   `sweep`, `summary`, `pack`, `serve`, `ask`) built on `forge-lab`.
 - `apps/nx2emu-dev`: headless developer CLI implementing `mount`, `verify`, `boot` (with JIT,
   `--check-jit`, SVC trace, frame dumping, input scripts, WAV audio capture, timing logs, thread
   dumps, and per-draw step dumps), and `replay` for `.lxtrace` graphics recordings
   ([Development](development.md)).
-- `apps/nx2emu-wasm`: not applicable (live `Pace::Own` Vulkan 1.3 core).
+- `apps/nx2emu-wasm`: not applicable (native Vulkan 1.3 / JIT live core; browser play is via
+  [emuserver](https://emuforge.org/server/) streaming).
 
 ## Commandments not kept yet
 
@@ -68,9 +73,9 @@ enforced on every crate outside the four audited low-level crates (`nx2-mem`, `n
 
 ## Known gaps and guesses
 
-- **Windows runs the interpreter:** `nx2-mem::fast` and `nx2-jit` currently target Linux (`x86_64`,
-  `aarch64`), Android (`aarch64`), and macOS (`aarch64`). Windows `x86_64` compiles and runs using
-  `nx2-mem::slow` and `nx2-cpu::Interpreter`.
+- **Windows and iOS run the interpreter:** `nx2-mem::fast` and `nx2-jit` currently target Linux
+  (`x86_64`, `aarch64`), Android (`aarch64`), and macOS (`aarch64`). Windows `x86_64` and iOS
+  `arm64` compile and run using `nx2-mem::slow` and `nx2-cpu::Interpreter`.
 - **Non-native resolution scaling in standalone:** `render_scale` is hidden in `apps/nx2emu` while
   edge cases in shaders that read both render scale and render area are finalized.
 - **CPU architectural omissions:** `FCADD`, `FCMLA`, `SHA-3`, `SHA-512`, `SM3`, and `SM4` are not

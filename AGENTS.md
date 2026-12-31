@@ -20,17 +20,22 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
   `docs/savestates.md` the savestate layout, `docs/releases.md` the release notes
   for every version tag, and `ROADMAP.md` what comes next. Keep all of `docs/`
   (including `architecture.md` and `hw/*.md`) in sync with the code in the same
-  piece of work, and update `docs/releases.md` on `main` before cutting any
-  release ([documentation](https://github.com/emuforge/harness/blob/main/guides/documentation.md)).
+  piece of work (no HTML, no em dashes, no per-game compatibility counts, verified
+  with `forge-docs check .`), and update `docs/releases.md` on `main` before
+  cutting any release
+  ([documentation](https://github.com/emuforge/harness/blob/main/guides/documentation.md)).
 - `ATTRIBUTION.md` names what this derives from. Nothing is ported before its
   license was checked and it is there. The base is source code and a test, and
   its project is not contacted.
 
 ## Code
 
-- Every crate has `#![forbid(unsafe_code)]` but three: `nx2-mem` (host mappings of guest memory),
-  `nx2-jit` (running generated code) and `nx2-vk` (Vulkan). Each `unsafe` block there says why it is sound.
-- `crates/nx2emu-core` is a core that others build on, through emuforge's own
+- Every crate and app has `#![forbid(unsafe_code)]` except four audited low-level crates:
+  `nx2-mem` (host mappings of guest memory), `nx2-jit` (running generated code),
+  `nx2-vk` (Vulkan), and `nx2-render` (Vulkan renderer, VMA, and mapped staging memory),
+  plus `apps/nx2emu-libretro` (dual libretro / `forge-c` C ABI export) and Android's
+  `activity` glue in `apps/nx2emu`. Each `unsafe` block says why it is sound.
+- `crates/nx2-core` is a core that others build on, through emuforge's own
   interface. It has no code for libretro or any other front end. Its settings are
   data. A game can be unloaded and another loaded, and several cores can run at
   once.
@@ -59,7 +64,10 @@ work together. They all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 - It is a live core with its own threads and pace (`Pace::Own`), as xbemu is: no rewind and no movies.
   The core reads no environment variable, and the clock and files come from its host.
 - Games are `.nx` and `.nup` files. Loose folders, NSP, XCI and NCA are refused, and there is no code for keys.
-- Hosts are x86-64 for now, and host-specific code sits behind one interface.
+- Native JIT and fastmem backends target Linux (`x86_64` and `aarch64`), Android
+  (`aarch64`), and macOS Apple Silicon (`aarch64`), with safe interpreter and memory
+  fallbacks on Windows (`x86_64`), iOS (`arm64`), and other hosts; host-specific code
+  sits behind `nx2_cpu::Cpu` and `nx2-mem`.
 - An unknown call is logged once with its name and number, and never answered with silent success. `--strict` stops there.
 - Savestates use forge's `forge-state`. Each section has a version, and older ones are
   still read. A test records each layout.
@@ -122,7 +130,7 @@ loop backed by `tools/profile-play.sh`:
   hardware subsystem with its `docs/hw/` page, BIOS or firmware replacement,
   app/lab/packages, playtest fixes, and each optimization pass) once its tests
   pass. Never squash or bundle the build into a single commit.
-- `tools/check.sh` MUST pass before every push. Say which checks ran, and which
-  did not.
+- `tools/check.sh` (format, clippy, tests, bins, agnostic, licenses, markdown) MUST pass
+  before every push. Say which checks ran, and which did not.
 - Documentation and comments describe what is there, without diaries.
 - No AI attribution lines in commits. No comparison with another project.
