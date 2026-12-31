@@ -73,6 +73,14 @@ pub struct Snapshot<T> {
     pub runs: Vec<(u32, u32)>,
     pub entries: Vec<T>,
     pub valid: bool,
+    /// Pre-resolved `(host_ptr, raw_descriptor)` pairs valid while the table's host page cache
+    /// stays at `(fast_gpu_addr, fast_memory, fast_host_serial, fast_translation_gen)`.
+    fast_entries: Vec<(HostPagePtr, [u64; 4])>,
+    fast_gpu_addr: GPUVAddr,
+    fast_memory: Option<usize>,
+    fast_host_serial: u64,
+    fast_translation_gen: u64,
+    fast_valid: bool,
 }
 
 #[derive(Default)]
@@ -113,7 +121,13 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
         }
         snapshot.runs.clear();
         snapshot.entries.clear();
+        snapshot.fast_entries.clear();
         snapshot.valid = !self.invalidated;
+        snapshot.fast_gpu_addr = self.current_gpu_addr;
+        snapshot.fast_memory = self.cached_memory;
+        snapshot.fast_host_serial = self.cached_host_serial;
+        snapshot.fast_translation_gen = self.cached_translation_gen;
+        let mut fast_ok = snapshot.valid && self.cached_memory.is_some();
         let mut previous = None;
         for &index in indices.iter() {
             if previous == Some(index) {
@@ -125,14 +139,32 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
             }
             if !self.has_read(index) {
                 snapshot.valid = false;
+                snapshot.fast_valid = false;
                 return;
             }
             match snapshot.runs.last_mut() {
                 Some(run) if run.0 + run.1 == index => run.1 += 1,
                 _ => snapshot.runs.push((index, 1)),
             }
-            snapshot.entries.push(self.descriptors[index as usize]);
+            let desc = self.descriptors[index as usize];
+            snapshot.entries.push(desc);
+            if fast_ok {
+                let gpu_addr = self.current_gpu_addr + u64::from(index) * DESCRIPTOR_SIZE as u64;
+                let page_off = gpu_addr & DEVICE_PAGEMASK;
+                let page_idx = (gpu_addr >> DEVICE_PAGEBITS).wrapping_sub(self.base_page);
+                if page_off + DESCRIPTOR_SIZE as u64 <= DEVICE_PAGESIZE
+                    && let Ok(idx) = usize::try_from(page_idx)
+                    && let Some(&HostPage::At(page)) = self.host_pages.get(idx)
+                {
+                    // SAFETY: `page.0` points to a full 4 KiB guest page and `page_off + 32 <= 4096`.
+                    let ptr = HostPagePtr(unsafe { page.0.add(page_off as usize) });
+                    snapshot.fast_entries.push((ptr, desc.raw()));
+                } else {
+                    fast_ok = false;
+                }
+            }
         }
+        snapshot.fast_valid = fast_ok;
     }
 
     #[inline]
@@ -187,6 +219,22 @@ impl<T: Descriptor, Id: DescriptorId> DescriptorTable<T, Id> {
             return false;
         }
         self.prepare_host_pages(gpu_memory);
+        if snapshot.fast_valid
+            && snapshot.fast_gpu_addr == self.current_gpu_addr
+            && snapshot.fast_memory == self.cached_memory
+            && snapshot.fast_host_serial == self.cached_host_serial
+            && snapshot.fast_translation_gen == self.cached_translation_gen
+        {
+            for &(ptr, expected) in &snapshot.fast_entries {
+                // SAFETY: `ptr.0` points to 32 bytes within a valid guest page mapped at the
+                // current `(cached_memory, cached_host_serial, cached_translation_gen)` epoch.
+                let actual = unsafe { ptr.0.cast::<[u64; 4]>().read_unaligned() };
+                if actual != expected {
+                    return false;
+                }
+            }
+            return true;
+        }
         let mut entry_cursor = 0usize;
         let mut cached_page = u64::MAX;
         let mut cached_page_ptr: *const u8 = std::ptr::null();

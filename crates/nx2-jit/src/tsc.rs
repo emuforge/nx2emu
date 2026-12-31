@@ -6,7 +6,7 @@
 //! On hosts without invariant TSC (or non-x86-64 targets), [`fast_ticks`] returns `None` so
 //! callers fall back to `std::time::Instant`.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Lock-free calibrated RDTSC state read directly by the x86-64 JIT `ticks` stub.
 ///
@@ -36,6 +36,30 @@ impl FastClock {
             base_tsc: AtomicU64::new(base_tsc),
             mult: AtomicU64::new(mult),
             sub_ticks: AtomicU64::new(sub_ticks),
+        }
+    }
+
+    /// Reads the running guest counter directly via `rdtsc` without touching `LazyLock` or
+    /// separate `HostClock` fields. Returns `None` while paused or on non-x86-64 hosts.
+    #[inline(always)]
+    #[must_use]
+    pub fn ticks_if_running(&self) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.paused.load(Ordering::Acquire) != u64::MAX {
+                return None;
+            }
+            let base = self.base_tsc.load(Ordering::Relaxed);
+            let mult = self.mult.load(Ordering::Relaxed);
+            let sub = self.sub_ticks.load(Ordering::Relaxed);
+            // SAFETY: `rdtsc` is a baseline x86-64 instruction with no memory side effects.
+            let now = unsafe { std::arch::x86_64::_rdtsc() };
+            let scaled = ((u128::from(now.saturating_sub(base)) * u128::from(mult)) >> 32) as u64;
+            scaled.checked_sub(sub)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            None
         }
     }
 }

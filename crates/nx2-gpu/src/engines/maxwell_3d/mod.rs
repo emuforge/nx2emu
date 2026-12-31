@@ -582,12 +582,12 @@ impl Context<'_> {
             maxwell_3d.shadow_state.shadow_ram_control,
             ShadowRamControl::Track | ShadowRamControl::TrackWithFilter
         );
-        let regs_cb =
-            &mut maxwell_3d.regs.reg_array_fixed_mut()[CONST_BUFFER_DATA..CONST_BUFFER_DATA + 16];
-        let mut mask = slot_mask;
         if track_shadow {
+            let regs_cb =
+                &mut maxwell_3d.regs.reg_array_fixed_mut()[CONST_BUFFER_DATA..CONST_BUFFER_DATA + 16];
             let shadow_cb = &mut maxwell_3d.shadow_state.reg_array_fixed_mut()
                 [CONST_BUFFER_DATA..CONST_BUFFER_DATA + 16];
+            let mut mask = slot_mask;
             while mask != 0 {
                 let slot = (mask.trailing_zeros() as usize) & 15;
                 mask &= mask - 1;
@@ -595,15 +595,6 @@ impl Context<'_> {
                 if let Some(&val) = words.get(word_idx) {
                     regs_cb[slot] = val;
                     shadow_cb[slot] = val;
-                }
-            }
-        } else {
-            while mask != 0 {
-                let slot = (mask.trailing_zeros() as usize) & 15;
-                mask &= mask - 1;
-                let word_idx = usize::from(slot_last[slot]);
-                if let Some(&val) = words.get(word_idx) {
-                    regs_cb[slot] = val;
                 }
             }
         }

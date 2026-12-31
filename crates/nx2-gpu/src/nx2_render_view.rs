@@ -67,6 +67,14 @@ pub const WATCH_MASK: KeyMaskArray = {
         stream += 1;
     }
     unwatch(&mut mask, reg_index::VERTEX_STREAM_LIMITS, NUM_VERTEX_ARRAYS * 2);
+    // `GPURender` only reads `pipelines[i].raw`, `.offset`, and `.reserved[0..2]` (shader VA).
+    let mut stage = 0;
+    while stage < maxwell_3d::MAX_SHADER_PROGRAM {
+        let base = reg_index::PIPELINES + stage * (size_of::<maxwell_3d::Pipeline>() / size_of::<u32>());
+        unwatch(&mut mask, base + 2, 3); // reserved_a, register_count, binding_group
+        unwatch(&mut mask, base + 7, 9); // reserved[2..4], _pad0[0..7]
+        stage += 1;
+    }
     unwatch(&mut mask, reg_index::CONST_BUFFER, 4);
     unwatch(&mut mask, maxwell_3d::CONST_BUFFER_DATA, NUM_CB_DATA);
     unwatch(&mut mask, 0x904, 1);

@@ -343,7 +343,13 @@ impl HostClock {
 }
 
 impl Clock for HostClock {
+    #[inline]
     fn ticks(&self) -> u64 {
+        if let Some(fast) = &self.fast_clock
+            && let Some(ticks) = fast.ticks_if_running()
+        {
+            return ticks;
+        }
         match self.paused.load(Ordering::Acquire) {
             Self::RUNS => self.all().saturating_sub(self.lost.load(Ordering::Relaxed)),
             paused => paused,
