@@ -22,6 +22,7 @@ pub mod emit_spirv;
 pub mod emit_tensor;
 pub mod emit_undefined;
 pub mod emit_warp;
+pub mod inline_control;
 
 pub use emit_mesh::{emit_mesh_emulation_distribution, emit_mesh_emulation_vertex};
 pub use emit_spirv::{
@@ -34,3 +35,4 @@ pub use emit_spirv::{
     RescalingLayout, emit_spirv, emit_spirv_default, mesh_emulation_block_words,
 };
 pub use emit_tensor::{emit_cooperative_hmma_test, emit_cooperative_hmma_tile_test};
+pub use inline_control::mark_shared_functions_dont_inline;

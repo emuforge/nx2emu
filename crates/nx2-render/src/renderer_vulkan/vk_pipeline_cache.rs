@@ -742,8 +742,14 @@ fn make_compute_module(
     shader_hash: u64,
     kept_spirv: &mut Vec<u8>,
 ) -> VkResult<vkw::ShaderModule> {
-    *kept_spirv = spirv_bytes(code);
-    Ok(build_guest_shader(device, code, shader_hash))
+    let mut module_code = code.to_vec();
+    nx2_shader_recompiler::backend::spirv::mark_shared_functions_dont_inline(
+        &mut module_code,
+        32,
+        2,
+    );
+    *kept_spirv = spirv_bytes(&module_code);
+    Ok(build_guest_shader(device, &module_code, shader_hash))
 }
 
 fn emit_compute_module(
@@ -4970,7 +4976,17 @@ impl Shared {
         translation: Option<&Arc<StageTranslationEntry>>,
     ) -> ShaderResult<Vec<u32>> {
         let bindings_in = *binding;
-        let spirv = emit_pipeline_shader(profile, &runtime_info, program, binding)?;
+        let mut spirv = emit_pipeline_shader(profile, &runtime_info, program, binding)?;
+        // Avoid DontInline on Task/Mesh on NVIDIA proprietary drivers where non-inlined helper
+        // calls in mesh/task stages can miscompile consecutive global loads.
+        let skip_nvidia_mesh_inline_control = self.device.get_driver_id()
+            == vk::DriverId::NVIDIA_PROPRIETARY
+            && matches!(program.stage, Stage::Task | Stage::Mesh);
+        if !skip_nvidia_mesh_inline_control {
+            nx2_shader_recompiler::backend::spirv::mark_shared_functions_dont_inline(
+                &mut spirv, 32, 2,
+            );
+        }
         if let Some(translation) = translation {
             let emitted = Emitted {
                 runtime_info,

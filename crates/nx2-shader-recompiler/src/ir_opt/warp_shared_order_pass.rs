@@ -1,8 +1,6 @@
 //! Warp-synchronous shared memory ordering pass
 //! (ported from upstream `ir_opt/warp_shared_order_pass.cpp`).
 
-use std::collections::HashMap;
-
 use crate::frontend::ir::basic_block::IrArena;
 use crate::frontend::ir::opcodes::{Opcode, name_of};
 use crate::frontend::ir::program::Program;
@@ -80,20 +78,35 @@ fn transfer(arena: &IrArena, block: BlockRef, mut pending: Pending) -> Pending {
     pending
 }
 
+fn accesses_shared(program: &Program) -> bool {
+    for &block in &program.blocks {
+        for inst_ref in program.arena.block_iter(block) {
+            let opcode = program.arena.inst(inst_ref).opcode();
+            if loads_shared(opcode) || writes_shared(opcode) || is_shared_atomic(opcode) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Inserts `WarpSharedMemoryBarrier` before shared loads reachable from shared stores without
 /// an intervening barrier.
 pub fn warp_shared_order_pass(program: &mut Program) {
-    let mut pending_out: HashMap<BlockRef, Pending> = HashMap::new();
-    let pending_in =
-        |arena: &IrArena, pending_out: &HashMap<BlockRef, Pending>, block: BlockRef| {
-            let mut pending = Pending::None;
-            for &pred in &arena.block(block).imm_predecessors {
-                if let Some(&p) = pending_out.get(&pred) {
-                    pending = pending.max(p);
-                }
+    if !accesses_shared(program) {
+        return;
+    }
+    let num_blocks = program.blocks.iter().map(|b| b.0 as usize + 1).max().unwrap_or(0);
+    let mut pending_out: Vec<Pending> = vec![Pending::None; num_blocks];
+    let pending_in = |arena: &IrArena, pending_out: &[Pending], block: BlockRef| {
+        let mut pending = Pending::None;
+        for &pred in &arena.block(block).imm_predecessors {
+            if let Some(&p) = pending_out.get(pred.0 as usize) {
+                pending = pending.max(p);
             }
-            pending
-        };
+        }
+        pending
+    };
 
     let mut changed = true;
     while changed {
@@ -101,17 +114,10 @@ pub fn warp_shared_order_pass(program: &mut Program) {
         for &block in &program.blocks {
             let inp = pending_in(&program.arena, &pending_out, block);
             let out = transfer(&program.arena, block, inp);
-            match pending_out.get_mut(&block) {
-                Some(prev) => {
-                    if *prev != out {
-                        *prev = out;
-                        changed = true;
-                    }
-                }
-                None => {
-                    pending_out.insert(block, out);
-                    changed = true;
-                }
+            let slot = &mut pending_out[block.0 as usize];
+            if *slot != out {
+                *slot = out;
+                changed = true;
             }
         }
     }

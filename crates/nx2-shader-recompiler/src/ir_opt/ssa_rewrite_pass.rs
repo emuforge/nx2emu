@@ -1,6 +1,6 @@
 //! SSA construction pass (Braun et al. 2013; ported 1:1 from the upstream reference `ir_opt/ssa_rewrite_pass.cpp`).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use crate::exception::throw_logic_error;
 use crate::frontend::ir::basic_block::{IrArena, SsaVariable};
@@ -115,7 +115,7 @@ impl ReadState {
 }
 
 struct Pass {
-    incomplete_phis: HashMap<BlockRef, BTreeMap<SsaVar, InstRef>>,
+    incomplete_phis: HashMap<BlockRef, Vec<(SsaVar, InstRef)>>,
     current_def: DefTable,
     read_stack: Vec<ReadState>,
     pending_operands: Vec<(BlockRef, Value)>,
@@ -168,7 +168,11 @@ impl Pass {
                             &[],
                             type_of(undef_opcode).0,
                         );
-                        self.incomplete_phis.entry(block).or_default().insert(var, phi);
+                        let phis = self.incomplete_phis.entry(block).or_default();
+                        match phis.binary_search_by_key(&var, |&(v, _)| v) {
+                            Ok(idx) => phis[idx].1 = phi,
+                            Err(idx) => phis.insert(idx, (var, phi)),
+                        }
                         self.read_stack[top_idx].result = Value::Inst(phi);
                         self.finish_set_value(arena, var, block);
                     } else {

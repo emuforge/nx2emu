@@ -25,14 +25,151 @@ pub enum SsaVariable {
 /// Ordered list of basic block references.
 pub type BlockList = Vec<BlockRef>;
 
+/// Inline-first block list keeping up to 2 [`BlockRef`] entries without heap allocation
+/// (matching upstream `boost::container::small_vector<Block*, 2>` for CFG edges).
+#[derive(Debug, Clone)]
+pub struct SmallBlockList {
+    inline: [BlockRef; 2],
+    len: u8,
+    overflow: Option<Vec<BlockRef>>,
+}
+
+impl Default for SmallBlockList {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmallBlockList {
+    /// Creates an empty inline block list.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { inline: [BlockRef(0); 2], len: 0, overflow: None }
+    }
+
+    /// Appends a block reference, spilling to heap only when exceeding 2 entries.
+    #[inline]
+    pub fn push(&mut self, block: BlockRef) {
+        if let Some(vec) = &mut self.overflow {
+            vec.push(block);
+        } else if (self.len as usize) < 2 {
+            self.inline[self.len as usize] = block;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(4);
+            vec.extend_from_slice(&self.inline);
+            vec.push(block);
+            self.overflow = Some(vec);
+        }
+    }
+
+    /// Returns a slice of all stored block references.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[BlockRef] {
+        match &self.overflow {
+            Some(vec) => vec.as_slice(),
+            None => &self.inline[..self.len as usize],
+        }
+    }
+
+    /// Returns a mutable slice of all stored block references.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [BlockRef] {
+        match &mut self.overflow {
+            Some(vec) => vec.as_mut_slice(),
+            None => &mut self.inline[..self.len as usize],
+        }
+    }
+}
+
+impl std::ops::Deref for SmallBlockList {
+    type Target = [BlockRef];
+
+    #[inline]
+    fn deref(&self) -> &[BlockRef] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for SmallBlockList {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [BlockRef] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallBlockList {
+    type Item = &'a BlockRef;
+    type IntoIter = std::slice::Iter<'a, BlockRef>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SmallBlockList {
+    type Item = &'a mut BlockRef;
+    type IntoIter = std::slice::IterMut<'a, BlockRef>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+/// Owning iterator over a [`SmallBlockList`].
+pub enum SmallBlockListIntoIter {
+    /// Iterating over the inline 2-element array.
+    Inline { data: [BlockRef; 2], idx: u8, len: u8 },
+    /// Iterating over the heap-allocated overflow vector.
+    Overflow(std::vec::IntoIter<BlockRef>),
+}
+
+impl Iterator for SmallBlockListIntoIter {
+    type Item = BlockRef;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline { data, idx, len } => {
+                if *idx < *len {
+                    let out = data[*idx as usize];
+                    *idx += 1;
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            Self::Overflow(iter) => iter.next(),
+        }
+    }
+}
+
+impl IntoIterator for SmallBlockList {
+    type Item = BlockRef;
+    type IntoIter = SmallBlockListIntoIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        match self.overflow {
+            Some(vec) => SmallBlockListIntoIter::Overflow(vec.into_iter()),
+            None => SmallBlockListIntoIter::Inline { data: self.inline, idx: 0, len: self.len },
+        }
+    }
+}
+
 /// Basic block holding an index-based intrusive doubly-linked list of instructions.
 #[derive(Debug, Clone)]
 pub struct Block {
     pub head: Option<InstRef>,
     pub tail: Option<InstRef>,
     pub len: usize,
-    pub imm_predecessors: Vec<BlockRef>,
-    pub imm_successors: Vec<BlockRef>,
+    pub imm_predecessors: SmallBlockList,
+    pub imm_successors: SmallBlockList,
     pub ssa_reg_values: Box<[Value; NUM_REGS]>,
     pub ssa_pred_values: [Value; NUM_USER_PREDS],
     pub ssa_values: [Value; 5],
@@ -54,8 +191,8 @@ impl Block {
             head: None,
             tail: None,
             len: 0,
-            imm_predecessors: Vec::new(),
-            imm_successors: Vec::new(),
+            imm_predecessors: SmallBlockList::new(),
+            imm_successors: SmallBlockList::new(),
             ssa_reg_values: Box::new([Value::Void; NUM_REGS]),
             ssa_pred_values: [Value::Void; NUM_USER_PREDS],
             ssa_values: [Value::Void; 5],
