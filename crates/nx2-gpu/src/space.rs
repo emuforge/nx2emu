@@ -241,8 +241,8 @@ impl Space {
 
     fn note(&mut self, change: Change) {
         self.changes += 1;
+        self.mru = [const { Cell::new(NearEntry::EMPTY) }; 8];
         if self.changes as u32 == 0 {
-            self.mru = [const { Cell::new(NearEntry::EMPTY) }; 8];
             self.near = Near::default();
         }
         if self.log.len() >= REMEMBERED * 2 {
@@ -379,20 +379,19 @@ impl Space {
 
     #[inline(always)]
     fn lookup_entry(&self, at: GpuVa) -> NearEntry {
-        let changes = self.changes as u32;
         let e0 = self.mru[0].get();
-        if e0.changes == changes && at.0 >= e0.start && at.0 < e0.end {
+        if at.0 >= e0.start && at.0 < e0.end {
             return e0;
         }
         for i in 1..self.mru.len() {
             let entry = self.mru[i].get();
-            if entry.changes == changes && at.0 >= entry.start && at.0 < entry.end {
+            if at.0 >= entry.start && at.0 < entry.end {
                 self.mru[i].set(e0);
                 self.mru[0].set(entry);
                 return entry;
             }
         }
-        self.find_entry_slow(at, changes)
+        self.find_entry_slow(at, self.changes as u32)
     }
 
     /// What is at an address.
@@ -494,6 +493,7 @@ impl Memory {
 
     /// The device address of `at`, how many bytes go on from there, and the page kind. The address is `None` for a sparse
     /// range. That of a sparse region is there whether it has memory or not.
+    #[inline]
     #[must_use]
     pub fn find_device(&self, space: &Space, at: GpuVa) -> Option<(Option<u64>, u64, u8)> {
         let found = space.find(at)?;

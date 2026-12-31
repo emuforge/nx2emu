@@ -2471,13 +2471,20 @@ impl GraphicsBackSpec {
                                             .device_memory()
                                             .is_range_cached(dev_addr, watch_size as usize)
                                         {
-                                            buffer_cache
+                                            if buffer_cache
                                                 .deferred_direct_pages
-                                                .mark(dev_addr, u64::from(watch_size));
-                                            nx2_gpu::nx2_fast_draw::note_deferred_direct(
-                                                dev_addr,
-                                                u64::from(watch_size),
-                                            );
+                                                .mark_added(dev_addr, u64::from(watch_size))
+                                            {
+                                                let page_start = dev_addr & !DEVICE_PAGEMASK;
+                                                let page_end = dev_addr
+                                                    .saturating_add(u64::from(watch_size))
+                                                    .saturating_add(DEVICE_PAGEMASK)
+                                                    & !DEVICE_PAGEMASK;
+                                                nx2_gpu::nx2_fast_draw::note_deferred_direct(
+                                                    page_start,
+                                                    page_end - page_start,
+                                                );
+                                            }
                                             continue;
                                         }
                                         buffer_cache.watch_cbuf_snapshot_page(dev_addr);

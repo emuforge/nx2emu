@@ -476,6 +476,15 @@ pub static WAITS: WaitsCounters = WaitsCounters::new();
 
 static DYN_DIRTY_BITS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static FRONT_SLOW_METHODS: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+static PACK_REGS: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+
+/// Records which 3D register was packed into an unlent `nx2_render_view::Packet`.
+#[inline]
+pub fn note_pack_reg(reg: usize) {
+    if reg < PACK_REGS.len() {
+        PACK_REGS[reg].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Records which dirty-flag bits triggered `update_dynamic_states_impl`.
 #[inline]
@@ -741,6 +750,23 @@ fn flush_inner(elapsed_ms: u64) {
         eprintln!(
             "[NX2_PROF epoch_ms={epoch_ms} up_ms={elapsed_ms}] front_slow_top {}",
             slow_parts.join(" ")
+        );
+    }
+
+    let mut top_pack = [(0u64, 0usize); 8];
+    for (idx, cell) in PACK_REGS.iter().enumerate() {
+        let v = cell.swap(0, Ordering::Relaxed);
+        if v > top_pack[7].0 {
+            top_pack[7] = (v, idx);
+            top_pack.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        }
+    }
+    let pack_parts: Vec<String> =
+        top_pack.iter().filter(|(v, _)| *v > 0).map(|(v, i)| format!("r{i:03x}={v}")).collect();
+    if !pack_parts.is_empty() {
+        eprintln!(
+            "[NX2_PROF epoch_ms={epoch_ms} up_ms={elapsed_ms}] pack_top {}",
+            pack_parts.join(" ")
         );
     }
 }

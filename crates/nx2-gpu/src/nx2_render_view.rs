@@ -648,9 +648,11 @@ impl Writes {
                 while bits != 0 {
                     let lane = bits.trailing_zeros();
                     bits &= bits - 1;
-                    packet
-                        .words
-                        .push(RegPair { index: reg_base + lane, value: regs_chunk[lane as usize] });
+                    let idx = reg_base + lane;
+                    if crate::perf_counters::enabled() {
+                        crate::perf_counters::note_pack_reg(idx as usize);
+                    }
+                    packet.words.push(RegPair { index: idx, value: regs_chunk[lane as usize] });
                 }
             }
         }

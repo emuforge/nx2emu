@@ -309,7 +309,6 @@ impl ActivePageRefCounts {
 /// Single-threaded non-atomic 4 KiB device page bitmap (2 MiB).
 pub struct FastPageBitmap {
     words: Box<[u64]>,
-    last_marked_page: u64,
     generation: u64,
 }
 
@@ -464,11 +463,7 @@ impl Default for FastPageBitmap {
 
 impl FastPageBitmap {
     pub fn new() -> Self {
-        Self {
-            words: vec![0; NUM_WORDS as usize].into_boxed_slice(),
-            last_marked_page: !0,
-            generation: 0,
-        }
+        Self { words: vec![0; NUM_WORDS as usize].into_boxed_slice(), generation: 0 }
     }
 
     /// Monotonically incremented whenever a previously unmarked page bit transitions `0 -> 1`.
@@ -502,7 +497,7 @@ impl FastPageBitmap {
         false
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn mark(&mut self, address: u64, size: u64) {
         if size == 0 {
             return;
@@ -510,9 +505,6 @@ impl FastPageBitmap {
         let first = address >> PAGE_BITS;
         let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
         if first == last {
-            if first == self.last_marked_page {
-                return;
-            }
             if first < NUM_PAGES {
                 let word = &mut self.words[(first >> 6) as usize];
                 let bit = 1u64 << (first & 63);
@@ -520,7 +512,6 @@ impl FastPageBitmap {
                     *word |= bit;
                     self.generation = self.generation.wrapping_add(1);
                 }
-                self.last_marked_page = first;
             }
             return;
         }
@@ -545,6 +536,7 @@ impl FastPageBitmap {
         }
     }
 
+    #[inline(always)]
     pub fn mark_added(&mut self, address: u64, size: u64) -> bool {
         if size == 0 {
             return false;
@@ -552,15 +544,11 @@ impl FastPageBitmap {
         let first = address >> PAGE_BITS;
         let last = address.wrapping_add(size).wrapping_sub(1) >> PAGE_BITS;
         if first == last {
-            if first == self.last_marked_page {
-                return false;
-            }
             if first >= NUM_PAGES {
                 return true;
             }
             let bit = 1 << (first & 63);
             let word = &mut self.words[(first >> 6) as usize];
-            self.last_marked_page = first;
             if (*word & bit) != 0 {
                 return false;
             }

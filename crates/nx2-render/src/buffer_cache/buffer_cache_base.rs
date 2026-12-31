@@ -215,14 +215,14 @@ unsafe impl Sync for GpuBindMemo {}
 /// 4-entry contiguous GPU -> device range cache covering multi-MiB heaps without 4 KiB TLB collisions.
 #[derive(Clone, Copy, Default)]
 pub struct GpuRangeMemo {
-    pub memory: Option<usize>,
-    pub map_serial: u64,
     pub gpu_begin: GPUVAddr,
     pub gpu_end: GPUVAddr,
     pub dev_begin: DAddr,
 }
 
 pub struct BufferCacheChannelInfo {
+    pub gpu_range_tlb_memory: Option<usize>,
+    pub gpu_range_tlb_serial: u64,
     pub gpu_range_tlb: [GpuRangeMemo; 8],
     pub gpu_range_next: u8,
     pub gpu_page_tlb: Box<[GpuBindMemo; Self::GPU_PAGE_TLB_SIZE]>,
@@ -294,6 +294,8 @@ impl BufferCacheChannelInfo {
 impl Default for BufferCacheChannelInfo {
     fn default() -> Self {
         Self {
+            gpu_range_tlb_memory: None,
+            gpu_range_tlb_serial: u64::MAX,
             gpu_range_tlb: [GpuRangeMemo::default(); 8],
             gpu_range_next: 0,
             gpu_page_tlb: Box::new([GpuBindMemo::default(); Self::GPU_PAGE_TLB_SIZE]),
@@ -1264,24 +1266,23 @@ impl BufferCache {
         }
         let id = Some(gpu_memory.get_id());
         let ch = &mut channel!(self);
-        let r0 = ch.gpu_range_tlb[0];
-        if r0.memory == id
-            && r0.map_serial == map_serial
-            && gpu_page >= r0.gpu_begin
-            && gpu_page < r0.gpu_end
-        {
-            return Some((r0.dev_begin + (gpu_page - r0.gpu_begin)) & !0xfff);
-        }
-        for i in 1..ch.gpu_range_tlb.len() {
-            let r = ch.gpu_range_tlb[i];
-            if r.memory == id
-                && r.map_serial == map_serial
-                && gpu_page >= r.gpu_begin
-                && gpu_page < r.gpu_end
-            {
-                ch.gpu_range_tlb.swap(0, i);
-                return Some((r.dev_begin + (gpu_page - r.gpu_begin)) & !0xfff);
+        if ch.gpu_range_tlb_memory == id && ch.gpu_range_tlb_serial == map_serial {
+            let r0 = ch.gpu_range_tlb[0];
+            if gpu_page >= r0.gpu_begin && gpu_page < r0.gpu_end {
+                return Some((r0.dev_begin + (gpu_page - r0.gpu_begin)) & !0xfff);
             }
+            for i in 1..ch.gpu_range_tlb.len() {
+                let r = ch.gpu_range_tlb[i];
+                if gpu_page >= r.gpu_begin && gpu_page < r.gpu_end {
+                    ch.gpu_range_tlb.swap(0, i);
+                    return Some((r.dev_begin + (gpu_page - r.gpu_begin)) & !0xfff);
+                }
+            }
+        } else {
+            ch.gpu_range_tlb_memory = id;
+            ch.gpu_range_tlb_serial = map_serial;
+            ch.gpu_range_tlb = [GpuRangeMemo::default(); 8];
+            ch.gpu_range_next = 0;
         }
         let slot = ((gpu_page >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize;
         let memo = &mut ch.gpu_page_tlb[slot];
@@ -1291,8 +1292,7 @@ impl BufferCache {
         if let Some((gpu_begin, gpu_end, dev_begin)) = gpu_memory.find_gpu_range(gpu_page) {
             let idx = usize::from(ch.gpu_range_next) & 7;
             ch.gpu_range_next = ch.gpu_range_next.wrapping_add(1);
-            ch.gpu_range_tlb[idx] =
-                GpuRangeMemo { memory: id, map_serial, gpu_begin, gpu_end, dev_begin };
+            ch.gpu_range_tlb[idx] = GpuRangeMemo { gpu_begin, gpu_end, dev_begin };
             let device_page = (dev_begin + (gpu_page - gpu_begin)) & !0xfff;
             *memo = GpuBindMemo {
                 memory: id,
