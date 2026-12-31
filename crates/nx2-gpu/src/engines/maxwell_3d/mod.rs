@@ -625,12 +625,8 @@ impl Context<'_> {
             _ => raw_config,
         };
         maxwell_3d.regs.reg_array_fixed_mut()[method] = argument;
-        let DirtyState { flags, tables } = &mut maxwell_3d.dirty;
-        flags.set(usize::from(tables[0][method]));
-        flags.set(usize::from(tables[1][method]));
-        if let Some(rv) = &mut maxwell_3d.render_view_writes {
-            rv.note(method as u32);
-        }
+        debug_assert_eq!(maxwell_3d.dirty.tables[0][method], 0);
+        debug_assert_eq!(maxwell_3d.dirty.tables[1][method], 0);
         self.process_cb_bind(stage);
     }
 

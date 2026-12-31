@@ -3205,7 +3205,6 @@ impl BufferCache {
             && check.ext_cpu_serial == ext_cpu_serial
             && check.gpu_serial == gpu_serial
             && check.frame_tick == self.frame_tick
-            && check.tick == cur_tick
         {
             if check.tracked_write_serial == tracked_write_serial {
                 return;
@@ -3394,27 +3393,14 @@ impl BufferCache {
                 // Fast keep path: when nothing since the previous draw modified this slot's
                 // binding or guest bytes, rebind GPURender's existing StreamUniformRef without
                 // reading guest memory or copying through RenderInlineRing.
+                // `deferred_clean` is only set when `reuse_enabled && has_host_buffer && size <=
+                // REUSE_MAX_BYTES` after touching `binding.buffer_id`, and `begin_graphics_uniforms`
+                // clears it on any `frame_tick`, `buffer_deletions`, `channel_id`, or bind change.
                 if ((deferred_clean >> index) & 1) != 0
-                    && reuse_enabled
-                    && has_host_buffer
-                    && size <= REUSE_MAX_BYTES
                     && self.uniform_keep.ranges[stage][slot] == (device_addr, size)
-                    && self.uniform_keep.deferred_bound_sizes[stage][slot] == size
                     && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
                 {
                     shots += 1;
-                    let touch = self.uniform_touches[stage][slot];
-                    if touch.frame != self.frame_tick
-                        || touch.buffer_id != binding.buffer_id
-                        || touch.deletions != self.buffer_deletions
-                    {
-                        self.uniform_touches[stage][slot] = TouchMemo {
-                            frame: self.frame_tick,
-                            buffer_id: binding.buffer_id,
-                            deletions: self.buffer_deletions,
-                        };
-                        self.touch_buffer(binding.buffer_id);
-                    }
                     deferred_mask |= 1u32 << index;
                     last_bound_size = size;
                     let entry_index = runtime.reserve_deferred_uniform_entry();
@@ -3525,7 +3511,6 @@ impl BufferCache {
                         if reuse_enabled && size <= REUSE_MAX_BYTES {
                             self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
                             self.uniform_keep.ranges[stage][slot] = (device_addr, size);
-                            self.uniform_keep.deferred_bound_sizes[stage][slot] = size;
                         } else {
                             self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
                         }
@@ -3578,7 +3563,6 @@ impl BufferCache {
                             if reuse_enabled && size <= REUSE_MAX_BYTES {
                                 self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
                                 self.uniform_keep.ranges[stage][slot] = (device_addr, size);
-                                self.uniform_keep.deferred_bound_sizes[stage][slot] = size;
                             } else {
                                 self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
                             }
@@ -3623,7 +3607,6 @@ impl BufferCache {
                             if reuse_enabled && size <= REUSE_MAX_BYTES {
                                 self.uniform_keep.deferred_clean[stage] |= 1u32 << index;
                                 self.uniform_keep.ranges[stage][slot] = (device_addr, size);
-                                self.uniform_keep.deferred_bound_sizes[stage][slot] = size;
                             } else {
                                 self.uniform_keep.deferred_clean[stage] &= !(1u32 << index);
                             }
@@ -4332,7 +4315,7 @@ impl BufferCache {
             }
             let mut memo = self.storage_bind_memo[stage][slot];
             let mark = if is_written { binding.size } else { 0 };
-            self.bind_host_storage_buffer(
+            let offset = self.bind_host_storage_buffer(
                 runtime,
                 &binding,
                 &mut memo,
@@ -4344,7 +4327,6 @@ impl BufferCache {
                 cur_tick,
             );
             self.storage_bind_memo[stage][slot] = memo;
-            let offset = self.slot_buffers[binding.buffer_id].offset(binding.device_addr);
             let buffer = &self.slot_buffers[binding.buffer_id];
             runtime.bind_storage_buffer(buffer, offset, binding.size, is_written);
         }
@@ -4364,10 +4346,11 @@ impl BufferCache {
         needs_sync: bool,
         has_owed: bool,
         cur_tick: u64,
-    ) {
+    ) -> u32 {
         let &Binding { buffer_id, device_addr, size, .. } = binding;
         let bytes = u64::from(size);
-        let offset = u64::from(self.slot_buffers[buffer_id].offset(device_addr));
+        let offset_u32 = self.slot_buffers[buffer_id].offset(device_addr);
+        let offset = u64::from(offset_u32);
         let has_memo = !is_written && buffer_id != NULL_BUFFER_ID;
         if has_memo
             && (!has_owed || !runtime.nx2_owes(device_addr, bytes))
@@ -4378,7 +4361,7 @@ impl BufferCache {
                 memo.tick = cur_tick;
                 memo.usage_marked = true;
             }
-            return;
+            return offset_u32;
         }
         let ext_cpu_before = self.memory_tracker.external_cpu_dirty_serial();
         let tracked_before = self.memory_tracker.tracked_write_serial();
@@ -4402,6 +4385,7 @@ impl BufferCache {
                 false,
             );
         }
+        offset_u32
     }
 
     fn bind_host_graphics_texture_buffers(&mut self, runtime: &mut Runtime<'_>, stage: usize) {

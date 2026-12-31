@@ -555,10 +555,9 @@ pub struct UniformKeep {
     /// Slots whose last stream allocation still holds what guest memory has at `ranges`.
     pub clean: [u32; STAGES],
     /// Slots whose previous `GPURender` deferred stream allocation is still valid for the exact
-    /// `(ranges[stage][slot], deferred_bound_sizes[stage][slot])` in the current `deferred_frame`.
+    /// `ranges[stage][slot]` in the current `deferred_frame`.
     pub deferred_clean: [u32; STAGES],
     pub ranges: [[(DAddr, u32); GRAPHICS_UNIFORMS]; STAGES],
-    pub deferred_bound_sizes: [[u32; GRAPHICS_UNIFORMS]; STAGES],
     /// `frame_tick` when `deferred_clean` entries were populated on `GPURender`
     pub deferred_frame: u64,
     /// `buffer_deletions` when the previous draw began
@@ -584,7 +583,6 @@ impl Default for UniformKeep {
             clean: [0; STAGES],
             deferred_clean: [0; STAGES],
             ranges: [[(0, 0); GRAPHICS_UNIFORMS]; STAGES],
-            deferred_bound_sizes: [[0; GRAPHICS_UNIFORMS]; STAGES],
             deferred_frame: !0,
             draw_deletions: 0,
             ext_cpu_serial: 0,
@@ -1327,9 +1325,10 @@ impl BufferCache {
             return (memo.device_page != u64::MAX).then_some(memo.device_page);
         }
         if let Some((gpu_begin, gpu_end, dev_begin)) = gpu_memory.find_gpu_range(gpu_page) {
-            let idx = usize::from(ch.gpu_range_next) & 7;
+            let idx = 1 + (usize::from(ch.gpu_range_next) % (ch.gpu_range_tlb.len() - 1));
             ch.gpu_range_next = ch.gpu_range_next.wrapping_add(1);
-            ch.gpu_range_tlb[idx] = GpuRangeMemo { gpu_begin, gpu_end, dev_begin };
+            ch.gpu_range_tlb[idx] = ch.gpu_range_tlb[0];
+            ch.gpu_range_tlb[0] = GpuRangeMemo { gpu_begin, gpu_end, dev_begin };
             let device_page = (dev_begin + (gpu_page - gpu_begin)) & !0xfff;
             *memo = GpuBindMemo {
                 memory: id,

@@ -295,19 +295,6 @@ impl Machine {
 }
 
 fn lock(machine: &Mutex<Machine>) -> MutexGuard<'_, Machine> {
-    for _ in 0..16 {
-        match machine.try_lock() {
-            Ok(guard) => return guard,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                for _ in 0..4 {
-                    std::hint::spin_loop();
-                }
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                panic!("no panic under the kernel's lock")
-            }
-        }
-    }
     machine.lock().expect("no panic under the kernel's lock")
 }
 
