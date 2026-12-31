@@ -626,3 +626,59 @@ fn fields_that_are_cut_short_are_refused() {
     let archive = changed(&file, &[(TABLE_HEADER + 0x20, &(u64::MAX - 3).to_le_bytes())]).unwrap();
     assert_eq!(archive.title().unwrap().name, "");
 }
+
+#[test]
+fn base_package_without_romfs_record_mounts_sibling_romfs_beside_exefs() {
+    let nodes = vec![D(
+        "program",
+        vec![D(
+            "1",
+            vec![
+                exefs(SWITCH_2, "base"),
+                D("romfs", vec![F("data.bin", b"from-sibling".to_vec())]),
+            ],
+        )],
+    )];
+    let pkg = Made { exefs: "program/1/exefs", ..Made::new(SWITCH_2, 0, BASE, nodes) };
+    let archive = open(container(&[pkg])).unwrap();
+    let title = archive.title().unwrap();
+    assert_eq!(title.romfs.read("data.bin").unwrap(), b"from-sibling");
+}
+
+#[test]
+fn base_package_sibling_romfs_prefers_exact_lowercase_name() {
+    let nodes = vec![D(
+        "program",
+        vec![D(
+            "1",
+            vec![
+                exefs(SWITCH_2, "base"),
+                D("ROMFS", vec![F("which.txt", b"upper".to_vec())]),
+                D("romfs", vec![F("which.txt", b"exact".to_vec())]),
+            ],
+        )],
+    )];
+    let pkg = Made { exefs: "program/1/exefs", ..Made::new(SWITCH_2, 0, BASE, nodes) };
+    let archive = open(container(&[pkg])).unwrap();
+    let title = archive.title().unwrap();
+    assert_eq!(title.romfs.read("which.txt").unwrap(), b"exact");
+}
+
+#[test]
+fn base_package_sibling_romfs_ignores_ambiguous_case_variants() {
+    let nodes = vec![D(
+        "program",
+        vec![D(
+            "1",
+            vec![
+                exefs(SWITCH_2, "base"),
+                D("ROMFS", vec![F("which.txt", b"upper".to_vec())]),
+                D("RomFS", vec![F("which.txt", b"mixed".to_vec())]),
+            ],
+        )],
+    )];
+    let pkg = Made { exefs: "program/1/exefs", ..Made::new(SWITCH_2, 0, BASE, nodes) };
+    let archive = open(container(&[pkg])).unwrap();
+    let title = archive.title().unwrap();
+    assert!(title.romfs.get("which.txt").is_none());
+}

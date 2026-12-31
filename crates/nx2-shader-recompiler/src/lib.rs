@@ -215,4 +215,58 @@ mod tests {
         .expect_err("non-zero image atomic index must reject with NotImplemented");
         assert!(matches!(err, ShaderError::NotImplemented(_)), "got {err:?}");
     }
+
+    #[test]
+    fn ampere_lowers_uniform_isetp_ex_shf_r_u64_and_generic_load_signed_offset() {
+        use crate::frontend::ampere::instruction::Instruction;
+        use crate::frontend::ampere::lower_to_maxwell::{LoweringOptions, lower_to_maxwell_with};
+
+        let exit = Instruction { words: [0x0000_794d, 0, 0x038f_ea00, 0] };
+
+        // 1. Uniform ISETP.EX (opcode 0x88c, bit 72 set, EQ compare = 2, output UP0, low UP1, combine PT=7).
+        let isetp_ex = Instruction {
+            words: [
+                0x0000_788c | (2u32 << 24), // pred=7, UR2
+                0x0000_0005,                // imm=5
+                (1u32 << 8)                 // bit 72 (EX)
+                    | (1u32 << 4)           // low UP1 (bits 68..71)
+                    | (2u32 << 12)          // compare EQ (bits 76..78)
+                    | (7u32 << 20)          // secondary pred=7 (bits 84..86)
+                    | (7u32 << 23), // combine=7 (bits 87..89)
+                0,
+            ],
+        };
+        let lowered = lower_to_maxwell_with(&[isetp_ex, exit], 0, LoweringOptions::default());
+        assert!(lowered.error.is_empty(), "uniform ISETP.EX failed: {}", lowered.error);
+
+        // 2. Uniform SHF.R.U64 low result (opcode 0xc19, shift=UR0, R0/R1 -> R2).
+        let shf_u = Instruction {
+            words: [
+                0x0000_7c19 | (2u32 << 16),
+                0,                  // shift UR0
+                0x0800_1200 | 1u32, // right + U64 + high=R1
+                0,
+            ],
+        };
+        let lowered_shf = lower_to_maxwell_with(&[shf_u, exit], 0, LoweringOptions::default());
+        assert!(lowered_shf.error.is_empty(), "uniform SHF.R.U64 failed: {}", lowered_shf.error);
+
+        // 3. Non-uniform generic load 0x980 with negative signed 32-bit offset (-16) into R0 from [R2].
+        let ld_neg = Instruction {
+            words: [
+                0x0000_7980 | (2u32 << 24),
+                (-16i32) as u32,
+                0x0010_0100 | (4u32 << 9), // size=4 (32-bit)
+                0,
+            ],
+        };
+        let lowered_ld = lower_to_maxwell_with(&[ld_neg, exit], 0, LoweringOptions::default());
+        assert!(lowered_ld.error.is_empty(), "generic load -16 failed: {}", lowered_ld.error);
+        // Out-of-range 32-bit offset must fail cleanly.
+        let ld_oob = Instruction {
+            words: [0x0000_7980 | (2u32 << 24), 0x0100_0000u32, 0x0010_0100 | (4u32 << 9), 0],
+        };
+        let lowered_oob = lower_to_maxwell_with(&[ld_oob, exit], 0, LoweringOptions::default());
+        assert!(!lowered_oob.error.is_empty(), "out-of-range generic load offset must fail");
+    }
 }

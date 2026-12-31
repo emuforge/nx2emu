@@ -314,7 +314,7 @@ pub fn prepare_register_pressure(input: &Instruction, reserved: u32) -> Register
             push(if opcode == 0x983 { 16 } else { 32 }, count);
             push(24, 1);
         }
-        0x381 | 0x386 | 0x981 | 0x986 => {
+        0x381 | 0x386 | 0x980 | 0x981 | 0x986 => {
             let width = input.bits(73, 3);
             let count = if width == 6 {
                 4
@@ -326,7 +326,15 @@ pub fn prepare_register_pressure(input: &Instruction, reserved: u32) -> Register
             push(if opcode == 0x386 || opcode == 0x986 { 32 } else { 16 }, count);
             push(
                 24,
-                if opcode == 0x381 || opcode == 0x386 || input.bits(90, 1) != 0 { 2 } else { 1 },
+                if opcode == 0x381
+                    || opcode == 0x386
+                    || input.bits(90, 1) != 0
+                    || (opcode == 0x980 && input.bits(91, 1) == 0)
+                {
+                    2
+                } else {
+                    1
+                },
             );
         }
         _ => {

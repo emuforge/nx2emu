@@ -211,9 +211,114 @@ impl Archive {
         });
         let entries = entries.collect::<Result<_>>()?;
         let decoders = Arc::default();
-        let archive = Self { file, packages, folders, entries, children, decoders };
+        let mut archive = Self { file, packages, folders, entries, children, decoders };
         archive.check_folders()?;
+        archive.resolve_sibling_romfs();
         Ok(archive)
+    }
+
+    /// Gives a program package without a RomFS record the `romfs` folder beside its ExeFS.
+    ///
+    /// Updates whose ExeFS sits at one of [`EDITIONS`] keep using their embedded path in
+    /// [`Self::choose`]. Search stays inside `package.root`, prefers an exact `"romfs"` sibling
+    /// over a case-folded one, and leaves ambiguous trees unresolved.
+    fn resolve_sibling_romfs(&mut self) {
+        let is_embedded_update = |package: usize| {
+            let pkg = &self.packages[package];
+            if pkg.kind != UPDATE || pkg.exefs == NONE {
+                return false;
+            }
+            EDITIONS
+                .iter()
+                .any(|path| self.folder(package, &format!("{path}/exefs")) == Some(pkg.exefs))
+        };
+        let sibling_romfs = |siblings: &[u32]| -> (bool, Option<u32>) {
+            let mut exact: Option<u32> = None;
+            let mut ambiguous = false;
+            for &child in siblings {
+                let Some(folder) = self.folders.get(child as usize) else { continue };
+                if folder.name != "romfs" {
+                    continue;
+                }
+                match exact {
+                    None => exact = Some(child),
+                    Some(prev) if prev != child => ambiguous = true,
+                    Some(_) => {}
+                }
+            }
+            if ambiguous || exact.is_some() {
+                return (ambiguous, exact);
+            }
+            let mut folded: Option<u32> = None;
+            for &child in siblings {
+                let Some(folder) = self.folders.get(child as usize) else { continue };
+                if !folder.name.eq_ignore_ascii_case("romfs") {
+                    continue;
+                }
+                match folded {
+                    None => folded = Some(child),
+                    Some(prev) if prev != child => ambiguous = true,
+                    Some(_) => {}
+                }
+            }
+            (ambiguous, folded)
+        };
+        let mut updates = Vec::new();
+        for package in 0..self.packages.len() {
+            let (kind, exefs, romfs, root) = {
+                let pkg = &self.packages[package];
+                (pkg.kind, pkg.exefs, pkg.romfs, pkg.root)
+            };
+            if kind == ADD_ON || exefs == NONE || romfs != NONE || is_embedded_update(package) {
+                continue;
+            }
+            let mut resolved: Option<u32> = None;
+            let mut ambiguous = false;
+            let mut found_parent = false;
+            let mut visited = vec![false; self.folders.len()];
+            let mut stack = vec![root];
+            while let Some(parent) = stack.pop() {
+                if visited[parent as usize] {
+                    continue;
+                }
+                visited[parent as usize] = true;
+                let siblings = self.children(parent);
+                let mut holds_exefs = false;
+                for &child in siblings {
+                    if (child as usize) >= self.folders.len() {
+                        continue;
+                    }
+                    if child == exefs {
+                        holds_exefs = true;
+                    } else {
+                        stack.push(child);
+                    }
+                }
+                if !holds_exefs {
+                    continue;
+                }
+                found_parent = true;
+                let (parent_ambiguous, found) = sibling_romfs(siblings);
+                let Some(found) = found.filter(|_| !parent_ambiguous) else {
+                    ambiguous = true;
+                    continue;
+                };
+                match resolved {
+                    None => resolved = Some(found),
+                    Some(prev) if prev != found => ambiguous = true,
+                    Some(_) => {}
+                }
+            }
+            if found_parent
+                && !ambiguous
+                && let Some(romfs) = resolved
+            {
+                updates.push((package, romfs));
+            }
+        }
+        for (package, romfs) in updates {
+            self.packages[package].romfs = romfs;
+        }
     }
 
     fn children(&self, folder: u32) -> &[u32] {

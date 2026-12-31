@@ -953,7 +953,7 @@ fn write_count(instruction: &Instruction) -> Option<u32> {
                 Some(1u32 << sel)
             }
         }
-        0x381 | 0x981 | 0x984 | 0xb82 => {
+        0x381 | 0x980 | 0x981 | 0x984 | 0xb82 => {
             let width = instruction.bits(73, 3);
             if width > 6 {
                 None
@@ -1002,6 +1002,15 @@ pub fn lower_to_maxwell_with(
     let mut computed_branch = false;
     let mut uses_uniform_bank = false;
     let uses_async_copy = code.iter().any(|instruction| instruction.bits(0, 12) == 0xfae);
+    // Local and shared stores, shared atomics and copies to shared memory: without them no
+    // generic address of the program can hold anything in the local or shared memory window.
+    let writes_memory_windows = uses_async_copy
+        || code.iter().any(|instruction| {
+            matches!(
+                instruction.bits(0, 12),
+                0x387 | 0x987 | 0x388 | 0x988 | 0x38c | 0x98c | 0x38d | 0x98d
+            )
+        });
 
     for instruction in code {
         let op = instruction.bits(0, 12);
@@ -1050,6 +1059,7 @@ pub fn lower_to_maxwell_with(
             || op == 0x892
             || op == 0x291
             || op == 0x981
+            || (op == 0x980 && instruction.bits(91, 1) != 0)
             || op == 0xc13
             || op == 0xc10
             || op == 0xc23
@@ -1434,6 +1444,10 @@ pub fn lower_to_maxwell_with(
                 && opcode != 0x59f
                 && opcode != 0x38d
             {
+                continue;
+            }
+            // Uniform comparisons keep the low-word predicate at bits 68-71 in the EX form.
+            if bit == 64 && (opcode == 0x28c || opcode == 0x88c) {
                 continue;
             }
             let reg = insn.bits(bit, 8);
@@ -4402,7 +4416,11 @@ pub fn lower_to_maxwell_with(
                 };
                 let right = ctx.insn.bits(76, 1) != 0;
                 let high_result = ctx.insn.bits(80, 1) != 0;
-                if opcode == 0x219 && shift_operand && (ctx.insn.words[2] & !0xffu32) == 0x0000_1200
+                let fast_mask = if opcode == 0xc19 { !0x0800_0000u32 } else { !0u32 };
+                if (opcode == 0x219 || opcode == 0xc19)
+                    && shift_operand
+                    && shift != u32::MAX
+                    && (ctx.insn.words[2] & fast_mask & !0xffu32) == 0x0000_1200
                 {
                     let dest_u32 = ctx.dest as u32;
                     ctx.right_shift_u64_low(dest_u32, low, high, shift);
@@ -5162,12 +5180,138 @@ pub fn lower_to_maxwell_with(
                 let combine_op = ctx.insn.bits(74, 2);
                 if output > 6
                     || ctx.insn.bits(84, 3) != 7
-                    || ctx.insn.bits(72, 1) != 0
                     || combine_op == 3
                     || a == u32::MAX
                     || b == u32::MAX
                 {
                     fail_case!("native uniform comparison mode");
+                } else if ctx.insn.bits(72, 1) != 0 {
+                    // Uniform ISETP.EX (bit 72): the high-word half of a 64-bit uniform compare.
+                    // The low words' result comes in as UPn at bits 68-70 (negated by 71). As for
+                    // the register form, EQ is high equal AND low, NE high different OR low, and
+                    // the orderings high strictly ordered OR (high equal AND low).
+                    let compare = ctx.insn.bits(76, 3);
+                    let low = ctx.insn.bits(68, 4);
+                    let low_slot = if (low & 7) == 7 { 7u32 } else { 6 - (low & 7) };
+                    let combine_slot = if combine == 7 { 7u32 } else { 6 - combine };
+                    let output_slot = 6 - output;
+                    let guarded = native_predicate != 7;
+                    let ordering = compare != 2 && compare != 5;
+                    let free_slot = |skip: u32| -> u32 {
+                        for slot in 0..7u32 {
+                            if slot == skip
+                                || slot == output_slot
+                                || slot == low_slot
+                                || slot == combine_slot
+                                || (guarded && slot == guard_slot)
+                            {
+                                continue;
+                            }
+                            return slot;
+                        }
+                        7
+                    };
+                    let scratch_a = free_slot(7);
+                    let scratch_b = if ordering { free_slot(scratch_a) } else { scratch_a };
+                    if compare == 0 || compare == 7 || scratch_a == 7 || scratch_b == 7 {
+                        fail_case!("native extended integer comparison mode");
+                    } else {
+                        let low_mask = if (low & 7) == 7 { 0u32 } else { 1u32 << low_slot };
+                        let combine_mask = if combine == 7 { 0u32 } else { 1u32 << combine_slot };
+                        let output_mask = 1u32 << output_slot;
+                        let scratch_mask =
+                            (1u32 << scratch_a) | if ordering { 1u32 << scratch_b } else { 0 };
+                        let load_mask = low_mask
+                            | combine_mask
+                            | if guarded { output_mask | (1u32 << guard_slot) } else { 0 };
+                        let ex_mask = load_mask | scratch_mask | output_mask;
+                        let ex_guard = u64::from(if guarded {
+                            (native_predicate & 8) | guard_slot
+                        } else {
+                            7u32
+                        }) << 16;
+                        if opcode == 0x88c {
+                            ctx.emit(
+                                OP_MOV32I
+                                    | (7u64 << 16)
+                                    | 252
+                                    | (15u64 << 12)
+                                    | (u64::from(ctx.insn.words[1]) << 20),
+                            );
+                        }
+                        ctx.emit(
+                            0x38e8_0000_0007_0000
+                                | 253
+                                | (255u64 << 8)
+                                | (u64::from(ex_mask) << 20),
+                        );
+                        if load_mask != 0 {
+                            ctx.emit(
+                                0x38f0_0000_0007_0000
+                                    | (239u64 << 8)
+                                    | (u64::from(load_mask) << 20),
+                            );
+                        }
+                        let signed_bit = u64::from(ctx.insn.bits(73, 1)) << 48;
+                        let isetp = |operation: u32,
+                                     input: u32,
+                                     boolean_op: u32,
+                                     destination: u32|
+                         -> u64 {
+                            0x5b60_0000_0000_0000
+                                | ex_guard
+                                | 7
+                                | (u64::from(destination) << 3)
+                                | (u64::from(a) << 8)
+                                | (u64::from(b) << 20)
+                                | (u64::from(input & 7) << 39)
+                                | (u64::from(input >> 3) << 42)
+                                | (u64::from(boolean_op) << 45)
+                                | signed_bit
+                                | (u64::from(operation) << 49)
+                        };
+                        const AND: u32 = 0;
+                        const OR: u32 = 1;
+                        const LT: u32 = 1;
+                        const EQ: u32 = 2;
+                        const GT: u32 = 4;
+                        const NE: u32 = 5;
+                        let low_input = low_slot | ((low >> 3) << 3);
+                        if compare == EQ {
+                            ctx.emit(isetp(EQ, low_input, AND, scratch_a));
+                        } else if compare == NE {
+                            ctx.emit(isetp(NE, low_input, OR, scratch_a));
+                        } else {
+                            ctx.emit(isetp(EQ, low_input, AND, scratch_a));
+                            ctx.emit(isetp(
+                                if compare <= 3 { LT } else { GT },
+                                scratch_a,
+                                OR,
+                                scratch_b,
+                            ));
+                        }
+                        let compare_slot = if ordering { scratch_b } else { scratch_a };
+                        ctx.emit(
+                            0x5090_0000_0000_0000
+                                | ex_guard
+                                | 7
+                                | (u64::from(output_slot) << 3)
+                                | (u64::from(compare_slot) << 12)
+                                | (7u64 << 29)
+                                | (u64::from(combine_slot) << 39)
+                                | (u64::from(ctx.insn.bits(90, 1)) << 42)
+                                | (u64::from(combine_op) << 45),
+                        );
+                        ctx.emit(
+                            0x38e8_0000_0007_0000
+                                | 239
+                                | (239u64 << 8)
+                                | (u64::from(output_mask) << 20),
+                        );
+                        ctx.emit(
+                            0x38f0_0000_0007_0000 | (253u64 << 8) | (u64::from(ex_mask) << 20),
+                        );
+                    }
                 } else {
                     let temporary = 6 - output;
                     let combine_slot = if combine == 7 { 7u32 } else { 6 - combine };
@@ -5446,6 +5590,84 @@ pub fn lower_to_maxwell_with(
                                 | (u64::from(size) << 48);
                             ctx.emit(w);
                         }
+                    }
+                }
+            }
+            0x980 => {
+                // LD.E of 8 to 128 bits, a generic 64-bit address read as a global one.
+                let size = ctx.insn.bits(73, 3);
+                let uniform = ctx.insn.bits(91, 1) != 0;
+                let mut address = ctx.insn.bits(24, 8);
+                if writes_memory_windows {
+                    fail_case!("native generic load beside local or shared memory");
+                } else if size > 6
+                    || (size == 5 && (ctx.dest & 1) != 0)
+                    || (size == 6 && (ctx.dest & 3) != 0)
+                    || (ctx.insn.words[2] & !(0x1fe00u32 | if uniform { 0x0c00_0000 } else { 0 }))
+                        != 0x0010_0100
+                    || (uniform && ctx.insn.bits(38, 2) != 0)
+                {
+                    fail_case!("native generic load mode");
+                } else {
+                    // The register form takes a signed 32-bit offset; the uniform form takes 24 bits.
+                    let mut offset = ctx.insn.bits(40, 24);
+                    let mut ok = true;
+                    if !uniform {
+                        let native_offset = ctx.insn.words[1] as i32;
+                        if !(-0x80_0000..=0x7f_ffff).contains(&native_offset) {
+                            fail_case!("native generic load mode");
+                            ok = false;
+                        } else {
+                            offset = (native_offset as u32) & 0xff_ffff;
+                        }
+                    }
+                    if ok {
+                        let address_pair = (address & 1) == 0 && address < 246;
+                        if uniform {
+                            let uniform_address = ctx.uniform_register(ctx.insn.bits(32, 6));
+                            if uniform_address == u32::MAX || (uniform_address & 1) != 0 {
+                                fail_case!("native generic load uniform addressing mode");
+                                ok = false;
+                            } else if address == 255 {
+                                address = uniform_address;
+                            } else if ctx.insn.bits(90, 1) != 0 && !address_pair {
+                                fail_case!("native generic load register address pair");
+                                ok = false;
+                            } else {
+                                let predicate = ctx.predicate;
+                                ctx.emit(
+                                    0x5c10_0000_0000_0000
+                                        | predicate
+                                        | 250
+                                        | (u64::from(uniform_address) << 8)
+                                        | (u64::from(address) << 20)
+                                        | (1u64 << 47),
+                                );
+                                let hi_add =
+                                    if ctx.insn.bits(90, 1) != 0 { address + 1 } else { 255 };
+                                ctx.emit(
+                                    0x5c10_0000_0000_0000
+                                        | predicate
+                                        | 251
+                                        | (u64::from(uniform_address + 1) << 8)
+                                        | (u64::from(hi_add) << 20)
+                                        | (1u64 << 43),
+                                );
+                                address = 250;
+                            }
+                        } else if !address_pair {
+                            fail_case!("native generic load register address pair");
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        let w = ctx.base(0xeed0_0000_0000_0000)
+                            | (u64::from(address) << 8)
+                            | (u64::from(offset) << 20)
+                            | (1u64 << 45)
+                            | (u64::from(ctx.insn.bits(77, 4) == 7) << 46)
+                            | (u64::from(size) << 48);
+                        ctx.emit(w);
                     }
                 }
             }
