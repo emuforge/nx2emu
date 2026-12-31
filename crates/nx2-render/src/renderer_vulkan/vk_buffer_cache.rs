@@ -2761,8 +2761,10 @@ impl Runtime<'_> {
         slot_buffers: &SlotVector<Buffer>,
         bindings: &mut HostBindings,
     ) {
-        let mut buffer_handles = Vec::with_capacity(bindings.buffers.len());
-        for i in 0..bindings.buffers.len() {
+        let len = bindings.len;
+        let mut buffer_handles =
+            [vk::Buffer::null(); crate::buffer_cache::buffer_cache_base::NUM_VERTEX_BUFFERS as usize];
+        for i in 0..len {
             let buffer = &slot_buffers[bindings.buffers[i]];
             let mut handle = buffer.handle();
             if handle == vk::Buffer::null() {
@@ -2773,7 +2775,7 @@ impl Runtime<'_> {
                     handle = *self.null_buffer;
                 }
             }
-            buffer_handles.push(handle);
+            buffer_handles[i] = handle;
             let binding = bindings.min_index + i as u32;
             if handle != vk::Buffer::null()
                 && self.is_vertex_repacked(binding)
@@ -2810,9 +2812,9 @@ impl Runtime<'_> {
             self.scheduler.as_deref_mut(),
             bindings.min_index,
             &buffer_handles[..binding_count],
-            &bindings.offsets,
-            &bindings.sizes,
-            &bindings.strides,
+            &bindings.offsets[..len],
+            &bindings.sizes[..len],
+            &bindings.strides[..len],
             extended,
         );
     }
@@ -2854,8 +2856,10 @@ impl Runtime<'_> {
             // Already logged in the rasterizer
             return;
         }
-        let mut buffer_handles = Vec::with_capacity(bindings.buffers.len());
-        for i in 0..bindings.buffers.len() {
+        let len = bindings.len;
+        let mut buffer_handles =
+            [vk::Buffer::null(); crate::buffer_cache::buffer_cache_base::NUM_VERTEX_BUFFERS as usize];
+        for i in 0..len {
             let mut handle = slot_buffers[bindings.buffers[i]].handle();
             if handle == vk::Buffer::null() {
                 self.reserve_null_buffer();
@@ -2863,14 +2867,14 @@ impl Runtime<'_> {
                 bindings.offsets[i] = 0;
                 bindings.sizes[i] = 0;
             }
-            buffer_handles.push(handle);
+            buffer_handles[i] = handle;
         }
         self.this.arena.bind_transform_feedback(
             self.scheduler.as_deref_mut(),
             0,
-            &buffer_handles,
-            &bindings.offsets,
-            &bindings.sizes,
+            &buffer_handles[..len],
+            &bindings.offsets[..len],
+            &bindings.sizes[..len],
         );
     }
 

@@ -3185,16 +3185,13 @@ impl BufferCache {
             let buffer = &mut self.slot_buffers[buffer_id];
             let offset = u64::from(buffer.offset(device_addr));
             buffer.mark_usage(runtime, offset, u64::from(size));
-            if !bindings.buffers.is_empty() && index != last_index.wrapping_add(1) {
+            if !bindings.is_empty() && index != last_index.wrapping_add(1) {
                 self.flush_vertex_bindings(runtime, &mut bindings);
             }
-            if bindings.buffers.is_empty() {
+            if bindings.is_empty() {
                 bindings.min_index = index;
             }
-            bindings.buffers.push(buffer_id);
-            bindings.offsets.push(offset);
-            bindings.sizes.push(u64::from(size));
-            bindings.strides.push(u64::from(stride));
+            bindings.push_vertex(buffer_id, offset, u64::from(size), u64::from(stride));
             last_index = index;
         }
         self.flush_vertex_bindings(runtime, &mut bindings);
@@ -3213,12 +3210,12 @@ impl BufferCache {
     }
 
     fn flush_vertex_bindings(&self, runtime: &mut Runtime<'_>, bindings: &mut HostBindings) {
-        if bindings.buffers.is_empty() {
+        if bindings.is_empty() {
             return;
         }
-        bindings.max_index = bindings.min_index + bindings.buffers.len() as u32;
+        bindings.max_index = bindings.min_index + bindings.len as u32;
         runtime.bind_vertex_buffers(&self.slot_buffers, bindings);
-        *bindings = HostBindings::default();
+        bindings.clear();
     }
 
     fn bind_host_draw_indirect_buffers(&mut self, runtime: &mut Runtime<'_>) {
@@ -3275,9 +3272,7 @@ impl BufferCache {
                 host_buffer = buffer_id;
             }
 
-            host_bindings.buffers.push(host_buffer);
-            host_bindings.offsets.push(offset);
-            host_bindings.sizes.push(size);
+            host_bindings.push_tfb(host_buffer, offset, size);
         }
         runtime.bind_transform_feedback_buffers(&self.slot_buffers, &mut host_bindings);
     }

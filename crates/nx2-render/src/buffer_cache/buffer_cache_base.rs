@@ -148,24 +148,60 @@ pub const NULL_BINDING: Binding = Binding {
 
 /// The buffers are the ids of what the C++ points to.
 pub struct HostBindings {
-    pub buffers: Vec<BufferId>,
-    pub offsets: Vec<u64>,
-    pub sizes: Vec<u64>,
-    pub strides: Vec<u64>,
+    pub buffers: [BufferId; NUM_VERTEX_BUFFERS as usize],
+    pub offsets: [u64; NUM_VERTEX_BUFFERS as usize],
+    pub sizes: [u64; NUM_VERTEX_BUFFERS as usize],
+    pub strides: [u64; NUM_VERTEX_BUFFERS as usize],
+    pub len: usize,
     pub min_index: u32,
     pub max_index: u32,
 }
 
 impl Default for HostBindings {
+    #[inline]
     fn default() -> Self {
         Self {
-            buffers: Vec::new(),
-            offsets: Vec::new(),
-            sizes: Vec::new(),
-            strides: Vec::new(),
+            buffers: [NULL_BUFFER_ID; NUM_VERTEX_BUFFERS as usize],
+            offsets: [0; NUM_VERTEX_BUFFERS as usize],
+            sizes: [0; NUM_VERTEX_BUFFERS as usize],
+            strides: [0; NUM_VERTEX_BUFFERS as usize],
+            len: 0,
             min_index: NUM_VERTEX_BUFFERS,
             max_index: 0,
         }
+    }
+}
+
+impl HostBindings {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.min_index = NUM_VERTEX_BUFFERS;
+        self.max_index = 0;
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn push_vertex(&mut self, buffer: BufferId, offset: u64, size: u64, stride: u64) {
+        let i = self.len;
+        self.buffers[i] = buffer;
+        self.offsets[i] = offset;
+        self.sizes[i] = size;
+        self.strides[i] = stride;
+        self.len = i + 1;
+    }
+
+    #[inline]
+    pub fn push_tfb(&mut self, buffer: BufferId, offset: u64, size: u64) {
+        let i = self.len;
+        self.buffers[i] = buffer;
+        self.offsets[i] = offset;
+        self.sizes[i] = size;
+        self.len = i + 1;
     }
 }
 

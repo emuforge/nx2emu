@@ -11,7 +11,7 @@
 //! SPDX-License-Identifier: GPL-2.0-or-later
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering, fence};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 use nx2_gpu::device_ranges::{DEVICE_SPACE, DeviceMemory, DeviceRanges};
 use nx2_mem::{PhysicalMemory, Pod};
@@ -37,6 +37,8 @@ pub struct MaxwellDeviceMemoryManager {
     ram_size: u64,
     /// The counts of all pages of the device's address space.
     cached_pages: Arc<[AtomicU8]>,
+    /// Incremented whenever any page's cached refcount transitions to `0`.
+    uncached_serial: AtomicU64,
 }
 
 // SAFETY: `ram_base` points into `memory.physical`'s immutable backing mapping, which stays
@@ -66,7 +68,14 @@ impl MaxwellDeviceMemoryManager {
             ram_base,
             ram_size,
             cached_pages: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+            uncached_serial: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn uncached_serial(&self) -> u64 {
+        self.uncached_serial.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -382,6 +391,9 @@ impl DeviceTracker for MaxwellDeviceMemoryManager {
             prev_page_end = page_end;
         }
         release_pending(cache_begin, &mut cache_bytes);
+        if delta < 0 && watch_changed {
+            self.uncached_serial.fetch_add(1, Ordering::Release);
+        }
         if mem_change {
             nx2_fast_draw::end_memory_change(watch_changed);
         }

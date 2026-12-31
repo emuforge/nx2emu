@@ -41,11 +41,23 @@ pub const WATCH_MASK: KeyMaskArray = {
         }
     }
     unwatch(&mut mask, reg_index::UPLOAD, 14);
+    unwatch(&mut mask, reg_index::INLINE_DRAW, size_of::<maxwell_3d::InlineDraw>() / size_of::<u32>());
     unwatch(&mut mask, reg_index::SYNC_INFO, 1);
+    // MME DMA address/RAM/triggers (`macro_engine.rs` only, inside `TransformFeedback::_pad0`).
+    unwatch(&mut mask, 0x154, 9);
+    // Native C597/C797 vertex stream byte counts (`BufferCache` only, inside `TransformFeedback::_pad0`).
+    unwatch(&mut mask, 0x600 / 4, NUM_VERTEX_ARRAYS * 2);
     unwatch(&mut mask, 0x3e0, 1);
     unwatch(&mut mask, reg_index::VERTEX_BUFFER, size_of::<VertexBuffer>() / size_of::<u32>());
+    unwatch(&mut mask, reg_index::VERTEX_ID_BASE, 1);
+    unwatch(&mut mask, reg_index::GLOBAL_BASE_VERTEX_INDEX, 1);
+    unwatch(&mut mask, reg_index::GLOBAL_BASE_INSTANCE_INDEX, 1);
     unwatch(&mut mask, reg_index::CLEAR_REPORT_VALUE, 1);
+    unwatch(&mut mask, reg_index::RENDER_ENABLE, 3);
     unwatch(&mut mask, reg_index::INDEX_BUFFER, size_of::<IndexBuffer>() / size_of::<u32>());
+    unwatch(&mut mask, reg_index::DRAW, size_of::<maxwell_3d::Draw>() / size_of::<u32>());
+    unwatch(&mut mask, reg_index::DRAW_AUTO_STRIDE, 1);
+    unwatch(&mut mask, reg_index::DRAW_AUTO_BYTE_COUNT, 1);
     unwatch(&mut mask, reg_index::REPORT_SEMAPHORE, 4);
     // `GPURender` reads `vertex_streams[i].raw` (stride/enable) and `.frequency`, never the
     // GPU buffer start/limit addresses already resolved by `BufferCache` on `draws`.
@@ -103,17 +115,10 @@ pub const FORWARDED: Flags = {
     flags
 };
 
-/// Registers that HLE draw macros may store without `process_dirty_registers`: compared on each
-/// packet instead of noted.
-const HLE_WORDS: [u32; 7] = [
-    reg_index::VERTEX_ID_BASE as u32,
-    reg_index::GLOBAL_BASE_VERTEX_INDEX as u32,
-    reg_index::GLOBAL_BASE_INSTANCE_INDEX as u32,
-    reg_index::CLEAR_SURFACE as u32,
-    (reg_index::DRAW + 1) as u32,
-    reg_index::DRAW_AUTO_STRIDE as u32,
-    reg_index::DRAW_AUTO_BYTE_COUNT as u32,
-];
+/// Registers that HLE draw/clear macros may store without `process_dirty_registers`: compared on
+/// each packet instead of noted. All draw-parameter registers (`VERTEX_ID_BASE`, `GLOBAL_BASE_*`,
+/// `DRAW`, `DRAW_AUTO_*`) are unwatched because their values are carried in [`DrawValues`].
+const HLE_WORDS: [u32; 1] = [reg_index::CLEAR_SURFACE as u32];
 
 /// Whether register `index` is watched by the render view.
 #[must_use]

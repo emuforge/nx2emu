@@ -1795,9 +1795,9 @@ struct DirectHandleMemo {
     channel_id: usize,
     map_serial: u64,
     direct_clear_serial: u64,
-    gpu_serial: u64,
-    ext_cpu_serial: u64,
-    tracked_write_serial: u64,
+    gpu_written_gen: u64,
+    engine_written_gen: u64,
+    uncached_serial: u64,
     count: u8,
     slots: [(u8, u8, bool, GPUVAddr, u32); 4],
     root_stage_mask: u8,
@@ -2235,6 +2235,9 @@ impl GraphicsBackSpec {
                 }
                 if can_defer_handles {
                     let direct_clear_serial = buffer_cache.deferred_direct_pages.clear_serial();
+                    let gpu_written_gen = crate::buffer_cache::nx2::nx2_gpu_written_generation();
+                    let engine_written_gen = buffer_cache.engine_written_pages.generation();
+                    let uncached_serial = buffer_cache.device_memory().uncached_serial();
                     let dm = &caches.direct_handles;
                     let direct_memo_hit = dm.valid
                         && !has_owed
@@ -2244,9 +2247,9 @@ impl GraphicsBackSpec {
                         && dm.channel_id == channel_id
                         && dm.map_serial == map_serial
                         && dm.direct_clear_serial == direct_clear_serial
-                        && dm.gpu_serial == gpu_serial
-                        && dm.ext_cpu_serial == ext_cpu_serial
-                        && dm.tracked_write_serial == tracked_write_serial
+                        && dm.gpu_written_gen == gpu_written_gen
+                        && dm.engine_written_gen == engine_written_gen
+                        && dm.uncached_serial == uncached_serial
                         && (dm.root_stage_mask == 0 || {
                             let mut rmask = dm.root_stage_mask;
                             let mut ok = true;
@@ -2687,9 +2690,9 @@ impl GraphicsBackSpec {
                                 channel_id,
                                 map_serial,
                                 direct_clear_serial,
-                                gpu_serial,
-                                ext_cpu_serial,
-                                tracked_write_serial,
+                                gpu_written_gen,
+                                engine_written_gen,
+                                uncached_serial,
                                 count: memo_count as u8,
                                 slots: memo_slots,
                                 root_stage_mask,
