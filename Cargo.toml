@@ -6,7 +6,7 @@ members = ["crates/*", "apps/*"]
 exclude = ["extras"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"
@@ -32,10 +32,3 @@ debug = "line-tables-only"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
-
-[patch."https://github.com/emuforge/forge"]
-forge-app = { path = "../forge/crates/forge-app" }
-forge-c = { path = "../forge/crates/forge-c" }
-forge-lab = { path = "../forge" }
-forge-libretro = { path = "../forge/crates/forge-libretro" }
-forge-menu = { path = "../forge/crates/forge-menu" }

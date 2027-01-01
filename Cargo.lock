@@ -738,6 +738,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 [[package]]
 name = "forge-app"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "ab_glyph",
  "android-activity",
@@ -780,6 +781,7 @@ dependencies = [
 [[package]]
 name = "forge-c"
 version = "0.2.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -793,6 +795,7 @@ dependencies = [
 [[package]]
 name = "forge-disc"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "chd",
  "crc32fast",
@@ -803,6 +806,7 @@ dependencies = [
 [[package]]
 name = "forge-gpu-picture"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "ash",
 ]
@@ -810,6 +814,7 @@ dependencies = [
 [[package]]
 name = "forge-lab"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "serde",
  "serde_json",
@@ -819,6 +824,7 @@ dependencies = [
 [[package]]
 name = "forge-libretro"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "forge-app",
  "forge-disc",
@@ -831,10 +837,12 @@ dependencies = [
 [[package]]
 name = "forge-menu"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 
 [[package]]
 name = "forge-pulse"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "log",
  "pulseaudio",
@@ -843,10 +851,12 @@ dependencies = [
 [[package]]
 name = "forge-state"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 
 [[package]]
 name = "forge-zip"
 version = "0.1.0"
+source = "git+https://github.com/emuforge/forge?rev=2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff#2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -1596,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx2-mem",
  "nx2-types",
@@ -1604,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx2-cpu",
  "nx2-formats",
@@ -1620,7 +1630,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-cpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx2-mem",
  "nx2-types",
@@ -1628,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crc32c",
  "lz4_flex",
@@ -1638,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-gpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "nx2-jit",
@@ -1650,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-jit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nx2-core",
@@ -1661,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "nx2-cpu",
@@ -1672,7 +1682,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-mem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "libc",
@@ -1681,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "nx2-gpu",
@@ -1692,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-services"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx2-audio",
  "nx2-formats",
@@ -1706,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-shader"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx2-gpu",
  "nx2-mem",
@@ -1715,18 +1725,18 @@ dependencies = [
 
 [[package]]
 name = "nx2-shader-recompiler"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "nx2-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustix 1.1.7",
 ]
 
 [[package]]
 name = "nx2-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glycin-ng-rav1d",
  "rusty_h264-decoder",
@@ -1735,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "nx2-vk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ash",
  "nx2-gpu",
@@ -1749,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "nx2emu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "forge-app",
  "forge-c",
@@ -1759,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "nx2emu-dev"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nx2-core",
  "nx2-gpu",
@@ -1771,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "nx2emu-lab"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "forge-lab",
  "jpeg-encoder",
@@ -1782,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "nx2emu-libretro"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "forge-app",
  "forge-c",

@@ -5,6 +5,46 @@ Release notes for versioned releases of nx2emu, newest first. Update this page o
 Per-game test outcomes live in the
 [compatibility database](https://emuforge.org/emulators/nx2emu/compatibility/), never here.
 
+## 0.1.1 - Immediate startup window, shader cache progress, and GPU optimizations
+
+Maintenance and usability release on top of the `0.1.0` alpha baseline. Opens the player window
+immediately with live pre-game status and shader cache progress, and rolls up shader recompiler,
+container, and Vulkan renderer optimizations.
+
+### Pre-game startup screen and shader cache progress
+
+- **Immediate window launch (`nx2-core`, `apps/nx2emu`):** `Live::start_async` runs Vulkan device
+  initialization, disk shader cache loading, and game loading on the worker thread so the window
+  opens right after reading the container header instead of appearing hung while shaders pre-cache.
+- **Expanded pre-game progress screen (`apps/nx2emu`, `nx2-render`):** Displays the active startup
+  step, a determinate progress bar with pipeline counts and percentage while updating or building
+  cached shaders, an animated progress bar for non-counted stages, elapsed time, and a 4-step
+  milestone checklist showing the detected Vulkan GPU. Closing the window during shader
+  pre-caching cancels queued shader jobs cleanly.
+- **Live runtime shader counts and clean loading frames (`nx2-render`, `forge-app`):** Wires
+  `ShaderNotify` into `Pictures::making()` for live runtime shader counts and implements
+  `forge-app`'s `Console::loading()` so pre-game frames do not skew FPS titles or `--frames`
+  counts.
+
+### Shader recompiler, formats, and Vulkan GPU performance
+
+- **Ampere lowering and SPIR-V codegen (`nx2-shader-recompiler`):** Adds lowering for uniform
+  `ISETP.EX`, `SHF.R.U64`, and `0x980` generic loads; inlines CFG edges, skips empty shared-order
+  passes, and emits SPIR-V `DontInline` hints for better driver compilation behavior.
+- **Multi-program `.nup` container support (`nx2-formats`):** Resolves base `.nup` sibling RomFS
+  trees cleanly across layered containers.
+- **Vulkan renderer and GPU hot-path optimizations (`nx2-gpu`, `nx2-render`):** Caches four-part
+  mesh graphics pipeline libraries (GPL), adds zero-lend `rt_history`, caps cold pipeline waits,
+  adds `remap_serial`, double `stage_addr_cache`, fast QMD mapping, and pre-lend GOB guards, and
+  preserves tracked-clean UBO keeps with L2-hot inline ring rewind, lock-free pending query
+  reports, fast bitmap marks, and AVX2 bank hashing.
+- **`forge` runtime update (`2438b20`):** Updates `forge-app`, `forge-c`, `forge-libretro`,
+  `forge-menu`, and `forge-lab` to `2438b20` (reusing gamepads across sessions, releasing shared
+  GPU buffers cleanly on exit, and `Console::loading()` support).
+
+See [Using nx2emu](using.md), [Performance](performance.md), [Releasing](releasing.md), and the
+[compatibility database](https://emuforge.org/emulators/nx2emu/compatibility/).
+
 ## 0.1.0 - Alpha baseline
 
 First tagged alpha baseline release of nx2emu, a `GPL-3.0-or-later` Nintendo Switch 2 emulator

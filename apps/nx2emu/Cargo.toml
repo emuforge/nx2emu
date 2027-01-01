@@ -17,9 +17,9 @@ activity = []
 [dependencies]
 nx2-core = { path = "../../crates/nx2-core" }
 # MPL-2.0. The app: window, menu, keys, gamepads, sound, slots and screenshots, at one commit.
-forge-app = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
-forge-c = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
-forge-menu = { git = "https://github.com/emuforge/forge", rev = "33bd5a57d62f05f54b1b2bb4fcf227d4aa98e0d8" }
+forge-app = { git = "https://github.com/emuforge/forge", rev = "2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff" }
+forge-menu = { git = "https://github.com/emuforge/forge", rev = "2438b20f3987ca3fbd9b3e327d35fb3fd932c9ff" }
 
 [lints]
 workspace = true
