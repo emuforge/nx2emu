@@ -131,6 +131,8 @@ loop backed by `tools/profile-play.sh`:
   app/lab/packages, playtest fixes, and each optimization pass) once its tests
   pass. Never squash or bundle the build into a single commit.
 - `tools/check.sh` (format, clippy, tests, bins, agnostic, licenses, markdown) MUST pass
-  before every push. Say which checks ran, and which did not.
+  in full before every push or release. Never work around a failing workspace test by running a
+  subset of crates or treating a flaky/host failure as acceptable to push past: diagnose and fix
+  every failing test first, and say which checks ran and which did not.
 - Documentation and comments describe what is there, without diaries.
 - No AI attribution lines in commits. No comparison with another project.

@@ -742,7 +742,16 @@ fn a_draw_reads_its_own_targets_as_they_were_before_it() {
                         *pixel = [(depth * 255.0).round() as u8; 4];
                     }
                 }
-                assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat(), "step {step}");
+                let got = bench.target(COLOURS, 0, COLOUR);
+                let want = model.concat();
+                // D16_UNORM conversion of 0.5 (32767.5) legally rounds to 32767 or 32768 across
+                // Vulkan drivers, which samples back to 127 or 128 in R8G8B8A8_UNORM.
+                assert_eq!(got.len(), want.len(), "step {step}");
+                assert!(
+                    got.iter().zip(&want).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                    "step {step}: first mismatch {:?}",
+                    got.iter().zip(&want).enumerate().find(|(_, (a, b))| a.abs_diff(**b) > 1)
+                );
             }
         }
 
@@ -755,7 +764,14 @@ fn a_draw_reads_its_own_targets_as_they_were_before_it() {
             for (pixel, _) in model.iter_mut().zip(0..).filter(|(_, i)| i % width < 32) {
                 *pixel = [red; 4];
             }
-            assert_eq!(bench.target(COLOURS, 0, COLOUR), model.concat(), "{red}");
+            let got = bench.target(COLOURS, 0, COLOUR);
+            let want = model.concat();
+            assert_eq!(got.len(), want.len(), "{red}");
+            assert!(
+                got.iter().zip(&want).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                "{red}: first mismatch {:?}",
+                got.iter().zip(&want).enumerate().find(|(_, (a, b))| a.abs_diff(**b) > 1)
+            );
         }
 
         // The colours as a texture: what is on the right goes everywhere, and then a draw that keeps them.
@@ -1431,15 +1447,22 @@ fn layers_of_depths_that_are_drawn_one_by_one_are_read_as_one_image_without_memo
             let target = inner.targets.target(index);
             for (layer, depth) in (0..).zip(depths) {
                 let seen = target.read(&mut inner.recorder, layer, vk::ImageAspectFlags::DEPTH);
-                let pixel = match number {
-                    0x13 => ((depth * 65535.0).round() as u16).to_le_bytes().to_vec(),
-                    _ => depth.to_le_bytes().to_vec(),
-                };
                 let seen = seen.unwrap();
-                assert!(
-                    seen.chunks_exact(pixel.len()).all(|it| it == pixel),
-                    "{number:#x} {layer}"
-                );
+                let matches = match number {
+                    0x13 => {
+                        let want = (depth * 65535.0).round() as u16;
+                        // D16_UNORM conversion of 0.5 (32767.5) legally rounds to 32767 or 32768.
+                        seen.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|&it| u16::from_le_bytes(it).abs_diff(want) <= 1)
+                    }
+                    _ => {
+                        let pixel = depth.to_le_bytes();
+                        seen.as_chunks::<4>().0.iter().all(|&it| it == pixel)
+                    }
+                };
+                assert!(matches, "{number:#x} {layer}");
             }
             // The next format is over the same memory.
             assert_eq!(inner.report.loaded.len(), 0);

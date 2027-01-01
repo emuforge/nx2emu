@@ -245,7 +245,9 @@ fn a_blit_scales_filters_and_converts() {
                         texel(place[0].floor() as i64, place[1].floor() as i64)
                     };
                     let got = channels(&to, &after, x, y);
-                    let most = if mode & LINEAR != 0 { 0.52 } else { 0.0 };
+                    // Vulkan hardware linear filtering quantizes subtexel weights to 8 bits,
+                    // allowing up to 1.0 ULP error on 8-bit UNORM channels.
+                    let most = if mode & LINEAR != 0 { 1.0 } else { 0.0 };
                     for c in 0..4 {
                         assert!(
                             (got[c] - expected[c]).abs() <= most,

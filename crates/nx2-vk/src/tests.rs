@@ -160,6 +160,10 @@ fn each_card(expected: &[&str], test: impl Fn(&mut Bench)) {
 }
 
 fn each_card_with(options: &Options, expected: &[&str], test: impl Fn(&mut Bench)) {
+    // Serialize Vulkan device creation across test threads so parallel test runs do not exhaust
+    // driver context limits when opening validation-layer devices on real GPUs.
+    static CARD_LOCK: Mutex<()> = Mutex::new(());
+    let _serial = CARD_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let none = Options {
         card: Some("no card has this name".to_owned()),
         validation: true,
