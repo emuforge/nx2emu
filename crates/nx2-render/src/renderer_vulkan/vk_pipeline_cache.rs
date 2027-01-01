@@ -126,7 +126,7 @@ use crate::shader_cache::shader_cache_v2::records::{
 };
 use crate::shader_cache::shader_jobs::{
     ShaderJob, ShaderJobConfig, ShaderJobHandle, ShaderJobPriority, ShaderJobScheduler,
-    default_shader_job_budget, parallel_for, total_physical_memory,
+    ShaderJobStatus, default_shader_job_budget, parallel_for, total_physical_memory,
 };
 use crate::shader_cache::shader_notify::ShaderNotify;
 use crate::shader_cache::shader_stage_translation::{
@@ -5848,10 +5848,21 @@ impl PipelineCache {
 
     fn drain_async_runtime_builds(&mut self) {
         self.base.clear_async_translation_callbacks();
-        for (_, entry) in std::mem::take(&mut self.async_runtime_builds) {
-            self.shared.shader_jobs.run_or_wait(&entry.job);
-            // No command buffer has a pipeline that is thrown away here, so it is free at any tick.
-            self.harvest_async_runtime_build(entry, 0);
+        let entries = std::mem::take(&mut self.async_runtime_builds);
+        // Cancel queued stages before waiting so shutdown does not compile unstarted shaders.
+        for entry in entries.values() {
+            self.shared.shader_jobs.cancel(&entry.job);
+        }
+        for (_, entry) in entries {
+            entry.job.wait();
+            if entry.job.status() == ShaderJobStatus::Done {
+                // No command buffer has a pipeline that is thrown away here, so it is free at any tick.
+                self.harvest_async_runtime_build(entry, 0);
+            } else if let Some(mut environments) = lock(&entry.result).environments.take() {
+                for env in environments.envs.iter_mut().flatten() {
+                    env.release_detached_snapshots();
+                }
+            }
         }
         self.pending_async_snapshot_bytes = 0;
     }

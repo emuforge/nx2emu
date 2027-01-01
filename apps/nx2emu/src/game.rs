@@ -355,7 +355,8 @@ impl Console for Game {
                 self.dmabuf_in_flight.clear();
             }
         }
-        // It is turned on again next, and the card has no room for two.
+        // Wait for clean teardown so Vulkan VRAM and guest memory are freed before returning to
+        // the host library or starting another game (the card has no room for two).
         if let Some(mut live) = self.live.take() {
             live.turn_off(Duration::from_secs(10));
         }
@@ -468,6 +469,12 @@ impl Console for Game {
     fn battery(&self) -> Option<&[u8]> {
         // Saved games are files in the data folder.
         None
+    }
+}
+
+impl Drop for Game {
+    fn drop(&mut self) {
+        self.turn_off();
     }
 }
 

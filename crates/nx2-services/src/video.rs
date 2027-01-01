@@ -746,6 +746,20 @@ impl VideoDecoder {
         (words[6], words[7], words[8]) = (time as u32, (time >> 32) as u32, end.into());
         words.into_iter().fold(Out::new(), Out::u32).reply()
     }
+    fn stop_thread(&self) {
+        {
+            let state = &mut *lock(&self.shared.state);
+            (state.closed, state.running, state.event) = (true, false, None);
+            self.shared.count_all(state);
+        }
+        self.shared.news.notify_all();
+    }
+}
+
+impl Drop for VideoDecoder {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
 }
 
 impl Interface for VideoDecoder {
@@ -769,12 +783,7 @@ impl Interface for VideoDecoder {
         real(400, "SubmitInputBufferWithInfo", 12, 8, Self::submit),
     ];
     fn close(&mut self, kernel: &mut dyn KernelCalls) {
-        {
-            let state = &mut *lock(&self.shared.state);
-            (state.closed, state.running, state.event) = (true, false, None);
-            self.shared.count_all(state);
-        }
-        self.shared.news.notify_one();
+        self.stop_thread();
         if let Some(event) = self.event.take() {
             kernel.close_event(event);
         }
@@ -1087,5 +1096,52 @@ mod tests {
         s.until(next);
         // 33ms and 66ms were overtaken by 99ms (<= 105ms due), so 99ms is delivered next.
         assert_eq!(s.output(), Some((1, 99, false)));
+    }
+
+    #[test]
+    fn dropping_a_video_decoder_without_closing_stops_its_thread() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct LiveCount(Arc<AtomicUsize>);
+        impl Decoder for LiveCount {
+            fn decode(&mut self, _: &[u8]) -> Result<Vec<Picture>, String> {
+                Ok(Vec::new())
+            }
+            fn reset(&mut self) {}
+        }
+        impl Drop for LiveCount {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        let mut kernel = FakeKernel::new();
+        let gpu = Arc::new(FakeGpu::default());
+        let live = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&live);
+        let mut graphics = Graphics::in_dock(gpu);
+        graphics.decoders = Arc::new(move |name, _, _| {
+            (name == "video/vp9").then(|| {
+                count.fetch_add(1, Ordering::AcqRel);
+                Box::new(LiveCount(Arc::clone(&count))) as _
+            })
+        });
+        let mut server = Probe::new(GraphicsServer::new(graphics)).tipc();
+        let mut video: Probe<VideoServer> = server.hands(&mut kernel, 902, &[]).tipc();
+        let mut decoder: Probe<VideoDecoder> = video.hands(&mut kernel, 1, &bytes(&[0; 4])).tipc();
+        kernel.space.copy_in(VAddr(AT + 0x7000), b"video/vp9\0").expect("mapped");
+        let name = [buffer(0x7000, 10, In, false)];
+        decoder.gives_with(&mut kernel, 101, &bytes(&[4, 4, 60, 0]), &name, &[]);
+        assert_eq!(live.load(Ordering::Acquire), 1, "video thread should hold the live decoder");
+
+        drop(decoder);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while live.load(Ordering::Acquire) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "video decoder thread stayed alive after VideoDecoder was dropped without close()"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

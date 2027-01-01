@@ -293,7 +293,7 @@ impl Live {
 
     fn wish(&self, new: Wish) {
         let mut wish = lock(&self.shared.wish);
-        if *wish != new {
+        if *wish != Wish::End && *wish != new {
             *wish = new;
             self.shared.stop.store(new != Wish::Run, Ordering::Relaxed);
             self.shared.changed.notify_all();
@@ -475,11 +475,64 @@ impl Live {
     }
 }
 
+/// How long [`Live::drop`] waits for the `machine` thread (including Vulkan teardown and shader
+/// cache flushing) to exit cleanly before detaching as a last-resort safeguard against a hung
+/// graphics driver.
+const DROP_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl Drop for Live {
-    /// Turns the console off, and waits a second for that at most.
+    /// Turns the console off and waits for the `machine` thread to finish tearing down.
     fn drop(&mut self) {
-        if !self.turn_off(Duration::from_secs(1)) {
+        if !self.turn_off(DROP_TIMEOUT) {
+            eprintln!(
+                "nx2emu: machine thread did not stop within {} s during drop",
+                DROP_TIMEOUT.as_secs()
+            );
             self.machine = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_live_waits_past_one_second_for_the_machine_thread_to_finish() {
+        let shared = Arc::new(Common::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        let of_thread = Arc::clone(&shared);
+        let thread_finished = Arc::clone(&finished);
+        let handle = std::thread::Builder::new()
+            .name("machine-test".into())
+            .spawn(move || {
+                let mut wish = lock(&of_thread.wish);
+                while *wish != Wish::End {
+                    wish = of_thread.changed.wait(wish).unwrap_or_else(PoisonError::into_inner);
+                }
+                drop(wish);
+                // Simulate Vulkan teardown and shader cache flush exceeding the old 1 s timeout.
+                std::thread::sleep(Duration::from_millis(1200));
+                thread_finished.store(true, Ordering::Release);
+            })
+            .expect("test thread spawns");
+
+        let live = Live { shared, machine: Some(handle) };
+        drop(live);
+        assert!(
+            finished.load(Ordering::Acquire),
+            "Live::drop must wait for machine teardown instead of detaching after 1 second"
+        );
+    }
+
+    #[test]
+    fn a_late_run_call_does_not_undo_turn_off() {
+        let shared = Arc::new(Common::default());
+        let live = Live { shared: Arc::clone(&shared), machine: None };
+        live.wish(Wish::End);
+        live.run(true);
+        live.run(false);
+        assert!(*lock(&shared.wish) == Wish::End);
+        assert!(shared.stop.load(Ordering::Relaxed));
     }
 }
