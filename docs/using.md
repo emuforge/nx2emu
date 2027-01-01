@@ -9,10 +9,12 @@ handling code. No console firmware, key file, or system font is needed.
 - **File picker:** start `nx2emu` with no game path.
 - **Command line:** `nx2emu path/to/game.nx [options]`
 
-Until the game's first frame arrives, the window displays the title name, elapsed seconds, and how
-many graphics programs have been compiled. When a shader pipeline blocks drawing for more than two
-seconds, a status line appears under the last picture. Compiled shaders and driver pipeline caches
-are saved in the data folder for subsequent starts.
+The window opens immediately after reading the container header and shows live pre-game startup
+progress while Vulkan initializes, the disk shader cache is read and built (with a progress bar and
+pipeline counts), and the game loads into memory. Until the game's first frame arrives, the window
+keeps showing the active startup step and elapsed time. When a shader pipeline blocks drawing for
+more than two seconds during gameplay, a status line appears under the last picture. Compiled
+shaders and driver pipeline caches are saved in the data folder for subsequent starts.
 
 | Option | Effect |
 |---|---|

@@ -133,9 +133,15 @@ impl Game {
         let times = std::env::var_os("NX2EMU_TIMES").map(|file| Times::new(Path::new(&file)));
         let times = times.transpose()?;
         let sound = Arc::<Sound>::default();
-        let cache = start.folder("programs")?.join(format!("{:016x}", title.program_id));
-        let live = Live::start(
-            &title,
+        let program_id = title.program_id;
+        let name = title.name.clone();
+        let version = match title.display_version.as_str() {
+            "" => title.version.to_string(),
+            version => version.to_owned(),
+        };
+        let cache = start.folder("programs")?.join(format!("{program_id:016x}"));
+        let live = Live::start_async(
+            title,
             nx2_core::Start {
                 saves: start.folder("saves")?,
                 card: Card { cache: Some(cache), ..Card::default() },
@@ -151,15 +157,11 @@ impl Game {
         plugged[0] = true;
         let mut last_pads = [None; PLAYERS];
         last_pads[0] = Some(hid::Pad::default());
-        let version = match title.display_version.as_str() {
-            "" => title.version.to_string(),
-            version => version.to_owned(),
-        };
-        let notice = Notice::new(&title.name);
+        let notice = Notice::new(&name);
         Ok(Box::new(Self {
             live: Some(live),
-            program_id: title.program_id,
-            name: title.name,
+            program_id,
+            name,
             version,
             plugged,
             last_pads,
@@ -182,12 +184,14 @@ impl Game {
         }
     }
 
-    /// Whether the window can take the renderer's buffers. A window is there from its first picture on.
+    /// Whether the window can take the renderer's buffers. Waits until asynchronous renderer
+    /// startup finishes so sharing is never latched off before Vulkan opens.
     #[cfg(unix)]
     fn shares(&mut self, screen: &Screen<'_>) -> bool {
         if self.sharing == Sharing::Unknown
             && let Some(window) = screen.sharing()
             && let Some(live) = &self.live
+            && live.has_renderer()
         {
             let same = live.uuids().is_some_and(|[device, driver]| window.accepts(device, driver));
             self.sharing = if same { Sharing::On } else { Sharing::Off };
@@ -197,10 +201,11 @@ impl Game {
         self.sharing == Sharing::On
     }
 
-    /// Without a picture of the game, says what the console does if the player has to wait.
+    /// Without a picture of the game, says what the console does while booting or compiling.
     fn notify(&mut self, screen: &mut Screen<'_>) {
+        let stage = self.live.as_ref().map(Live::boot_stage).unwrap_or_default();
         let (made, making) = self.live.as_ref().map(Live::making).unwrap_or_default();
-        if let Some((size, pixels)) = self.notice.look(made, making) {
+        if let Some((size, pixels)) = self.notice.look(&stage, made, making) {
             screen.pixels(size.0, size.1).copy_from_slice(pixels);
         }
     }
@@ -330,6 +335,9 @@ impl Console for Game {
     fn pace(&self) -> Pace {
         Pace::Own
     }
+    fn loading(&self) -> bool {
+        !self.notice.has_picture()
+    }
     fn run(&mut self, running: bool) {
         if let Some(live) = &self.live {
             live.run(running);
@@ -365,7 +373,7 @@ impl Console for Game {
             let next = plugged.then(|| pad(input));
             if self.last_pads[player] != next {
                 self.last_pads[player] = next;
-                live.pads().set(player, next);
+                live.set_pad(player, next);
             }
         }
         live.ended().map_or(Ok(()), Err)
@@ -375,6 +383,7 @@ impl Console for Game {
         if screen.accepts_dmabuf() {
             if self.dmabuf == DmabufMode::Unknown
                 && let Some(live) = &self.live
+                && live.has_renderer()
             {
                 let supported = live.supports_dmabuf();
                 self.dmabuf = if supported { DmabufMode::On } else { DmabufMode::Off };
