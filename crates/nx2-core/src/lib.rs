@@ -17,11 +17,11 @@ use nx2_cpu::Interpreter;
 use nx2_gpu::{DeviceRanges, Display, FrontEnd, GpuPort, NullRenderer, Renderer, SparseRegions};
 use nx2_kernel::{Config, Kernel, MEMORY_SIZE};
 use nx2_mem::PhysicalMemory;
-use nx2_render::VulkanRenderer;
+use nx2_render::{LoadCallbackStage, LoadEvent, VulkanRenderer};
 use nx2_services::{Console, Journal, Profile};
 use nx2_types::{COUNTER_HZ, Clock};
 
-pub use live::{Live, Start};
+pub use live::{BootStage, Live, Start};
 pub use nx2_formats::{OpenError, Title, open, verify};
 pub use nx2_gpu::DisplaySettings;
 pub use nx2_kernel::{CpuFactory, Stopped, Trace};
@@ -124,6 +124,18 @@ impl Drop for Temporary {
 impl Machine {
     /// Loads a game. Nothing runs yet.
     pub fn load(title: &Title, options: Options) -> Result<Self, String> {
+        Self::load_with_progress(title, options, &AtomicBool::new(false), &mut |_| {})
+    }
+
+    /// Loads a game like [`Machine::load`], reporting startup stages to `on_stage` and cancelling
+    /// shader cache builds early if `stop_loading` becomes `true`.
+    pub fn load_with_progress(
+        title: &Title,
+        options: Options,
+        stop_loading: &AtomicBool,
+        on_stage: &mut (dyn FnMut(BootStage) + Send),
+    ) -> Result<Self, String> {
+        on_stage(BootStage::Preparing);
         static MACHINES: AtomicU32 = AtomicU32::new(0);
         let number = MACHINES.fetch_add(1, Ordering::Relaxed);
         let name = format!("nx2emu-saves-{}-{number}", std::process::id());
@@ -135,22 +147,70 @@ impl Machine {
         let sparse_regions = Arc::<SparseRegions>::default();
         let device_ranges = Arc::new(DeviceRanges::new(memory.size()));
         let times = options.times;
+        let mut device_name = String::new();
         let renderer: Option<Box<dyn Renderer>> = match options.drawing {
             Drawing::End => None,
             Drawing::Count => {
                 Some(Box::new(NullRenderer::new(memory.clone(), drop).with_clock(clock.clone())))
             }
             Drawing::Card(mut card, watcher, log) => {
+                on_stage(BootStage::StartingGraphics);
                 card.settings = options.settings;
                 log(&format!("{:?}", card.settings));
+                let has_cache = card.cache.is_some();
                 let (regions, ranges) = (sparse_regions.clone(), device_ranges.clone());
                 let guest = memory.clone();
-                let renderer =
-                    VulkanRenderer::new(guest, &card, clock.clone(), log, regions, ranges)
-                        .map_err(|why| why.to_string())?;
+                let renderer = VulkanRenderer::new_with_progress(
+                    guest,
+                    &card,
+                    clock.clone(),
+                    log,
+                    regions,
+                    ranges,
+                    stop_loading,
+                    &mut |event| match event {
+                        LoadEvent::DeviceReady(name) => {
+                            device_name = name.clone();
+                            if has_cache {
+                                on_stage(BootStage::ReadingShaderCache { device: name });
+                            } else {
+                                on_stage(BootStage::LoadingGame { device: name });
+                            }
+                        }
+                        LoadEvent::DiskCache { stage, done, total } => match stage {
+                            LoadCallbackStage::Prepare if total > 0 => {
+                                on_stage(BootStage::UpdatingShaderCache {
+                                    device: device_name.clone(),
+                                    done,
+                                    total,
+                                });
+                            }
+                            LoadCallbackStage::Prepare => {
+                                on_stage(BootStage::ReadingShaderCache {
+                                    device: device_name.clone(),
+                                });
+                            }
+                            LoadCallbackStage::Build | LoadCallbackStage::Warm => {
+                                on_stage(BootStage::BuildingShaders {
+                                    device: device_name.clone(),
+                                    done,
+                                    total,
+                                });
+                            }
+                            LoadCallbackStage::Complete => {
+                                on_stage(BootStage::LoadingGame { device: device_name.clone() });
+                            }
+                        },
+                    },
+                )
+                .map_err(|why| why.to_string())?;
                 Some(Box::new(Watched::new(renderer, watcher, times.clone())))
             }
         };
+        if stop_loading.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        on_stage(BootStage::LoadingGame { device: device_name.clone() });
         let front = renderer.map(|renderer| {
             let (regions, ranges) = (sparse_regions.clone(), device_ranges.clone());
             Arc::new(FrontEnd::new(clock.clone(), memory.clone(), renderer, regions, ranges))
@@ -193,6 +253,7 @@ impl Machine {
             trace: options.trace,
         });
         kernel.load(title)?;
+        on_stage(BootStage::StartingGame { device: device_name });
         Ok(Self {
             kernel,
             time,

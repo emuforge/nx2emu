@@ -54,6 +54,12 @@ impl ShaderNotify {
         self.num_building.load(Ordering::Relaxed) - self.num_complete.load(Ordering::Relaxed)
     }
 
+    /// Total shader builds completed so far in this session.
+    #[must_use]
+    pub fn completed(&self) -> u64 {
+        self.num_complete.load(Ordering::Relaxed).max(0) as u64
+    }
+
     pub fn mark_shader_complete(&self) {
         self.num_complete.fetch_add(1, Ordering::SeqCst);
     }

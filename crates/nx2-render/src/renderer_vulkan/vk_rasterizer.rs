@@ -57,7 +57,7 @@ use crate::memory_manager::MemoryManager;
 use crate::page_filter::PageFilter;
 use crate::query_cache::types::{ComparisonMode, QueryPropertiesFlags, QueryType};
 use crate::rasterizer_interface::{
-    DiskResourceLoadCallback, Gpu, GpuWrittenList, Operation, OperationList, RasterizerDownloadArea,
+    Gpu, GpuWrittenList, LoadCallbackStage, Operation, OperationList, RasterizerDownloadArea,
 };
 use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::blit_image::BlitImageHelper;
@@ -10928,11 +10928,15 @@ impl RasterizerVulkan {
         })
     }
 
+    pub fn shader_notify(&self) -> Arc<crate::shader_cache::shader_notify::ShaderNotify> {
+        self.pipeline_cache.shader_notify()
+    }
+
     pub fn load_disk_resources(
         &mut self,
         title_id: u64,
         stop_loading: &AtomicBool,
-        callback: &mut DiskResourceLoadCallback,
+        callback: &mut dyn FnMut(LoadCallbackStage, usize, usize),
     ) {
         self.pipeline_cache.load_disk_resources(title_id, stop_loading, callback);
     }

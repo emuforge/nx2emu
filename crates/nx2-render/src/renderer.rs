@@ -48,7 +48,7 @@ use crate::framebuffer_config::{
 use crate::memory_manager::{MemoryManager, MemoryManagers};
 use crate::page_filter::{ActivePageFilter, PageFilter};
 use crate::rasterizer_interface::{
-    DiskResourceLoadCallback, Gpu, Operation, has_read_downloads, read_downloads_may_cover,
+    Gpu, LoadCallbackStage, Operation, has_read_downloads, read_downloads_may_cover,
 };
 use crate::renderer_vulkan::nx2_list_slots::ListSlotHolds;
 use crate::renderer_vulkan::renderer_vulkan_::RendererVulkan;
@@ -61,6 +61,23 @@ use crate::share::Dmabufs;
 use crate::share::{Pictures, Shares, Side};
 use crate::surface::android::PixelFormat;
 use crate::vulkan_common::vulkan_device::SHADER_DIR;
+
+/// Progress events emitted while [`VulkanRenderer::new_with_progress`] opens Vulkan and warms the
+/// disk shader cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadEvent {
+    /// A Vulkan graphics device was opened and selected.
+    DeviceReady(String),
+    /// Disk shader cache loading progressed through `stage` (`done` of `total`).
+    DiskCache {
+        /// Current disk cache stage.
+        stage: LoadCallbackStage,
+        /// Completed items in the current stage.
+        done: usize,
+        /// Total items in the current stage (0 when indeterminate).
+        total: usize,
+    },
+}
 
 /// How the renderer is started.
 #[derive(Clone, Debug, Default)]
@@ -512,6 +529,31 @@ impl VulkanRenderer {
         sparse_regions: Arc<SparseRegions>,
         device_ranges: Arc<DeviceRanges>,
     ) -> Result<Self, Error> {
+        Self::new_with_progress(
+            guest,
+            options,
+            clock,
+            log,
+            sparse_regions,
+            device_ranges,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+    }
+
+    /// Opens a card like [`VulkanRenderer::new`], reporting initialization and disk shader cache
+    /// progress to `on_progress` and cancelling disk shader cache builds if `stop_loading` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_progress(
+        guest: PhysicalMemory,
+        options: &Options,
+        clock: Arc<dyn Clock>,
+        log: Log,
+        sparse_regions: Arc<SparseRegions>,
+        device_ranges: Arc<DeviceRanges>,
+        stop_loading: &AtomicBool,
+        on_progress: &mut (dyn FnMut(LoadEvent) + Send),
+    ) -> Result<Self, Error> {
         if let Some(cache) = &options.cache
             && SHADER_DIR.get_or_init(|| cache.clone()) != cache
         {
@@ -528,18 +570,18 @@ impl VulkanRenderer {
             Arc::clone(&device_memory),
             Arc::clone(&sparse_regions),
         )?;
-        if options.cache.is_some() {
-            let mut callback: DiskResourceLoadCallback = Box::new(|_, _, _| {});
-            renderer.rasterizer.load_disk_resources(
-                TITLE_OF_CACHE,
-                &AtomicBool::new(false),
-                &mut callback,
-            );
+        on_progress(LoadEvent::DeviceReady(renderer.device.get_model_name().to_owned()));
+        if options.cache.is_some() && !stop_loading.load(Ordering::Relaxed) {
+            let mut forward = |stage, done, total| {
+                on_progress(LoadEvent::DiskCache { stage, done, total });
+            };
+            renderer.rasterizer.load_disk_resources(TITLE_OF_CACHE, stop_loading, &mut forward);
         }
         let master = Arc::clone(renderer.rasterizer.scheduler.get_master_semaphore());
         let side = Arc::new(Side::new(
             &renderer.device,
             renderer.rasterizer.scheduler.worker_state().submit_watch(),
+            renderer.rasterizer.shader_notify(),
             #[cfg(unix)]
             Arc::downgrade(&master),
         ));
@@ -2047,7 +2089,7 @@ impl Renderer for VulkanRenderer {
     }
 
     fn load_disk_resources(&mut self, title_id: u64) {
-        let mut callback: DiskResourceLoadCallback = Box::new(|_, _, _| {});
+        let mut callback = |_, _, _| {};
         self.inner().renderer.rasterizer.load_disk_resources(
             title_id,
             &AtomicBool::new(false),

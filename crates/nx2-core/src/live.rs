@@ -16,6 +16,65 @@ use crate::{
     hid,
 };
 
+/// What the console is doing before the game shows its first picture.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum BootStage {
+    /// Allocating console memory and preparing to start.
+    #[default]
+    Preparing,
+    /// Opening Vulkan and selecting a graphics card.
+    StartingGraphics,
+    /// Reading and checking the shader cache on disk.
+    ReadingShaderCache {
+        /// Graphics card name reported by Vulkan.
+        device: String,
+    },
+    /// Updating cached shaders recorded by an earlier build.
+    UpdatingShaderCache {
+        /// Graphics card name reported by Vulkan.
+        device: String,
+        /// Number of shader programs updated so far.
+        done: usize,
+        /// Total shader programs to update.
+        total: usize,
+    },
+    /// Building cached Vulkan shader pipelines before the game starts.
+    BuildingShaders {
+        /// Graphics card name reported by Vulkan.
+        device: String,
+        /// Number of cached pipelines built so far.
+        done: usize,
+        /// Total cached pipelines to build at boot.
+        total: usize,
+    },
+    /// Loading the game executables and filesystem into console memory.
+    LoadingGame {
+        /// Graphics card name reported by Vulkan, if a card is used.
+        device: String,
+    },
+    /// Guest CPU is running; waiting for the game to present its first picture.
+    StartingGame {
+        /// Graphics card name reported by Vulkan, if a card is used.
+        device: String,
+    },
+}
+
+impl BootStage {
+    /// Graphics card name once Vulkan has selected one.
+    #[must_use]
+    pub fn device(&self) -> Option<&str> {
+        let name = match self {
+            Self::Preparing | Self::StartingGraphics => return None,
+            Self::ReadingShaderCache { device }
+            | Self::UpdatingShaderCache { device, .. }
+            | Self::BuildingShaders { device, .. }
+            | Self::LoadingGame { device }
+            | Self::StartingGame { device } => device.as_str(),
+        };
+        (!name.is_empty()).then_some(name)
+    }
+}
+
 /// How a console is started.
 pub struct Start {
     /// The folder for saves.
@@ -28,26 +87,45 @@ pub struct Start {
     pub sound: Arc<dyn SoundOut>,
     /// Gets the times of the clock's start and of each picture.
     pub times: Option<Times>,
-    /// Called on a thread of the console when there is a new picture. It is short.
+    /// Called on a thread of the console when there is a new picture or startup progress. It is short.
     pub on_picture: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// The console. It is turned off when this goes. Nothing here waits long for the console.
 pub struct Live {
     shared: Arc<Common>,
+    machine: Option<JoinHandle<()>>,
+}
+
+/// Controls and settings updated before asynchronous boot finishes.
+#[derive(Default)]
+struct Pending {
+    pads: [Option<Option<hid::Pad>>; 8],
+    docked: Option<bool>,
+    fps_limit: Option<u32>,
+}
+
+/// Handles populated once [`Machine::load_with_progress`] completes.
+struct Ready {
     pads: hid::Pads,
     applet: Applet,
     display: Arc<Display>,
-    machine: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
 struct Common {
     /// Set to have the machine come back from the game.
     stop: AtomicBool,
+    /// Set on shutdown to cancel disk shader cache builds early.
+    cancel_load: AtomicBool,
+    /// True once [`Machine::load_with_progress`] has completed (successfully or with an error).
+    boot_done: AtomicBool,
+    stage: Mutex<BootStage>,
     wish: Mutex<Wish>,
     changed: Condvar,
     pictures: OnceLock<Pictures>,
+    ready: OnceLock<Ready>,
+    pending: Mutex<Pending>,
     /// There is a picture that nobody has read yet.
     new: AtomicBool,
     ended: Mutex<Option<String>>,
@@ -80,13 +158,65 @@ impl Watcher for Newest {
     }
 }
 
+/// Publishes `machine`'s live control handles and applies any changes queued while booting.
+fn attach_ready(shared: &Common, machine: &Machine) {
+    let pads = machine.pads().clone();
+    let applet = machine.applet().clone();
+    let display = machine.display().clone();
+    let pending = {
+        let mut guard = lock(&shared.pending);
+        let _ = shared.ready.set(Ready {
+            pads: pads.clone(),
+            applet: applet.clone(),
+            display: display.clone(),
+        });
+        std::mem::take(&mut *guard)
+    };
+    for (player, state) in pending.pads.into_iter().enumerate() {
+        if let Some(pad) = state {
+            pads.set(player, pad);
+        }
+    }
+    if let Some(docked) = pending.docked {
+        applet.set_docked(docked);
+    }
+    if let Some(fps_limit) = pending.fps_limit {
+        display.set(DisplaySettings { fps_limit, ..display.settings() });
+    }
+    shared.boot_done.store(true, Ordering::Release);
+}
+
+/// Runs the machine thread's pause/run/end loop.
+fn run_loop(shared: &Common, mut machine: Machine) {
+    loop {
+        let mut wish = lock(&shared.wish);
+        while *wish == Wish::Pause {
+            wish = shared.changed.wait(wish).unwrap_or_else(PoisonError::into_inner);
+        }
+        if *wish == Wish::End {
+            return;
+        }
+        // With the lock, so that a wish that comes now is not lost.
+        shared.stop.store(false, Ordering::Relaxed);
+        drop(wish);
+        if let Some(why) = machine.run(&shared.stop) {
+            *lock(&shared.ended) = Some(match why {
+                Stopped::Exited => "the game ended".to_owned(),
+                Stopped::Crashed(why) => why,
+                Stopped::Unknown(call) => format!("nothing answers {call}"),
+            });
+            return;
+        }
+    }
+}
+
 impl Live {
-    /// Turns the console on with a game. It is paused until [`Live::run`].
+    /// Turns the console on with a game synchronously. It is paused until [`Live::run`].
     pub fn start(title: &Title, start: Start) -> Result<Self, String> {
         let shared = Arc::new(Common::default());
         let log = Arc::new(|line: &str| eprintln!("{line}"));
         let newest = Box::new(Newest(shared.clone(), start.on_picture));
-        let mut machine = Machine::load(
+        let machine = Machine::load(
             title,
             Options {
                 drawing: Drawing::Card(start.card, newest, log),
@@ -98,35 +228,67 @@ impl Live {
                 ..Options::default()
             },
         )?;
-        let pads = machine.pads().clone();
-        let applet = machine.applet().clone();
-        let display = machine.display().clone();
+        *lock(&shared.stage) = BootStage::StartingGame { device: String::new() };
+        attach_ready(&shared, &machine);
+        let of_thread = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("machine".into())
+            .spawn(move || run_loop(&of_thread, machine));
+        let machine = Some(thread.map_err(|why| why.to_string())?);
+        Ok(Self { shared, machine })
+    }
+
+    /// Starts the console asynchronously on its worker thread so a window can open immediately and
+    /// display [`Live::boot_stage`] progress while Vulkan initializes, cached shaders build, and
+    /// the game loads. It is paused until [`Live::run`].
+    pub fn start_async(title: Title, start: Start) -> Result<Self, String> {
+        let shared = Arc::new(Common::default());
         let of_thread = shared.clone();
         let thread = std::thread::Builder::new().name("machine".into()).spawn(move || {
             let shared = of_thread;
-            loop {
-                let mut wish = lock(&shared.wish);
-                while *wish == Wish::Pause {
-                    wish = shared.changed.wait(wish).unwrap_or_else(PoisonError::into_inner);
+            let on_picture = start.on_picture;
+            let log = Arc::new(|line: &str| eprintln!("{line}"));
+            let newest = Box::new(Newest(shared.clone(), on_picture.clone()));
+            let mut report = |stage: BootStage| {
+                let mut current = lock(&shared.stage);
+                if *current != stage {
+                    *current = stage;
+                    drop(current);
+                    on_picture();
                 }
-                if *wish == Wish::End {
+            };
+            let loaded = Machine::load_with_progress(
+                &title,
+                Options {
+                    drawing: Drawing::Card(start.card, newest, log),
+                    settings: start.settings,
+                    saves: Some(start.saves),
+                    sound: Some(start.sound),
+                    times: start.times,
+                    cpu: Some(crate::fastest_cpu()),
+                    ..Options::default()
+                },
+                &shared.cancel_load,
+                &mut report,
+            );
+            drop(title);
+            let machine = match loaded {
+                Ok(machine) => machine,
+                Err(why) => {
+                    shared.boot_done.store(true, Ordering::Release);
+                    if !shared.cancel_load.load(Ordering::Acquire) {
+                        *lock(&shared.ended) = Some(why);
+                        on_picture();
+                    }
                     return;
                 }
-                // With the lock, so that a wish that comes now is not lost.
-                shared.stop.store(false, Ordering::Relaxed);
-                drop(wish);
-                if let Some(why) = machine.run(&shared.stop) {
-                    *lock(&shared.ended) = Some(match why {
-                        Stopped::Exited => "the game ended".to_owned(),
-                        Stopped::Crashed(why) => why,
-                        Stopped::Unknown(call) => format!("nothing answers {call}"),
-                    });
-                    return;
-                }
-            }
+            };
+            attach_ready(&shared, &machine);
+            on_picture();
+            run_loop(&shared, machine);
         });
         let machine = Some(thread.map_err(|why| why.to_string())?);
-        Ok(Self { shared, pads, applet, display, machine })
+        Ok(Self { shared, machine })
     }
 
     fn wish(&self, new: Wish) {
@@ -143,25 +305,77 @@ impl Live {
         self.wish(if running { Wish::Run } else { Wish::Pause });
     }
 
-    /// The controllers and the touch screen.
+    /// The controllers and the touch screen, once [`Machine::load_with_progress`] has finished.
+    /// Panics if called before boot completes on an asynchronously started [`Live`]; prefer
+    /// [`Live::set_pad`] while booting.
     #[must_use]
     pub fn pads(&self) -> &hid::Pads {
-        &self.pads
+        &self.shared.ready.get().expect("machine has finished loading").pads
+    }
+
+    /// Updates a player's controller state, buffering the change while asynchronous boot is still
+    /// running.
+    pub fn set_pad(&self, player: usize, pad: Option<hid::Pad>) {
+        if let Some(ready) = self.shared.ready.get() {
+            ready.pads.set(player, pad);
+            return;
+        }
+        let mut pending = lock(&self.shared.pending);
+        if let Some(ready) = self.shared.ready.get() {
+            drop(pending);
+            ready.pads.set(player, pad);
+        } else if let Some(slot) = pending.pads.get_mut(player) {
+            *slot = Some(pad);
+        }
     }
 
     /// Puts the console in its dock, or takes it out: the game then draws for a TV or for the console's own screen.
     pub fn set_docked(&self, docked: bool) {
-        self.applet.set_docked(docked);
+        if let Some(ready) = self.shared.ready.get() {
+            ready.applet.set_docked(docked);
+            return;
+        }
+        let mut pending = lock(&self.shared.pending);
+        if let Some(ready) = self.shared.ready.get() {
+            drop(pending);
+            ready.applet.set_docked(docked);
+        } else {
+            pending.docked = Some(docked);
+        }
     }
 
     /// Changes how many pictures a second the game can show at most. 0 is no limit.
     pub fn set_fps_limit(&self, fps_limit: u32) {
-        self.display.set(DisplaySettings { fps_limit, ..self.display.settings() });
+        if let Some(ready) = self.shared.ready.get() {
+            ready.display.set(DisplaySettings { fps_limit, ..ready.display.settings() });
+            return;
+        }
+        let mut pending = lock(&self.shared.pending);
+        if let Some(ready) = self.shared.ready.get() {
+            drop(pending);
+            ready.display.set(DisplaySettings { fps_limit, ..ready.display.settings() });
+        } else {
+            pending.fps_limit = Some(fps_limit);
+        }
     }
 
     /// Changes how strictly GPU sync fences and non-fence payload queries wait for the host GPU.
     pub fn set_gpu_accuracy(&self, gpu_accuracy: nx2_types::GpuAccuracy) {
         nx2_render::common::settings::set_gpu_accuracy(gpu_accuracy);
+    }
+
+    /// Current pre-game startup stage (Vulkan init, shader cache build progress, game load, or
+    /// waiting for first frame).
+    #[must_use]
+    pub fn boot_stage(&self) -> BootStage {
+        lock(&self.shared.stage).clone()
+    }
+
+    /// Whether the renderer has finished initializing and can be queried for GPU buffer sharing or
+    /// DMA-BUF capabilities.
+    #[must_use]
+    pub fn has_renderer(&self) -> bool {
+        self.shared.pictures.get().is_some()
     }
 
     /// The UUIDs of the card and of its driver, when it can share pictures: [`Live::shared`] is for a window that draws
@@ -226,8 +440,7 @@ impl Live {
         frame
     }
 
-    /// How many programs were made for the graphics card so far, and for how long the one that is made now is in work. The
-    /// game waits for each.
+    /// How many programs were made for the graphics card so far, and whether one is in work now.
     #[must_use]
     pub fn making(&self) -> (u64, Option<Duration>) {
         self.shared.pictures.get().map(Pictures::making).unwrap_or_default()
@@ -247,6 +460,7 @@ impl Live {
     /// Turns the console off, and says whether that was done within a time. The graphics driver can be compiling a program,
     /// which nothing stops: then the console's threads end after that.
     pub fn turn_off(&mut self, within: Duration) -> bool {
+        self.shared.cancel_load.store(true, Ordering::Release);
         self.wish(Wish::End);
         let start = Instant::now();
         while self.machine.as_ref().is_some_and(|machine| !machine.is_finished()) {

@@ -80,7 +80,7 @@ use crate::buffer_cache::nx2_fast_draw::{
 use crate::cache_types::GPUVAddr;
 use crate::common::thread_worker::ThreadWorker;
 use crate::memory_manager::{BoundMemoryManager, MemoryManager};
-use crate::rasterizer_interface::{DiskResourceLoadCallback, LoadCallbackStage};
+use crate::rasterizer_interface::LoadCallbackStage;
 use crate::renderer_vulkan::FastHashMap;
 use crate::renderer_vulkan::fast_graphics_pipeline::vk_pipeline_library::GraphicsPipelineLibraryCache;
 use crate::renderer_vulkan::fixed_pipeline_state::disabled_color_aliases::can_keep_draw_color_formats;
@@ -2280,11 +2280,17 @@ impl PipelineCache {
         })
     }
 
+    /// Returns the shared shader build counter used for startup and runtime shader progress.
+    #[must_use]
+    pub fn shader_notify(&self) -> Arc<ShaderNotify> {
+        Arc::clone(&self.shared.shader_notify)
+    }
+
     pub fn load_disk_resources(
         &mut self,
         title_id: u64,
         stop_loading: &AtomicBool,
-        callback: &mut DiskResourceLoadCallback,
+        callback: &mut dyn FnMut(LoadCallbackStage, usize, usize),
     ) {
         let no_title = title_id == 0; // agnostic: 0 is no title, which keeps nothing on the disk
         if no_title {
@@ -2312,6 +2318,7 @@ impl PipelineCache {
             log_error!("Failed to create pipeline cache directories");
             return;
         };
+        callback(LoadCallbackStage::Prepare, 0, 0);
         self.pipeline_cache_filename = base_dir.join(shader_cache_v2::cache::FILE_NAME);
         // Left by a boot load that never finished (a driver crash, abort or hang): this boot builds
         // nothing from the cache. The lock is held for as long as the marker may be there, so while
@@ -2435,6 +2442,7 @@ impl PipelineCache {
             // Not there when it couldn't be created
             let _ = std::fs::remove_file(&boot_marker);
         }
+        callback(LoadCallbackStage::Complete, 0, 0);
     }
 
     /// Whether the device can build a cached graphics pipeline of this key: its dynamic state
@@ -2930,7 +2938,7 @@ impl PipelineCache {
         log: &Arc<LogFile>,
         parsed: &ParsedLog<'_>,
         stop_loading: &AtomicBool,
-        callback: &mut DiskResourceLoadCallback,
+        callback: &mut dyn FnMut(LoadCallbackStage, usize, usize),
         load_begin: Instant,
         build_at_boot: bool,
     ) {
@@ -2984,8 +2992,12 @@ impl PipelineCache {
         }
         let mut relinked_appends = Vec::new();
         if build_at_boot && !stale_programs.is_empty() && !stopped() {
+            callback(LoadCallbackStage::Prepare, 0, stale_programs.len());
             relinked_appends =
                 self.relower_stale_programs(cache_v2, &parsed.live, &stale_programs, stop_loading);
+            if !stopped() {
+                callback(LoadCallbackStage::Prepare, stale_programs.len(), stale_programs.len());
+            }
         }
         let replaced_records: HashSet<u64> =
             relinked_appends.iter().map(|append| append.key).collect();
@@ -3211,32 +3223,37 @@ impl PipelineCache {
         });
         // Loading Shaders goes on while the older sessions' pipelines build, until the load has run
         // OLDER_USED_PIPELINES_WAIT.
-        let await_older = |older_jobs: &[ShaderJobHandle],
-                           callback: &mut DiskResourceLoadCallback| {
-            if older_jobs.is_empty() {
-                return;
-            }
-            let mut older_built = 0;
-            while !stopped() {
-                older_built = older_jobs.iter().filter(|job| job.ready()).count();
-                let built = state.inner().built;
-                callback(LoadCallbackStage::Build, built + older_built, total + older_jobs.len());
-                if older_built == older_jobs.len()
-                    || load_begin.elapsed() >= OLDER_USED_PIPELINES_WAIT
-                {
-                    break;
+        let await_older =
+            |older_jobs: &[ShaderJobHandle],
+             callback: &mut dyn FnMut(LoadCallbackStage, usize, usize)| {
+                if older_jobs.is_empty() {
+                    return;
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            cancel_load();
-            log_info!(
-                "Shader cache v2: {older_built} of the {} pipelines only older sessions used built \
+                let mut older_built = 0;
+                while !stopped() {
+                    older_built = older_jobs.iter().filter(|job| job.ready()).count();
+                    let built = state.inner().built;
+                    callback(
+                        LoadCallbackStage::Build,
+                        built + older_built,
+                        total + older_jobs.len(),
+                    );
+                    if older_built == older_jobs.len()
+                        || load_begin.elapsed() >= OLDER_USED_PIPELINES_WAIT
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                cancel_load();
+                log_info!(
+                    "Shader cache v2: {older_built} of the {} pipelines only older sessions used built \
                  before the game started, {:.1} s into the load; the rest keep building in the \
                  background",
-                older_jobs.len(),
-                load_begin.elapsed().as_secs_f64()
-            );
-        };
+                    older_jobs.len(),
+                    load_begin.elapsed().as_secs_f64()
+                );
+            };
         let mut older_jobs = Vec::new();
         if prebuild_with_boot && let Some(start) = start_prebuild.take() {
             older_jobs = start(self);
@@ -3255,9 +3272,11 @@ impl PipelineCache {
             cancel_load();
             let done = boot.idle();
             let built = state.inner().built;
-            if reported != Some(built) {
-                reported = Some(built);
-                callback(LoadCallbackStage::Build, built, total + older_jobs.len());
+            let older_built = older_jobs.iter().filter(|job| job.ready()).count();
+            let progress = built + older_built;
+            if reported != Some(progress) {
+                reported = Some(progress);
+                callback(LoadCallbackStage::Build, progress, total + older_jobs.len());
             }
             if done {
                 break;

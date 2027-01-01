@@ -33,8 +33,10 @@ pub mod texture_cache;
 pub mod textures;
 pub mod vulkan_common;
 
+pub use rasterizer_interface::LoadCallbackStage;
 pub use renderer::{
-    Error, Given, Images, Log, MemoryUse, Messages, Options, Report, Step, VulkanRenderer,
+    Error, Given, Images, LoadEvent, Log, MemoryUse, Messages, Options, Report, Step,
+    VulkanRenderer,
 };
 pub use renderer_vulkan::vk_frame_dump::{self, Readbacks};
 #[cfg(unix)]

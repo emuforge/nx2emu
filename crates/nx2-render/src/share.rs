@@ -29,6 +29,7 @@ use crate::renderer_vulkan::present::util::download_color_image;
 #[cfg(unix)]
 use crate::renderer_vulkan::vk_master_semaphore::MasterSemaphore;
 use crate::renderer_vulkan::vk_scheduler::SubmitWatch;
+use crate::shader_cache::shader_notify::ShaderNotify;
 use crate::vulkan_common::vulkan_device::Device;
 
 /// One buffer of the card, for whoever shows pictures. Whoever imports a descriptor owns it then.
@@ -640,6 +641,7 @@ struct DmabufMailbox {
 pub(crate) struct Side {
     outside: Option<Outside>,
     submit_watch: Arc<SubmitWatch>,
+    shader_notify: Arc<ShaderNotify>,
     #[cfg(unix)]
     master_semaphore: Weak<MasterSemaphore>,
     window_active: AtomicBool,
@@ -655,11 +657,13 @@ impl Side {
     pub(crate) fn new(
         device: &Device,
         submit_watch: Arc<SubmitWatch>,
+        shader_notify: Arc<ShaderNotify>,
         #[cfg(unix)] master_semaphore: Weak<MasterSemaphore>,
     ) -> Self {
         Self {
             outside: Outside::new(device),
             submit_watch,
+            shader_notify,
             #[cfg(unix)]
             master_semaphore,
             window_active: AtomicBool::new(false),
@@ -834,11 +838,13 @@ impl Pictures {
         Ok(DmabufResult { frame: Some(ready.frame), pixels: read_pixels })
     }
 
-    /// How many programs were made for the card, and for how long the one that is made now is in work. the reference pipeline cache
-    /// does not say, so this is nothing.
+    /// How many programs were made for the card so far, and whether one is actively compiling.
     #[must_use]
     pub fn making(&self) -> (u64, Option<Duration>) {
-        (0, None)
+        let completed = self.side.shader_notify.completed();
+        let active =
+            (self.side.shader_notify.shaders_left() > 0).then_some(Duration::from_millis(1));
+        (completed, active)
     }
 
     /// Why nothing is drawn any more. Never: see [`VulkanRenderer::failure`](crate::VulkanRenderer::failure).
