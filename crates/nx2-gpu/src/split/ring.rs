@@ -1142,7 +1142,8 @@ mod tests {
         front.add_instances_count(5, 3);
         let end_pos = front.position();
         front.publish();
-        assert!(front.wait_until(end_pos));
+        front.wait_until(end_pos);
+        assert!(front.ran(end_pos));
         drop(front);
         assert_eq!(thread.join().unwrap(), vec![100, 200, 300, 400, 500, 6, 3]);
     }
